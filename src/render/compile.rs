@@ -11,7 +11,7 @@ use super::curves::{
     ellipse_curve, ellipse_points, extract_range, fan_triangles, map_curve, path_length,
     point_at_distance, point_chains, sample_curve, spline_curves, spline_points, transform_curve,
 };
-use super::dash::{fit_runs, fit_stretch, polyline_length, runs_on_segments, Run, SegmentPiece};
+use super::dash::{fit_stretch, polyline_length, runs_for, runs_on_segments, Run, SegmentPiece};
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
@@ -88,6 +88,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         template_viewports: if sheet { template_viewports(doc, &block) } else { HashSet::new() },
         styles: StyleCache::default(),
         linetype_mode: options.linetype_mode,
+        as_bricscad: options.as_bricscad,
         patterns: PatternTable::default(),
         order: 0,
     };
@@ -333,6 +334,8 @@ struct Compiler<'a> {
     styles: StyleCache,
     /// [`CompileOptions::linetype_mode`](super::CompileOptions::linetype_mode).
     linetype_mode: super::LinetypeMode,
+    /// [`CompileOptions::as_bricscad`](super::CompileOptions::as_bricscad).
+    as_bricscad: bool,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
     /// end. Held here rather than in the scene, so the scratch scene of
     /// [`Self::measure_model_bounds`] cannot shift the indices.
@@ -851,7 +854,7 @@ impl Compiler<'_> {
     /// Returns the index of those extents, `None` while already measuring.
     /// Font lookups made here are forgotten, so the scene records exactly the
     /// fonts of what the viewports draw.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "upstream's culling, kept beside analytic_model_bounds so merges stay small")]
     fn measure_model_bounds(&mut self) -> Option<usize> {
         if self.measuring {
             return None;
@@ -1539,6 +1542,7 @@ impl Compiler<'_> {
                                         source.clone(),
                                         DrawPath::Dedicated,
                                         whole.then_some(&mut self.patterns),
+                                        self.as_bricscad,
                                     );
                                 }
                             } else {
@@ -1579,7 +1583,11 @@ impl Compiler<'_> {
                                     != crate::entities::TextVerticalAlignment::Baseline),
                         height: text.height,
                         rotation: text.rotation,
-                        width_factor: text.width_factor / self.style_width(&text.style),
+                        width_factor: if self.as_bricscad {
+                            text.width_factor / self.style_width(&text.style)
+                        } else {
+                            text.width_factor
+                        },
                         oblique: text.oblique_angle,
                         horizontal: if spans(text.horizontal_alignment) {
                             0
@@ -2427,10 +2435,15 @@ impl Compiler<'_> {
                 if !label.lines.is_empty() {
                     // The run's glyphs are rasterised later; its lines are
                     // strokes, measured with the advances the atlas uses.
+                    let as_bricscad = self.as_bricscad;
                     let advances: Vec<f64> = self
                         .ttf_font(&font)
                         .map(|face| {
-                            let cap = face.metrics('H', 1000.0).height as f64 / 1000.0;
+                            let cap = if as_bricscad {
+                                face.metrics('H', 1000.0).height as f64 / 1000.0
+                            } else {
+                                1.0
+                            };
                             label
                                 .text
                                 .chars()
@@ -3073,6 +3086,10 @@ impl Compiler<'_> {
             line.gap = below + before;
             below = after;
             let mut x = left + first;
+            // Where the word being laid began: (run, byte in its text, x, the
+            // line's width before it).
+            let mut word = (0, 0, x, 0.0);
+            let mut after_space = true;
             for span in &paragraph.spans {
                 let underline = u8::from(span.properties.underline())
                     | u8::from(span.properties.overline()) << 1
@@ -3112,6 +3129,7 @@ impl Compiler<'_> {
                     line.height = line.height.max(height);
                     x += wide;
                     line.width = x;
+                    after_space = true;
                     continue;
                 }
                 let value = span.text.clone();
@@ -3150,18 +3168,47 @@ impl Compiler<'_> {
                             });
                         x = next;
                         line.height = line.height.max(height);
+                        after_space = true;
                         continue;
                     }
                     let face = self.cap_ratio(&run_of(&span.properties, String::new()).style);
                     let ink = self.text_advance(&run_of(&span.properties, token.trim_end().to_string())) / face;
                     let full = self.text_advance(&run_of(&span.properties, token.clone())) / face;
-                    if wrap_width > 0.0 && x + ink > wrap_width - right + 0.1 * base && x > left + 1e-6 {
+                    if after_space {
+                        word = (line.runs.len(), run.len(), x, line.width);
+                    }
+                    after_space = token.ends_with(' ');
+                    if wrap_width > 0.0 && x + ink > wrap_width - right + 0.1 * base && word.2 > left + 1e-6 {
                         if !run.is_empty() {
                             line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
                         }
+                        // The part of this word already on the line comes too.
+                        let (at, byte, word_x, width) = word;
+                        let mut moved = Vec::new();
+                        if at < line.runs.len() {
+                            moved = line.runs.split_off(at);
+                            if byte > 0 {
+                                let mut head = moved[0].2.clone();
+                                head.value.truncate(byte);
+                                let tail = moved[0].2.value.split_off(byte);
+                                line.runs.push((moved[0].0, moved[0].1, head, moved[0].3));
+                                moved[0].0 = word_x;
+                                moved[0].2.value = tail;
+                            }
+                        }
+                        let carried = if moved.is_empty() { 0.0 } else { x - word_x };
+                        if !moved.is_empty() {
+                            line.width = width;
+                        }
                         line.wrapped = true;
                         lines.push(std::mem::replace(&mut line, new_line(false)));
-                        x = left;
+                        for mut part in moved {
+                            part.0 += left - word_x;
+                            line.height = line.height.max(part.2.height);
+                            line.runs.push(part);
+                        }
+                        x = left + carried;
+                        word = (0, 0, left, 0.0);
                     }
                     if tracking.abs() > 1e-9 {
                         for ch in token.chars() {
@@ -3745,6 +3792,7 @@ impl Compiler<'_> {
             source.clone(),
             path,
             whole.then_some(&mut self.patterns),
+            self.as_bricscad,
         );
         self.place_complex(points, &marks, entity, frame, source);
     }
@@ -3764,6 +3812,7 @@ impl Compiler<'_> {
             source,
             DrawPath::Dedicated,
             None,
+            self.as_bricscad,
         );
     }
 
@@ -3773,6 +3822,7 @@ impl Compiler<'_> {
     /// between the dashes).
     fn keeps_pattern(&self, marks: &[super::style::PatternMark]) -> bool {
         self.linetype_mode == super::LinetypeMode::Pattern
+            && !self.as_bricscad
             && !self.measuring
             && !marks.iter().any(is_complex_mark)
     }
@@ -3802,7 +3852,7 @@ impl Compiler<'_> {
         let mut repeats = repeats as usize;
         // Marks sit where the dashes of `fit_ends` put their gaps.
         let elements: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
-        if elements.first().is_some_and(|&e| e > 0.0) {
+        if self.as_bricscad && elements.first().is_some_and(|&e| e > 0.0) {
             let Some((whole, end)) = super::dash::fit_ends(length, &elements) else {
                 return;
             };
@@ -3952,6 +4002,7 @@ impl Compiler<'_> {
             DrawPath::Dedicated,
             self.curve_samples,
             whole.then_some(&mut self.patterns),
+            self.as_bricscad,
         );
         if marks.iter().any(is_complex_mark) {
             let along = curve_polyline(curves, samples);
@@ -3990,7 +4041,7 @@ impl Compiler<'_> {
         let ocs = Matrix3::arbitrary_axis(poly.normal);
         let origin = transform.apply(ocs * Vector3::ZERO);
         let width = width * (transform.apply(ocs * Vector3::UNIT_X) - origin).length();
-        let runs = fit_runs(super::dash::polyline_length(&points), &lengths);
+        let runs = runs_for(self.as_bricscad, super::dash::polyline_length(&points), &lengths);
         // One chain per dash, however many segments it runs across.
         let mut dashes: Vec<Vec<Vector3>> = Vec::new();
         for piece in runs_on_segments(&points, &runs) {
@@ -5974,6 +6025,7 @@ fn emit_chain(
     source: EntityRef,
     path: DrawPath,
     patterns: Option<&mut PatternTable>,
+    as_bricscad: bool,
 ) -> usize {
     if points.len() < 2 {
         return 0;
@@ -6003,7 +6055,7 @@ fn emit_chain(
         return 0;
     }
     let before = strokes.len();
-    let runs = fit_runs(length, elements);
+    let runs = runs_for(as_bricscad, length, elements);
     for piece in runs_on_segments(points, &runs) {
         let (points, dot) = match piece {
             SegmentPiece::Dash { start, end } => (vec![start, end], false),
@@ -6039,9 +6091,10 @@ fn emit_curve_chain(
     path: DrawPath,
     curve_samples: bool,
     patterns: Option<&mut PatternTable>,
+    as_bricscad: bool,
 ) -> usize {
     if curves.is_empty() {
-        return emit_chain(strokes, samples, elements, style, source, path, patterns);
+        return emit_chain(strokes, samples, elements, style, source, path, patterns, as_bricscad);
     }
     let length = path_length(curves);
     if length <= 1e-12 {
@@ -6078,7 +6131,7 @@ fn emit_curve_chain(
         return 0;
     }
     let before = strokes.len();
-    for run in &fit_runs(length, elements) {
+    for run in &runs_for(as_bricscad, length, elements) {
         match *run {
             Run::Dash { start, end } => {
                 let pieces = extract_range(curves, start, end);
@@ -8452,6 +8505,7 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
             run.source.clone(),
             DrawPath::Dedicated,
             None,
+            false,
         );
     }
     strokes
@@ -8684,7 +8738,7 @@ impl<'a> BoundsCtx<'a> {
             .unwrap_or(1.0)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "a text's placement values come from different records")]
     fn text_like_bounds(
         &self,
         value: &str,

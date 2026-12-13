@@ -209,6 +209,15 @@ pub struct CompileOptions {
     /// Cut the dashes into strokes (the default), or keep each patterned
     /// curve whole with a description of its pattern ([`LinetypeMode`]).
     pub linetype_mode: LinetypeMode,
+    /// Draw as BricsCAD plots, where that differs from the library's own
+    /// reading of a drawing:
+    /// - dashes keep their length and the two end dashes take up what is left
+    ///   over (curves are always cut), and a curve of more than about 10,000
+    ///   repeats is continuous;
+    /// - a TEXT's width factor is its own, not multiplied by its style's;
+    /// - TrueType underlines are measured with the text height as the height
+    ///   of a capital.
+    pub as_bricscad: bool,
 }
 
 /// [`SkippedEntity::reason`] of the entry `compile` adds when it stops at
@@ -234,6 +243,7 @@ impl Default for CompileOptions {
             linetypes: None,
             curve_samples: true,
             linetype_mode: LinetypeMode::Cut,
+            as_bricscad: false,
         }
     }
 }

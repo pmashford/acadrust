@@ -232,12 +232,11 @@ fn measuring_for_culling_stays_under_the_vertex_budget() {
     let (culled, over) = frozen_visits(&doc, Some(100_000));
     assert_eq!(over, 0);
     assert!(culled < 20_000 + 100, "{culled}");
-    // A budget the block does not fit in: measuring stops at the budget and
-    // gives culling up, so every viewport visits every line. The viewports
-    // themselves draw nothing, so the budget is never reported as spent.
-    let (unculled, over) = frozen_visits(&doc, Some(10_000));
+    // Extents come from the geometry without drawing it, so a budget the block
+    // does not fit in does not stop the culling.
+    let (small, over) = frozen_visits(&doc, Some(10_000));
     assert_eq!(over, 0);
-    assert_eq!(unculled, 10 * 20_000);
+    assert_eq!(small, culled);
 }
 
 // Culling must be conservative: an entity is skipped only when nothing it
@@ -430,8 +429,8 @@ fn complex_linetype_far_from_the_window_is_still_culled() {
         .iter()
         .filter(|s| s.source.handle == tagged && s.reason.contains("frozen in this viewport"))
         .count();
-    // The first viewport draws model space whole; the second culls the line.
-    assert_eq!(visits, 1);
+    // Both viewports cull the line, the first one too.
+    assert_eq!(visits, 0);
 }
 
 #[test]
