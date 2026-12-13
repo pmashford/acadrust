@@ -1877,17 +1877,22 @@ impl CadDocument {
             .iter()
             .map(|app| (normalize_name(&app.name), app.handle.value()))
             .collect();
+        // A block reference's attributes live inside it, each with its own layer.
+        let names_a_changed_layer = |common: &EntityCommon| {
+            changed.contains_key(&normalize_name(&common.layer))
+                || common.extended_data.records().iter().any(|record| {
+                    record.values.iter().any(|value| {
+                        matches!(value, XDataValue::LayerName(name) if changed.contains_key(&normalize_name(name)))
+                    })
+                })
+        };
         let affected: Vec<Handle> = self
             .entities
             .iter()
             .filter(|entity| {
-                let common = entity.common();
-                changed.contains_key(&normalize_name(&common.layer))
-                    || common.extended_data.records().iter().any(|record| {
-                        record.values.iter().any(|value| {
-                            matches!(value, XDataValue::LayerName(name) if changed.contains_key(&normalize_name(name)))
-                        })
-                    })
+                names_a_changed_layer(entity.common())
+                    || matches!(entity.as_ref(), EntityType::Insert(insert)
+                        if insert.attributes.iter().any(|attribute| names_a_changed_layer(&attribute.common)))
             })
             .map(|entity| entity.common().handle)
             .collect();
@@ -1905,40 +1910,47 @@ impl CadDocument {
             .map(|(origin, (name, _))| (origin.clone(), name.clone()))
             .collect();
         self.rename_layer_state_references(&states);
+        let repoint = |common: &mut EntityCommon| {
+            // Apps whose raw extended data names a layer by a handle that
+            // no longer is that layer's.
+            let mut changed_apps = Vec::new();
+            for record in common.extended_data.records_mut() {
+                let mut replaced_handle = false;
+                for value in &mut record.values {
+                    let XDataValue::LayerName(name) = value else {
+                        continue;
+                    };
+                    if let Some((new_name, old_handle)) = changed.get(&normalize_name(name)) {
+                        replaced_handle |=
+                            layer_handles.get(&normalize_name(new_name)) != Some(old_handle);
+                        *name = new_name.clone();
+                    }
+                }
+                if replaced_handle {
+                    if let Some(handle) =
+                        app_handles.get(&normalize_name(&record.application_name))
+                    {
+                        changed_apps.push(*handle);
+                    }
+                }
+            }
+            if !changed_apps.is_empty() {
+                common
+                    .extended_data
+                    .raw_dwg_eed
+                    .retain(|(handle, _)| !changed_apps.contains(handle));
+            }
+            if let Some((new_name, _)) = changed.get(&normalize_name(&common.layer)) {
+                common.layer = new_name.clone();
+            }
+        };
         for handle in affected {
             if let Some(entity) = self.get_entity_mut(handle) {
-                let common = entity.common_mut();
-                // Apps whose raw extended data names a layer by a handle that
-                // no longer is that layer's.
-                let mut changed_apps = Vec::new();
-                for record in common.extended_data.records_mut() {
-                    let mut replaced_handle = false;
-                    for value in &mut record.values {
-                        let XDataValue::LayerName(name) = value else {
-                            continue;
-                        };
-                        if let Some((new_name, old_handle)) = changed.get(&normalize_name(name)) {
-                            replaced_handle |=
-                                layer_handles.get(&normalize_name(new_name)) != Some(old_handle);
-                            *name = new_name.clone();
-                        }
+                repoint(entity.common_mut());
+                if let EntityType::Insert(insert) = entity {
+                    for attribute in &mut insert.attributes {
+                        repoint(&mut attribute.common);
                     }
-                    if replaced_handle {
-                        if let Some(handle) =
-                            app_handles.get(&normalize_name(&record.application_name))
-                        {
-                            changed_apps.push(*handle);
-                        }
-                    }
-                }
-                if !changed_apps.is_empty() {
-                    common
-                        .extended_data
-                        .raw_dwg_eed
-                        .retain(|(handle, _)| !changed_apps.contains(handle));
-                }
-                if let Some((new_name, _)) = changed.get(&normalize_name(&common.layer)) {
-                    common.layer = new_name.clone();
                 }
             }
         }

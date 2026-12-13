@@ -179,3 +179,17 @@ fn a_refused_rename_in_a_batch_changes_nothing() {
     assert_eq!(document, before);
 }
 
+
+#[test]
+fn rename_layer_reaches_the_attributes_of_a_block_reference() {
+    let mut document = CadDocument::new();
+    document.layers.add(Layer::new("A")).unwrap();
+    let mut insert = acadrust::entities::Insert::new("*Model_Space", acadrust::Vector3::new(0.0, 0.0, 0.0));
+    let mut attribute = acadrust::entities::AttributeEntity::default();
+    attribute.common.layer = "A".into();
+    insert.attributes.push(attribute);
+    let handle = document.add_entity(EntityType::Insert(insert)).unwrap();
+    document.rename_layer("A", "B").unwrap();
+    let Some(EntityType::Insert(insert)) = document.get_entity(handle) else { panic!("insert") };
+    assert_eq!(insert.attributes[0].common.layer, "B");
+}
