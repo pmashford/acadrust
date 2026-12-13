@@ -89,6 +89,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         styles: StyleCache::default(),
         linetype_mode: options.linetype_mode,
         as_bricscad: options.as_bricscad,
+        code_lineweights: options.code_lineweights.clone(),
         patterns: PatternTable::default(),
         order: 0,
     };
@@ -336,6 +337,8 @@ struct Compiler<'a> {
     linetype_mode: super::LinetypeMode,
     /// [`CompileOptions::as_bricscad`](super::CompileOptions::as_bricscad).
     as_bricscad: bool,
+    /// [`CompileOptions::code_lineweights`](super::CompileOptions::code_lineweights).
+    code_lineweights: std::collections::HashMap<u8, i16>,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
     /// end. Held here rather than in the scene, so the scratch scene of
     /// [`Self::measure_model_bounds`] cannot shift the indices.
@@ -1432,6 +1435,10 @@ impl Compiler<'_> {
                             _ => style.rgb,
                         };
                     let (triangles, colors) = super::hatch_fill::solid_hatch(hatch, &color_of);
+                    // A boundary that encloses no area has nothing to fill.
+                    if triangles.is_empty() && encloses_nothing(hatch) {
+                        return;
+                    }
                     let triangles = world(transform, triangles);
                     if self.doc.header.fill_mode {
                         self.emit_fill_colors(&triangles, colors, entity, frame, source, false);
@@ -3000,6 +3007,7 @@ impl Compiler<'_> {
             thickness: 0.0,
             generation_flags: 0,
         };
+        let code_lineweights = self.code_lineweights.clone();
         let run_of = |props: &SpanProperties, value: String| {
             let mut text = template.clone();
             text.value = value;
@@ -3025,6 +3033,11 @@ impl Compiler<'_> {
                     MTextColor::ByBlock => Color::ByBlock,
                     MTextColor::None => text.common.color,
                 };
+            }
+            if let Some(MTextColor::Index(i)) = props.color.or(props.overridden_color) {
+                if let Some(&weight) = u8::try_from(i).ok().and_then(|i| code_lineweights.get(&i)) {
+                    text.common.line_weight = crate::types::LineWeight::Value(weight);
+                }
             }
             if let Some((r, g, b)) = props.color_rgb {
                 text.common.color = Color::Rgb { r, g, b };
@@ -5899,6 +5912,23 @@ impl Compiler<'_> {
         }
         self.scene.fallbacks.push(FallbackEntry { kind, source });
     }
+}
+
+/// Whether every boundary loop of `hatch` has its points on one line.
+fn encloses_nothing(hatch: &crate::entities::Hatch) -> bool {
+    !hatch.paths.is_empty()
+        && hatch.paths.iter().all(|path| {
+            let ring = super::curves::path_ring(hatch, path);
+            let Some(first) = ring.first() else { return false };
+            let (mut area, mut size) = (0.0f64, 0.0f64);
+            for pair in ring.windows(2) {
+                let (ax, ay) = (pair[0].x - first.x, pair[0].y - first.y);
+                let (bx, by) = (pair[1].x - first.x, pair[1].y - first.y);
+                area += ax * by - ay * bx;
+                size = size.max(bx.abs()).max(by.abs());
+            }
+            area.abs() <= 1e-6 * size * size
+        })
 }
 
 /// Whether `hatch` has a definition line its explode can draw (the lines

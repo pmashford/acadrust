@@ -625,6 +625,10 @@ pub struct SpanProperties {
     /// True-color RGB override. When set, overrides `color`.
     pub color_rgb: Option<(u8, u8, u8)>,
 
+    /// The `\C` colour a following `\c` replaced. Not shown, but a plot
+    /// style still chooses the lineweight by it.
+    pub overridden_color: Option<MTextColor>,
+
     /// Second text color (for gradient effects). `None` means single color.
     pub second_color: Option<MTextColor>,
 

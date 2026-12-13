@@ -218,6 +218,10 @@ pub struct CompileOptions {
     /// - TrueType underlines are measured with the text height as the height
     ///   of a capital.
     pub as_bricscad: bool,
+    /// The plot style's lineweight (1/100 mm) for text coloured by a `\\C`
+    /// code inside a MTEXT, by colour index: its underline is drawn with it.
+    /// Colours not listed keep the MTEXT's own lineweight.
+    pub code_lineweights: std::collections::HashMap<u8, i16>,
 }
 
 /// [`SkippedEntity::reason`] of the entry `compile` adds when it stops at
@@ -244,6 +248,7 @@ impl Default for CompileOptions {
             curve_samples: true,
             linetype_mode: LinetypeMode::Cut,
             as_bricscad: false,
+            code_lineweights: Default::default(),
         }
     }
 }

@@ -754,6 +754,7 @@ impl MTextParser {
         self.current_props_mut().color = None;
         self.current_props_mut().second_color = None;
         self.current_props_mut().color_rgb = None;
+        self.current_props_mut().overridden_color = None;
 
         // Read color1. ACI runs 0..=256 where 0 = ByBlock and 256 = ByLayer
         // (both are explicit inheritance overrides, distinct from "no code");
@@ -783,7 +784,10 @@ impl MTextParser {
             let g_val = ((packed >> 8) & 0xFF) as u8;
             let b_val = ((packed >> 16) & 0xFF) as u8;
             self.current_props_mut().color_rgb = Some((r_val, g_val, b_val));
-            self.current_props_mut().color = None; // RGB overrides ACI
+            let props = self.current_props_mut();
+            if let Some(color) = props.color.take() {
+                props.overridden_color = Some(color); // RGB overrides ACI
+            }
         }
     }
 
