@@ -2801,6 +2801,44 @@ impl Compiler<'_> {
         leader
     }
 
+    /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
+    /// with an insert for each arrowhead that is a block.
+    fn multileader_parts(
+        &self,
+        entity: &EntityType,
+        leader: &crate::entities::MultiLeader,
+    ) -> Vec<EntityType> {
+        use crate::entities::modification::explode as ex;
+        let mut parts = entity.flatten();
+        if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
+            return parts;
+        }
+        for root in &leader.context.leader_roots {
+            for line in &root.lines {
+                let Some(handle) = ex::line_arrowhead_handle(leader, line) else {
+                    continue;
+                };
+                let Some(block) = self.doc.block_records.iter().find(|r| r.handle == handle) else {
+                    continue;
+                };
+                let path = ex::leader_line_path(root, line);
+                let (Some(tip), Some(next)) = (path.first(), path.get(1)) else {
+                    continue;
+                };
+                let size = ex::line_arrowhead_size(leader, line);
+                let mut arrow = crate::entities::Insert::new(block.name.clone(), *tip);
+                arrow.common = ex::leader_common(leader, Some(line));
+                arrow.common.handle = crate::types::Handle::NULL;
+                arrow.set_x_scale(size);
+                arrow.set_y_scale(size);
+                arrow.set_z_scale(size);
+                arrow.rotation = (tip.y - next.y).atan2(tip.x - next.x);
+                parts.push(EntityType::Insert(arrow));
+            }
+        }
+        parts
+    }
+
     fn draw_exploded(
         &mut self,
         entity: &EntityType,
@@ -2829,11 +2867,25 @@ impl Compiler<'_> {
                     dimension, style,
                 )
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(leader),
+            EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
             EntityType::Leader(leader) => EntityType::Leader(self.leader_as_drawn(leader)).explode(),
             _ => entity.explode(),
         };
+        // A multileader keeps its text's mask on itself, not on the text it shows.
+        if let EntityType::MultiLeader(leader) = entity {
+            let context = &leader.context;
+            if context.background_fill_enabled || context.background_mask_fill_on {
+                for part in &mut parts {
+                    if let EntityType::MText(mtext) = part {
+                        // 291 asks for the window colour, 292 says there is a fill.
+                        mtext.background_fill_flags = if context.background_fill_enabled { 3 } else { 1 };
+                        mtext.background_scale = context.background_scale_factor;
+                        mtext.background_color = context.background_fill_color;
+                    }
+                }
+            }
+        }
         if let EntityType::MText(mtext) = entity {
             self.draw_mtext_background(mtext, &parts, entity, frame, transform, &source);
             if parts.is_empty() && mtext_is_blank(mtext) {
@@ -3388,66 +3440,6 @@ impl Compiler<'_> {
             }
         }
         Some(result)
-    }
-
-    /// A multileader as it shows, not as EXPLODE leaves it: filled
-    /// arrowheads, its landing lines, block arrowheads and its own text style.
-    fn multileader_parts(&self, leader: &crate::entities::MultiLeader) -> Vec<EntityType> {
-        use crate::entities::modification::explode as ex;
-        let mut parts = ex::explode_multileader(leader);
-        let style = leader
-            .context
-            .text_style_handle
-            .or(leader.text_style_handle)
-            .and_then(|handle| self.doc.text_styles.iter().find(|s| s.handle == handle))
-            .map(|s| s.name.clone());
-        if let Some(style) = style {
-            for part in &mut parts {
-                if let EntityType::MText(mtext) = part {
-                    mtext.style = style.clone();
-                }
-            }
-        }
-        // The text mask is kept on the leader, not on the text it shows.
-        let context = &leader.context;
-        if context.background_fill_enabled || context.background_mask_fill_on {
-            for part in &mut parts {
-                if let EntityType::MText(mtext) = part {
-                    // The first flag (DXF 291) asks for the window colour, the
-                    // second (292) says there is a fill.
-                    mtext.background_fill_flags = if context.background_fill_enabled { 3 } else { 1 };
-                    mtext.background_scale = context.background_scale_factor;
-                    mtext.background_color = context.background_fill_color;
-                }
-            }
-        }
-        if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
-            return parts;
-        }
-        for root in &leader.context.leader_roots {
-            for line in &root.lines {
-                let Some(handle) = ex::line_arrowhead_handle(leader, line) else {
-                    continue;
-                };
-                let Some(block) = self.doc.block_records.iter().find(|r| r.handle == handle) else {
-                    continue;
-                };
-                let path = ex::leader_line_path(root, line);
-                let (Some(tip), Some(next)) = (path.first(), path.get(1)) else {
-                    continue;
-                };
-                let size = ex::line_arrowhead_size(leader, line);
-                let mut arrow = Insert::new(block.name.clone(), *tip);
-                arrow.common = ex::leader_common(leader, Some(line));
-                arrow.common.handle = Handle::NULL;
-                arrow.set_x_scale(size);
-                arrow.set_y_scale(size);
-                arrow.set_z_scale(size);
-                arrow.rotation = (tip.y - next.y).atan2(tip.x - next.x);
-                parts.push(EntityType::Insert(arrow));
-            }
-        }
-        parts
     }
 
     /// A feature control frame: one row of boxed cells per line of the text,

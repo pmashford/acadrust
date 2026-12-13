@@ -1,5 +1,7 @@
 //! The general segment label writer — `AECC_GENERAL_SEGMENT_LABEL`
-//! (`AeccDbGeneralLabel`), the attached form only. The reader:
+//! (`AeccDbGeneralLabel`): the attached forms (the capture's DIST
+//! form, the figure-target form) and the free-standing note form.
+//! The reader:
 //! [`crate::classes::civil::segment_labels`].
 //!
 //! A general segment label hangs a note-style label on a segment of
@@ -65,11 +67,13 @@
 //! bits, are not embedded as source constants (the #852/#856
 //! vendor-content ruling). The dragged-off and reversed forms insert a
 //! bit run the capture diff does not decompose; the writer ships the
-//! two attached forms only and refuses the rest (the #518 named
-//! refusal — no scan, no try-both): a rebuilt dragged/reversed record
-//! would need the run's internals, which are unmapped — as are the
-//! figure form's own insert states (the corpus's 82/84/124/168/210-bit
-//! runs, post-placement edits; no fresh-label record carries one).
+//! two attached forms and the free-standing note form and refuses the
+//! rest (the #518 named refusal — no scan, no try-both): a rebuilt
+//! dragged/reversed record would need the run's internals, which are
+//! unmapped. The note form's own run (the corpus's 82/84/124/168/210-
+//! bit widths, behind the revision byte) is carried verbatim in the
+//! typed record ([`GeneralSegmentNote`]) and written back from it — a
+//! rebuilt note record equals its source bit for bit.
 //!
 //! Survey-figure targets and the figure-target form (the 2026-12-02
 //! enumeration map over the corpus's Survey-4D/5B and Grading-6/7/8
@@ -102,7 +106,7 @@
 
 use super::support::*;
 use super::ClassRun;
-use crate::classes::civil::segment_labels::GeneralSegmentScaffold;
+use crate::classes::civil::segment_labels::{GeneralSegmentNote, GeneralSegmentScaffold};
 use crate::entities::{EntityCommon, EntityType, ExtendedEntityData};
 use crate::error::DxfError;
 use crate::io::dwg::dwg_stream_writers::DwgMergedWriter;
@@ -129,6 +133,10 @@ const SCAFFOLD_TAIL: usize = 112;
 /// The figure-target form's wider tail (its form marker; the 961-bit
 /// post-state body against the DIST form's 833).
 const SCAFFOLD_TAIL_FIGURE: usize = 174;
+/// The note form's inserted-run widths (the corpus's 34 note records'
+/// five runs, constant per width class; the reader's own enumerated
+/// classification).
+const NOTE_RUN_BITS: [usize; 5] = [82, 84, 124, 168, 210];
 
 /// Where along the labeled entity's segments the label sits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -238,7 +246,134 @@ pub fn add_general_segment_label(
     Ok(handle)
 }
 
+/// Writes a free-standing general note label — the note form of the
+/// general segment label (see [`GeneralSegmentNote`], the reader's
+/// [module](crate::classes::civil::segment_labels) notes). The record
+/// is rebuilt from its decoded typed values: `note` carries the ratio,
+/// the revision byte, the two anchor doubles, the anchor point and the
+/// carried runs (the 269/81-bit scaffolds, the body run behind the
+/// revision byte — its interior does not decompose into civil forms —
+/// and the 174-bit tail); `target` is the `AECC_SVFIGURE` the record
+/// names in its slot 2 (the corpus's 34 note records are all
+/// figure-anchored); `style`/`alt_style` are the two collector styles
+/// of slots 7/8; `layer` the drawing's default when `None`.
+///
+/// The writer verifies what the reader proves: the ratio must resolve
+/// inside the labeled figure's cached traverse. The anchor point is
+/// carried, not derived — the crate's bulge interpolation misses the
+/// application's on two of the corpus's eight per-drawing arc-segment
+/// records by one ulp, and a rebuilt record must equal its source bit
+/// for bit. Refused with named errors: a target that is not a survey
+/// figure, carried runs that are not the mapped widths (head 269, mid
+/// 81, body 99 + one of the five note run widths, tail 174), styles
+/// that are no civil records, an unknown layer, a ratio that does not
+/// resolve inside the traverse, and a ratio, anchor or anchor point of
+/// 0 or 1 (the bit writer compresses those to the short BD forms the
+/// note reader refuses).
+///
+/// Returns the record's handle.
+pub fn add_general_segment_note(
+    doc: &mut CadDocument,
+    target: Handle,
+    note: &GeneralSegmentNote,
+    style: Handle,
+    alt_style: Handle,
+    layer: Option<&str>,
+) -> Result<Handle, DxfError> {
+    if arch_of(doc, target).as_deref() != Some("AECC_SVFIGURE") {
+        return Err(invalid(
+            "the general note label's target must be an AECC_SVFIGURE (the corpus's note records are all figure-anchored)",
+        ));
+    }
+    let ok = |run: &ClassRun, bits: usize| run.bits == bits && run.bytes.len() == bits.div_ceil(8);
+    if !ok(&note.head, SCAFFOLD_HEAD)
+        || !ok(&note.mid, SCAFFOLD_MID)
+        || !ok(&note.tail, SCAFFOLD_TAIL_FIGURE)
+        || !NOTE_RUN_BITS.contains(&note.inserted_bits)
+        || !ok(&note.body, SCAFFOLD_BLOCK + 8 + SCAFFOLD_GAP + note.inserted_bits)
+    {
+        return Err(invalid(
+            "the general note label's carried runs are not the mapped widths (head 269, mid 81, body 99 + one of the five note run widths, tail 174)",
+        ));
+    }
+    if !(object(doc, style) || arch_of(doc, style).is_some())
+        || !(object(doc, alt_style) || arch_of(doc, alt_style).is_some())
+    {
+        return Err(invalid("the general note label's styles must be civil records"));
+    }
+    let points = target_figure_points(doc, target).ok_or_else(|| {
+        invalid("the general note label's target figure's cached traverse cannot be read (no class-739 satellite)")
+    })?;
+    let segments = segment_lengths(points.iter().copied());
+    let index = note.ratio.floor();
+    if !note.ratio.is_finite()
+        || note.ratio < 0.0
+        || !(0.0..segments.len() as f64).contains(&index)
+    {
+        return Err(invalid(
+            "the general note label's ratio does not resolve inside the labeled figure's cached traverse",
+        ));
+    }
+    if [note.ratio].iter().chain(note.anchors.iter()).chain(note.anchor_point.iter()).any(|v| *v == 0.0 || *v == 1.0) {
+        return Err(invalid(
+            "the general note label's ratio, anchors and anchor point must not be 0 or 1 (the bit writer's short BD forms are not the note reader's raw form)",
+        ));
+    }
+    if !note.anchors.iter().all(|v| v.is_finite()) || !note.anchor_point.iter().all(|v| v.is_finite()) {
+        return Err(invalid("the general note label's anchors and anchor point must be finite"));
+    }
+    let layer = layer.unwrap_or("0");
+    let layer_handle = doc.layers.get(layer).map(|l| l.handle).ok_or_else(|| invalid("layer does not exist"))?;
+    let owner = doc.header.model_space_block_handle;
+    let handle = doc.allocate_handle();
+    let own = handle.value();
+    let common = EntityCommon {
+        handle,
+        owner_handle: owner,
+        layer: layer.into(),
+        layer_handle: Some(layer_handle),
+        ..EntityCommon::default()
+    };
+    let refs = vec![
+        soft_pointer(0),
+        soft_pointer(0),
+        soft_pointer(target.value()),
+        hard_pointer(0),
+        hard_pointer(own),
+        soft_pointer(0),
+        hard_pointer(0),
+        hard_pointer(style.value()),
+        hard_pointer(alt_style.value()),
+    ];
+    let strings = vec!["AeccImpGeneralLabel".to_string(), String::new(), String::new(), String::new()];
+    put_entity(doc, "AECC_GENERAL_SEGMENT_LABEL", common, |w| write_note_body(w, note), Body { refs, strings })?;
+    Ok(handle)
+}
+
+/// The note form's class body: the head protocol words, the state
+/// word, the carried runs, and the mapped fields between them (see
+/// the reader's [module](crate::classes::civil::segment_labels) notes
+/// for the offsets) — the figure layout behind the carried body run.
+fn write_note_body(w: &mut DwgMergedWriter, note: &GeneralSegmentNote) {
+    for v in [80, 0, 80, 80, 0, 0x1002_5F04] {
+        w.write_bit_long(v);
+    }
+    w.write_bit_short(STATE);
+    run(w, &note.head);
+    w.write_bit_double(note.ratio);
+    run(w, &note.mid);
+    w.write_byte(note.revision);
+    run(w, &note.body);
+    w.write_bit_double(note.anchors[0]);
+    w.write_bit_double(note.anchors[1]);
+    w.write_bit_double(note.anchor_point[0]);
+    w.write_bit_double(note.anchor_point[1]);
+    run(w, &note.tail);
+}
+
 /// The record's class body: the head protocol words, the state word,
+/// the carried scaffold runs, and the mapped fields between them (see
+/// the [module](self) notes for the offsets).
 /// the carried scaffold runs, and the mapped fields between them (see
 /// the [module](self) notes for the offsets).
 fn write_body(w: &mut DwgMergedWriter, ratio: f64, dist: f64, anchors: [f64; 2], scaffold: &GeneralSegmentScaffold) {
@@ -325,8 +460,9 @@ fn target_segments(doc: &CadDocument, target: Handle) -> Option<Vec<f64>> {
 /// `SvFigureCurveCache` vertex run, closure vertex included when the
 /// figure is closed), or the feature line's site-container edge (the
 /// grading drawings' figure-form labels hang on an edge the same way
-/// the DIST form's do).
-fn target_figure_points(doc: &CadDocument, target: Handle) -> Option<Vec<(Vector2, f64)>> {
+/// the DIST form's do). `pub(crate)`: the note-form reader's corpus
+/// test joins the records' labeled handles through it.
+pub(crate) fn target_figure_points(doc: &CadDocument, target: Handle) -> Option<Vec<(Vector2, f64)>> {
     if arch_of(doc, target).as_deref() == Some("AECC_SVFIGURE") {
         for (_, o) in crate::document::in_key_order(&doc.objects) {
             let crate::objects::ObjectType::Arch(a) = o else { continue };
@@ -352,8 +488,10 @@ fn target_figure_points(doc: &CadDocument, target: Handle) -> Option<Vec<(Vector
 /// straight, the bulge arc's sweep interpolation on a curve (the same
 /// math the map verifies against the corpus's stored anchor points —
 /// `b = tan(theta / 4)`, the center on the chord's left for a positive
-/// sweep, arc-length fraction = angle fraction).
-fn point_at_fraction(p0: (Vector2, f64), p1: (Vector2, f64), fraction: f64) -> [f64; 2] {
+/// sweep, arc-length fraction = angle fraction). `pub(crate)`: the
+/// note-form reader's corpus test verifies the stored anchor point
+/// against this derivation.
+pub(crate) fn point_at_fraction(p0: (Vector2, f64), p1: (Vector2, f64), fraction: f64) -> [f64; 2] {
     let (a, b) = (p0.0, p1.0);
     if p0.1 == 0.0 {
         return [a.x + fraction * (b.x - a.x), a.y + fraction * (b.y - a.y)];
@@ -932,19 +1070,205 @@ mod tests {
         assert_eq!(checked, 4, "the capture's four attached records");
     }
 
+    /// The corpus's note records rebuilt through the writer: all 34
+    /// free-standing note labels rebuild from their decoded typed
+    /// values (`GeneralSegmentNote` + the two style handles), survive
+    /// in the drawing, and every rebuilt record's class body and text
+    /// stream equal its source record's **bit for bit**; one rebuilt
+    /// drawing is saved and re-read and the record reads back with the
+    /// same class body. No corpus byte ships in the tree.
+    #[test]
+    fn the_note_corpus_records_rebuild_bit_for_bit() {
+        let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mut rebuilt = 0;
+        for name in ["Survey-4D.dwg", "Survey-5B.dwg", "Grading-6.dwg", "Grading-7.dwg", "Grading-8.dwg"] {
+            let mut doc = DwgReader::from_file(dir.join(name)).unwrap().read().unwrap();
+            let mut records = Vec::new();
+            for e in doc.entities() {
+                let EntityType::Extended(x) = e else { continue };
+                let ExtendedEntityData::Arch(a) = &x.data else { continue };
+                if a.dxf_name != "AECC_GENERAL_SEGMENT_LABEL" {
+                    continue;
+                }
+                let Some(GeneralSegmentBody::Note(note)) = a.general_segment_body() else { continue };
+                let label = a.segment_label().unwrap();
+                records.push((
+                    x.common.handle,
+                    Handle::new(label.labeled),
+                    note.clone(),
+                    Handle::new(label.label_style),
+                    Handle::new(label.alt_label_style),
+                    class_stream(&doc, x.common.handle),
+                    text_stream(&doc, x.common.handle),
+                ));
+            }
+            for (handle, labeled, note, style, alt_style, class, text) in records {
+                let h = add_general_segment_note(&mut doc, labeled, &note, style, alt_style, None)
+                    .unwrap_or_else(|e| panic!("{name} {handle:?}: the rebuild refuses: {e}"));
+                assert_eq!(class_stream(&doc, h), class, "{name} {handle:?}");
+                assert_eq!(text_stream(&doc, h), text, "{name} {handle:?}: text");
+                rebuilt += 1;
+                if rebuilt == 1 {
+                    // one full file round trip: the written record reads
+                    // back with its class body bit for bit
+                    let path = std::env::temp_dir().join("acadrust_note_rebuild.dwg");
+                    DwgWriter::write_to_file(&path, &doc).unwrap();
+                    let back = DwgReader::from_file(&path).unwrap().read().unwrap();
+                    assert_eq!(class_stream(&back, h), class, "{name} {handle:?}: file round trip");
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+        assert_eq!(rebuilt, 34, "the corpus's 34 free-standing note labels");
+    }
+
+    /// The note writer's named refusals: a target that is not a survey
+    /// figure, carried runs of the wrong widths, a ratio past the
+    /// traverse, and a double of 0 or 1 (the short BD forms). The
+    /// figure-targeted refusals run against the corpus's own survey
+    /// figure; always-on without it: the target-kind refusal.
+    #[test]
+    fn a_note_writer_refuses_the_named_inputs() {
+        let (mut doc, target, style, _alt) = stage();
+        let run = |bits: usize| ClassRun { bytes: vec![0u8; bits.div_ceil(8)], bits };
+        let note = |body_bits: usize| GeneralSegmentNote {
+            head: run(269),
+            mid: run(81),
+            ratio: 0.5,
+            revision: 0x03,
+            anchors: [1.0 / 12.0, 1.0 / 6.0],
+            anchor_point: [2.5, 7.5],
+            body: run(body_bits),
+            tail: run(174),
+            inserted_bits: body_bits - 99,
+        };
+        // the stage's target is a feature line — refused by kind
+        assert!(matches!(
+            add_general_segment_note(&mut doc, target, &note(183), style, style, None),
+            Err(_)
+        ));
+        let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let Ok(mut read) = DwgReader::from_file(dir.join("Survey-4D.dwg")) else { return };
+        let Ok(mut doc) = read.read() else { return };
+        // a real note record's figure and styles: figure 14367's, per
+        // the 2026-12-13 probe (the handle the first note record names
+        // in its slot 2 and its collector styles)
+        let (labeled, style, alt_style) = doc.entities().find_map(|e| {
+            let EntityType::Extended(x) = e else { return None };
+            let ExtendedEntityData::Arch(a) = &x.data else { return None };
+            let Some(GeneralSegmentBody::Note(_)) = a.general_segment_body() else { return None };
+            let label = a.segment_label()?;
+            Some((Handle::new(label.labeled), Handle::new(label.label_style), Handle::new(label.alt_label_style)))
+        }).expect("the corpus's note records carry a figure and styles");
+        // a body run of a width that is not 99 + one of the five note
+        // run widths
+        assert!(matches!(
+            add_general_segment_note(&mut doc, labeled, &note(100), style, alt_style, None),
+            Err(_)
+        ));
+        // a ratio past the traverse
+        let mut past = note(183);
+        past.ratio = 100.5;
+        assert!(matches!(
+            add_general_segment_note(&mut doc, labeled, &past, style, alt_style, None),
+            Err(_)
+        ));
+        // a 0 double (the bit writer's short BD form)
+        let mut zero = note(183);
+        zero.anchor_point = [0.0, 7.5];
+        assert!(matches!(
+            add_general_segment_note(&mut doc, labeled, &zero, style, alt_style, None),
+            Err(_)
+        ));
+        // the correct form writes and reads back as the figure form's
+        // note layout (the written record decodes to the same values)
+        let h = add_general_segment_note(&mut doc, labeled, &note(183), style, alt_style, None).unwrap();
+        let EntityType::Extended(x) = doc.get_entity(h).unwrap() else { panic!("written note missing") };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        let GeneralSegmentBody::Note(back) = a.general_segment_body().unwrap() else { panic!("reads back as the note form") };
+        assert_eq!(back.ratio, 0.5);
+        assert_eq!(back.inserted_bits, 84);
+    }
+
+    /// The corpus's note-form records (`ACADRUST_CIVIL_TUTORIALS_DIR`,
+    /// the survey drawings — the free-standing general labels): all 34
+    /// decode as the note form; every labeled handle resolves to the
+    /// record's `AECC_SVFIGURE`; every ratio resolves inside its
+    /// figure's cached traverse; and every stored anchor point equals
+    /// the crate's traverse interpolation **to the bit** — the arc
+    /// segments included, the arc branch's first verification against
+    /// stored records. Census: 34 notes + the 46 figure-decoded
+    /// attached records = the drawings' 80.
+    #[test]
+    fn the_note_corpus_records_decode_and_verify() {
+        let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let (mut notes, mut figure, mut arcs) = (0usize, 0usize, 0usize);
+        for name in ["Survey-4D.dwg", "Survey-5B.dwg", "Grading-6.dwg", "Grading-7.dwg", "Grading-8.dwg"] {
+            let doc = DwgReader::from_file(dir.join(name)).unwrap().read().unwrap();
+            for e in doc.entities() {
+                let EntityType::Extended(x) = e else { continue };
+                let ExtendedEntityData::Arch(a) = &x.data else { continue };
+                if a.dxf_name != "AECC_GENERAL_SEGMENT_LABEL" {
+                    continue;
+                }
+                match a.general_segment_body() {
+                    Some(GeneralSegmentBody::Note(note)) => {
+                        let label = a.segment_label().expect("the note record's reference slots decode");
+                        assert!(arch_of(&doc, Handle::new(label.labeled)).as_deref() == Some("AECC_SVFIGURE"), "{name}: the labeled record is a survey figure");
+                        let points = target_figure_points(&doc, Handle::new(label.labeled)).expect("the labeled figure's cached traverse");
+                        let segments = segment_lengths(points.iter().copied());
+                        let index = note.ratio.floor() as usize;
+                        assert!(note.ratio >= 0.0 && index < segments.len(), "{name}: the ratio resolves inside the traverse");
+                        let fraction = note.ratio - index as f64;
+                        let computed = point_at_fraction(points[index], points[index + 1], fraction);
+                        if points[index].1 == 0.0 {
+                            assert_eq!(computed, note.anchor_point, "{name}: the anchor point to the bit");
+                        } else {
+                            // an arc-segment note: the crate's bulge
+                            // interpolation agrees to within one ulp of
+                            // the stored point (6 of the 8 arc notes
+                            // bit-exact; the application's expression
+                            // order is not recoverable — the two
+                            // residues differ in the last place). The
+                            // reader carries the stored doubles
+                            // verbatim; the bound bounds the DERIVATION.
+                            let ulp = |a: f64, b: f64| {
+                                (a.to_bits() as i64 - b.to_bits() as i64).abs() <= 1
+                            };
+                            assert!(ulp(computed[0], note.anchor_point[0]) && ulp(computed[1], note.anchor_point[1]), "{name}: the arc anchor within one ulp");
+                            arcs += 1;
+                        }
+                        assert_eq!(note.tail.bits, 174);
+                        assert_eq!(note.body.bits, 99 + note.inserted_bits);
+                        notes += 1;
+                    }
+                    Some(GeneralSegmentBody::FigureAttached(_)) => figure += 1,
+                    other => panic!("{name}: unclassified body {other:?}"),
+                }
+            }
+        }
+        println!("note corpus: {notes} note records ({arcs} on arc segments, bound to one ulp; the straights bit-exact), {figure} figure-attached");
+        assert_eq!(notes, 34, "the corpus's free-standing note labels");
+        assert_eq!(notes + figure, 80, "the survey and grading drawings' 80 records, no census drift");
+    }
+
     /// The corpus sweep (`ACADRUST_CIVIL_TUTORIALS_DIR`): the census of
     /// the general segment labels in the survey and grading drawings —
     /// how many decode as the writer's two attached forms (the capture's
-    /// DIST form, the figure-target form), how many as the capture's
-    /// inserted (dragged-off/reversed) widths, and how many are
-    /// unclassified (the figure form's own inserted-run states, 82 to
-    /// 210 bits). The split is reported, not forced.
+    /// DIST form, the figure-target form), how many as the free-standing
+    /// note form, how many as the capture's inserted (dragged-off/
+    /// reversed) widths, and how many are unclassified. The split is
+    /// reported, not forced.
     #[test]
     fn the_corpus_sweep() {
         let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
         let dir = std::path::PathBuf::from(dir);
         let mut attached = 0;
         let mut figure = 0;
+        let mut note = 0;
         let mut inserted = 0;
         let mut unmapped = 0;
         for name in ["Survey-4D.dwg", "Survey-5B.dwg", "Grading-6.dwg", "Grading-7.dwg", "Grading-8.dwg"] {
@@ -957,7 +1281,7 @@ mod tests {
                 println!("sweep: {name} does not read");
                 continue;
             };
-            let (mut a_count, mut f_count, mut i_count, mut u_count) = (0, 0, 0, 0);
+            let (mut a_count, mut f_count, mut n_count, mut i_count, mut u_count) = (0, 0, 0, 0, 0);
             for e in doc.entities() {
                 let EntityType::Extended(x) = e else { continue };
                 let ExtendedEntityData::Arch(a) = &x.data else { continue };
@@ -967,20 +1291,68 @@ mod tests {
                 match a.general_segment_body() {
                     Some(GeneralSegmentBody::Attached(_)) => a_count += 1,
                     Some(GeneralSegmentBody::FigureAttached(_)) => f_count += 1,
+                    Some(GeneralSegmentBody::Note(_)) => n_count += 1,
                     Some(GeneralSegmentBody::Inserted { .. }) => i_count += 1,
                     None => u_count += 1,
                 }
             }
-            if a_count + f_count + i_count + u_count == 0 {
+            if a_count + f_count + n_count + i_count + u_count == 0 {
                 println!("sweep: {name}: no general segment labels (a rebuilt copy? the corpus census's file is not mounted)");
                 continue;
             }
-            println!("sweep: {name}: {a_count} DIST-attached, {f_count} figure-attached, {i_count} inserted, {u_count} unmapped");
+            println!("sweep: {name}: {a_count} DIST-attached, {f_count} figure-attached, {n_count} note, {i_count} inserted, {u_count} unmapped");
             attached += a_count;
             figure += f_count;
+            note += n_count;
             inserted += i_count;
             unmapped += u_count;
         }
-        println!("sweep: {attached} DIST-attached, {figure} figure-attached, {inserted} inserted, {unmapped} unmapped — the two attached subsets are the writer's forms; the rest is the named refusal census");
+        println!("sweep: {attached} DIST-attached, {figure} figure-attached, {note} note, {inserted} inserted, {unmapped} unmapped — the attached subsets and the note form are the writer's forms; the rest is the named refusal census");
+    }
+}
+
+#[cfg(test)]
+mod corridor_capture_tests {
+    use super::*;
+    use crate::classes::civil::{auto_corridor_feature_line_vertices, GeneralSegmentBody};
+
+    /// The capture's general label on a corridor feature line: its
+    /// figure-attached anchor point is the crate's interpolation over
+    /// the labeled record's site traverse — to the bit. The site
+    /// traverse has no bulge (corridor extraction breaks curves into
+    /// chords), so the linear branch is the one under test.
+    #[test]
+    fn the_corridor_label_anchor_is_the_traverse_interpolation_to_the_bit() {
+        let Some(dir) = std::env::var_os("CORRIDORLABELS_CAP_DIR").map(std::path::PathBuf::from) else { return };
+        let doc = crate::io::dwg::DwgReader::from_file(dir.join("L2_corridor_labels_done.dwg"))
+            .unwrap()
+            .read()
+            .unwrap();
+        let mut labels = Vec::new();
+        for e in doc.entities() {
+            let EntityType::Extended(x) = e else { continue };
+            let ExtendedEntityData::Arch(a) = &x.data else { continue };
+            if a.dxf_name == "AECC_GENERAL_SEGMENT_LABEL" {
+                labels.push(x.common.handle);
+            }
+        }
+        let [h] = labels.as_slice() else { panic!("the capture holds one general label, not {}", labels.len()) };
+        let EntityType::Extended(x) = doc.get_entity(*h).unwrap() else { unreachable!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { unreachable!() };
+        let label = a.segment_label().expect("the label decodes");
+        let GeneralSegmentBody::FigureAttached(body) = a.general_segment_body().expect("the body decodes") else {
+            panic!("the body is not the figure-attached form");
+        };
+        let points = auto_corridor_feature_line_vertices(&doc, Handle::new(label.labeled))
+            .expect("the labeled feature line's traverse");
+        let index = body.ratio.floor() as usize;
+        assert!(index + 1 < points.len(), "the ratio's segment exists");
+        let got = point_at_fraction(
+            (Vector2::new(points[index].point.x, points[index].point.y), points[index].bulge),
+            (Vector2::new(points[index + 1].point.x, points[index + 1].point.y), points[index + 1].bulge),
+            body.ratio - body.ratio.floor(),
+        );
+        assert_eq!(got[0].to_bits(), body.anchor_point[0].to_bits(), "anchor x to the bit");
+        assert_eq!(got[1].to_bits(), body.anchor_point[1].to_bits(), "anchor y to the bit");
     }
 }

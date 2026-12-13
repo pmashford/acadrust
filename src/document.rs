@@ -504,8 +504,12 @@ pub struct HeaderVariables {
     pub current_entity_color: Color,
     /// CELWEIGHT - Current line weight
     pub current_line_weight: i16,
-    /// CEPSNTYPE - Current plot style name type
+    /// CEPSNTYPE - Current plot style name type (0 ByLayer, 1 ByBlock,
+    /// 2 the dictionary default, 3 the style in `current_plotstyle_handle`)
     pub current_plotstyle_type: i16,
+    /// CEPSNID - The current plot style when CEPSNTYPE is 3: a placeholder
+    /// in the ACAD_PLOTSTYLENAME dictionary
+    pub current_plotstyle_handle: Handle,
     /// ENDCAPS - Line end cap style
     pub end_caps: i16,
     /// JOINSTYLE - Line join style
@@ -1037,6 +1041,7 @@ impl Default for HeaderVariables {
             current_entity_color: Color::ByLayer,
             current_line_weight: -1, // ByLayer
             current_plotstyle_type: 0,
+            current_plotstyle_handle: Handle::NULL,
             end_caps: 0,
             join_style: 0,
             lineweight_display: false,
@@ -4110,7 +4115,12 @@ impl CadDocument {
         Some(entity)
     }
 
-    /// Remove an entity by handle.
+    /// Remove an entity by handle, and take it off its block record's
+    /// `entity_handles`.
+    ///
+    /// The result is not for [`restore_entity_arc`](Self::restore_entity_arc),
+    /// which expects the listing to be still there; use
+    /// [`remove_entity_arc`](Self::remove_entity_arc) for that.
     ///
     /// Arch entities anchored to this one (a door, window, opening, or
     /// window corner on a wall) are removed with it, along with the anchor and
@@ -4141,11 +4151,31 @@ impl CadDocument {
                 continue;
             };
             let entity = Arc::try_unwrap(entity).unwrap_or_else(|arc| (*arc).clone());
+            self.unlist_entity(handle, entity.common().owner_handle);
             if removed.is_none() {
                 removed = Some(entity);
             }
         }
         removed
+    }
+
+    /// Take `handle` off the block record that lists it. The owner is tried
+    /// first; the other records only if it does not list the handle. Searching
+    /// from the end keeps erasing recently added entities cheap.
+    fn unlist_entity(&mut self, handle: Handle, owner: Handle) {
+        let unlist = |record: &mut BlockRecord| {
+            let members = &mut record.entity_handles;
+            let index = members.iter().rposition(|member| *member == handle);
+            index.map(|index| members.remove(index)).is_some()
+        };
+        let in_owner = self
+            .block_records
+            .iter_mut()
+            .find(|record| record.handle == owner)
+            .is_some_and(unlist);
+        if !in_owner {
+            self.block_records.iter_mut().any(unlist);
+        }
     }
 
     /// Add a new paper space layout to the document.
