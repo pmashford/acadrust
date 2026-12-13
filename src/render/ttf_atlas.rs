@@ -251,6 +251,7 @@ mod tests {
                 insert_path: std::sync::Arc::from([]),
             },
             order: 1,
+            clips: Vec::new(),
         };
         let unclamped = rasterized_height(
             &run,

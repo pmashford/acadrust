@@ -105,14 +105,17 @@ pub(crate) fn point_chains(point: &Point, mode: i16, size: f64) -> Vec<Vec<Vecto
     match shape {
         0 => chains.push(vec![point.location, point.location]),
         2 => {
-            chains.push(vec![map(-half, 0.0), map(half, 0.0)]);
-            chains.push(vec![map(0.0, -half), map(0.0, half)]);
+            // The plus runs past a circle or square: PDSIZE each way.
+            let arm = half * 2.0;
+            chains.push(vec![map(-arm, 0.0), map(arm, 0.0)]);
+            chains.push(vec![map(0.0, -arm), map(0.0, arm)]);
         }
         3 => {
-            chains.push(vec![map(-half, -half), map(half, half)]);
-            chains.push(vec![map(-half, half), map(half, -half)]);
+            let arm = half * std::f64::consts::SQRT_2;
+            chains.push(vec![map(-arm, -arm), map(arm, arm)]);
+            chains.push(vec![map(-arm, arm), map(arm, -arm)]);
         }
-        4 => chains.push(vec![map(0.0, -half), map(0.0, half)]),
+        4 => chains.push(vec![point.location, map(0.0, half)]),
         _ => {}
     }
     if square {
@@ -333,7 +336,36 @@ pub(crate) fn to_world(hatch: &Hatch, point: Vector3) -> Vector3 {
     Matrix3::arbitrary_axis(hatch.normal) * point
 }
 
+/// The two triangles of a four-cornered ring that crosses itself, meeting at
+/// the crossing: how a SOLID with its corners given "out of order" shows. A
+/// fan over such a ring fills a shape that is not there.
+fn bow_tie(ring: &[Vector3]) -> Option<Vec<Vector3>> {
+    let &[a, b, c, d] = ring else { return None };
+    // Where segment pq meets rs, if each crosses the other between its ends.
+    let meet = |p: Vector3, q: Vector3, r: Vector3, s: Vector3| {
+        let side = (q - p).cross(&(s - r));
+        let over = side.dot(&side);
+        if over <= 1e-24 {
+            return None;
+        }
+        let t = (r - p).cross(&(s - r)).dot(&side) / over;
+        let u = (r - p).cross(&(q - p)).dot(&side) / over;
+        let x = p + (q - p) * t;
+        // Edges of a warped face can pass each other without meeting.
+        let meets = (x - (r + (s - r) * u)).length() <= 1e-9 * (q - p).length();
+        (meets && t > 1e-9 && t < 1.0 - 1e-9 && u > 1e-9 && u < 1.0 - 1e-9).then_some(x)
+    };
+    if let Some(x) = meet(a, b, c, d) {
+        Some(vec![a, x, d, x, b, c])
+    } else {
+        meet(b, c, d, a).map(|x| vec![a, b, x, x, c, d])
+    }
+}
+
 pub(crate) fn fan_triangles(ring: &[Vector3]) -> Vec<Vector3> {
+    if let Some(bow_tie) = bow_tie(ring) {
+        return bow_tie;
+    }
     if ring.len() < 3 {
         return Vec::new();
     }

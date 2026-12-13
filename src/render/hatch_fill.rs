@@ -88,7 +88,10 @@ pub(crate) fn solid_hatch(
             }
         }
     }
-    let points: Vec<Vector3> = triangles.iter().copied().map(V::to_point).collect();
+    let mut points: Vec<Vector3> = triangles.iter().copied().map(V::to_point).collect();
+    if hatch.gradient_color.is_enabled() {
+        points = subdivided(points, 48.0);
+    }
     let colors = if hatch.gradient_color.is_enabled() {
         gradient_colors(hatch, &points, color_of)
     } else {
@@ -99,6 +102,34 @@ pub(crate) fn solid_hatch(
         .map(|point| to_world(hatch, point))
         .collect();
     (points, colors)
+}
+
+/// Splits triangles until no side is longer than the whole area's diagonal
+/// over `parts`, so colours given at the corners follow a curved ramp.
+fn subdivided(points: Vec<Vector3>, parts: f64) -> Vec<Vector3> {
+    let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &points {
+        low = [low[0].min(p.x), low[1].min(p.y)];
+        high = [high[0].max(p.x), high[1].max(p.y)];
+    }
+    let limit = ((high[0] - low[0]).hypot(high[1] - low[1]) / parts).max(1e-9);
+    let mut todo: Vec<[Vector3; 3]> = points.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+    let mut out = Vec::new();
+    while let Some(t) = todo.pop() {
+        let sides = [(0, 1, 2), (1, 2, 0), (2, 0, 1)];
+        let (a, b, c) = sides
+            .into_iter()
+            .max_by(|x, y| (t[x.1] - t[x.0]).length_squared().total_cmp(&(t[y.1] - t[y.0]).length_squared()))
+            .unwrap();
+        if (t[b] - t[a]).length_squared() <= limit * limit || out.len() > 60_000 {
+            out.extend(t);
+        } else {
+            let middle = (t[a] + t[b]) * 0.5;
+            todo.push([t[a], middle, t[c]]);
+            todo.push([middle, t[b], t[c]]);
+        }
+    }
+    out
 }
 
 fn append_parity(rings: &[Vec<V>], parents: &[Option<usize>], index: usize, out: &mut Vec<V>) {
@@ -160,20 +191,52 @@ fn triangulate(outer: &[V], holes: &[&[V]]) -> Vec<V> {
         .collect()
 }
 
+/// A point of `ring` that is not on `other`'s boundary, where inside and
+/// outside can be told apart: loops of a hatch often share corners and
+/// edges. A corner when one is clear, else the middle of an edge.
+fn clear_of(ring: &[V], other: &[V]) -> Vector2 {
+    let corners = ring.iter().map(|p| Vector2::new(p.x, p.y));
+    let middles = (0..ring.len()).map(|i| {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        Vector2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+    });
+    corners
+        .chain(middles)
+        .find(|point| !on_boundary(other, *point))
+        .unwrap_or(Vector2::new(ring[0].x, ring[0].y))
+}
+
+fn on_boundary(ring: &[V], point: Vector2) -> bool {
+    (0..ring.len()).any(|i| {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let long = dx * dx + dy * dy;
+        let along = if long > 0.0 {
+            (((point.x - a.x) * dx + (point.y - a.y) * dy) / long).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (x, y) = (a.x + along * dx - point.x, a.y + along * dy - point.y);
+        // A millionth of the edge: drawing coordinates can be in the millions.
+        x * x + y * y <= (long * 1e-12).max(1e-12)
+    })
+}
+
 fn parents_of(rings: &[Vec<V>], text_boxes: &[bool]) -> Vec<Option<usize>> {
     let mut parents = vec![None; rings.len()];
     for (index, ring) in rings.iter().enumerate() {
-        let sample = Vector2::new(ring[0].x, ring[0].y);
+        let area = signed_area(ring).abs();
         let mut parent = None;
         let mut parent_area = f64::MAX;
         for (other, candidate) in rings.iter().enumerate() {
             if other == index || text_boxes[other] {
                 continue;
             }
-            let area = signed_area(candidate).abs();
-            if area < parent_area && contains(candidate, sample) {
+            let around = signed_area(candidate).abs();
+            if around < parent_area && around > area && contains(candidate, clear_of(ring, candidate))
+            {
                 parent = Some(other);
-                parent_area = area;
+                parent_area = around;
             }
         }
         parents[index] = parent;
@@ -243,7 +306,7 @@ fn sample_gradient(
     if gradient.colors.is_empty() {
         return [255, 255, 255];
     }
-    if gradient.colors.len() == 1 || gradient.is_single_color {
+    if gradient.colors.len() == 1 {
         let base = color_of(gradient.colors[0].color);
         let tint = gradient.color_tint.clamp(0.0, 1.0);
         return [

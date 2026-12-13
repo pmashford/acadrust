@@ -236,6 +236,10 @@ mod primitives;
 mod text;
 
 pub(crate) use dimensions::explode_dimension_with_style;
+pub(crate) use leaders::{
+    explode_multileader, leader_common, leader_line_path, line_arrowhead_handle,
+    line_arrowhead_size,
+};
 use dimensions::*;
 pub(crate) use hatch::hatch_area;
 pub(crate) use hatch::{explode_hatch_bounded, MAX_HATCH_PATTERN_LINES};
@@ -253,6 +257,24 @@ fn explode_mline(mline: &MLine) -> Vec<EntityType> {
     let n = mline.vertices.len();
     if n < 2 {
         return Vec::new();
+    }
+
+    // A drawing read from file says how far along each vertex's miter every
+    // element of the style runs.
+    let elements = mline.vertices.iter().map(|v| v.segments.len()).min().unwrap_or(0);
+    if elements > 0 && mline.vertices.iter().all(|v| v.segments[..elements].iter().all(|s| !s.parameters.is_empty())) {
+        let at = |i: usize, element: usize| {
+            let v = &mline.vertices[i];
+            v.position + v.miter.normalize() * v.segments[element].parameters[0]
+        };
+        let closed = mline.flags.contains(MLineFlags::CLOSED) && n > 2;
+        let mut result = Vec::new();
+        for element in 0..elements {
+            for i in 0..if closed { n } else { n - 1 } {
+                result.push(line_entity(at(i, element), at((i + 1) % n, element), 0.0, mline.normal, &mline.common));
+            }
+        }
+        return result;
     }
 
     let offsets =

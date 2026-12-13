@@ -66,6 +66,11 @@ fn source_state_diagnostics(document: &CadDocument, diagnostics: &mut Vec<ReadDi
             }
         }
     }
+    let blocks_by_handle: HashMap<Handle, &crate::tables::BlockRecord> = document
+        .block_records
+        .iter()
+        .map(|record| (record.handle, record))
+        .collect();
     for entity in &document.entities {
         let common = entity.common();
         let handle = common.handle;
@@ -74,10 +79,7 @@ fn source_state_diagnostics(document: &CadDocument, diagnostics: &mut Vec<ReadDi
             EntityType::BlockEnd(_) => ("ENDBLK", true),
             _ => continue,
         };
-        let record = document
-            .block_records
-            .iter()
-            .find(|record| record.handle == common.owner_handle);
+        let record = blocks_by_handle.get(&common.owner_handle).copied();
         match record {
             None => report(
                 "orphan-block-marker",
@@ -110,11 +112,16 @@ fn source_state_diagnostics(document: &CadDocument, diagnostics: &mut Vec<ReadDi
             }
         }
     }
+    let layers_by_handle: HashMap<Handle, &str> = document
+        .layers
+        .iter()
+        .map(|layer| (layer.handle, layer.name.as_str()))
+        .collect();
     for entity in document.entities() {
         let common = entity.common();
         let kind = entity.as_entity().entity_type();
         if let Some(layer_handle) = common.layer_handle.filter(|handle| !handle.is_null()) {
-            match document.layers.iter().find(|layer| layer.handle == layer_handle) {
+            match layers_by_handle.get(&layer_handle).copied() {
                 None => report(
                     "unresolved-layer-handle",
                     common.handle,
@@ -127,9 +134,9 @@ fn source_state_diagnostics(document: &CadDocument, diagnostics: &mut Vec<ReadDi
                     ),
                 ),
                 // A hidden per-viewport override record reads as its base layer.
-                Some(layer)
-                    if !layer.name.eq_ignore_ascii_case(&common.layer)
-                        && !viewport_override_base_layer(&layer.name)
+                Some(layer_name)
+                    if !layer_name.eq_ignore_ascii_case(&common.layer)
+                        && !viewport_override_base_layer(layer_name)
                             .is_some_and(|base| base.eq_ignore_ascii_case(&common.layer)) =>
                 {
                     report(
@@ -140,7 +147,7 @@ fn source_state_diagnostics(document: &CadDocument, diagnostics: &mut Vec<ReadDi
                             "{kind} {:#X} names layer {:?} but references {:?} ({:#X})",
                             common.handle.value(),
                             common.layer,
-                            layer.name,
+                            layer_name,
                             layer_handle.value()
                         ),
                     )

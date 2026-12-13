@@ -10,8 +10,9 @@ use crate::types::Vector3;
 /// A denser pattern is drawn as one continuous run. Its dashes are far below
 /// a pixel at any zoom that shows the whole curve, and without a bound a small
 /// `LTSCALE` on a long polyline emits millions of strokes: a continuous line
-/// is also what such a pattern looks like on screen.
-pub(crate) const MAX_PATTERN_REPEATS: f64 = 50_000.0;
+/// is also what such a pattern looks like on screen. BricsCAD plots continuous
+/// past about this many.
+pub(crate) const MAX_PATTERN_REPEATS: f64 = 10_000.0;
 
 /// Whole pattern repeats that fit `length`, or `None` when the pattern is too
 /// dense to draw (see [`MAX_PATTERN_REPEATS`]).
@@ -20,12 +21,62 @@ pub(crate) fn pattern_repeats(length: f64, period: f64) -> Option<f64> {
     (repeats <= MAX_PATTERN_REPEATS).then_some(repeats)
 }
 
+/// How AutoCAD and BricsCAD fit a pattern that starts with a dash: every
+/// element keeps its length and the two end dashes take up what is left over,
+/// each at least half the first dash. Returns the whole repeats between them and
+/// the end dash, or `None` when the curve is too short to dash.
+pub(crate) fn fit_ends(length: f64, elements: &[f64]) -> Option<(usize, f64)> {
+    let dash = *elements.first().filter(|&&e| e > 0.0)?;
+    let period: f64 = elements.iter().map(|element| element.abs()).sum();
+    let repeats = (length / period + 1e-9).floor() - 1.0;
+    if !(0.0..=MAX_PATTERN_REPEATS).contains(&repeats) {
+        return None;
+    }
+    let end = (length - (repeats * period + period - dash)) / 2.0;
+    Some((repeats as usize, end))
+}
+
 /// Signed pattern element. Positive is a dash, negative a gap, zero a dot.
 pub(crate) fn fit_runs(length: f64, elements: &[f64]) -> Vec<Run> {
     if length <= 1e-9 {
         return Vec::new();
     }
     let period: f64 = elements.iter().map(|element| element.abs()).sum();
+    if elements.len() > 1 && elements[0] > 0.0 && period > 1e-12 {
+        let Some((repeats, end)) = fit_ends(length, elements) else {
+            return vec![Run::Dash {
+                start: 0.0,
+                end: length,
+            }];
+        };
+        let mut runs = vec![Run::Dash { start: 0.0, end }];
+        let mut cursor = end;
+        for repeat in 0..=repeats {
+            for (index, element) in elements.iter().enumerate().skip(1) {
+                if *element > 0.0 {
+                    runs.push(Run::Dash {
+                        start: cursor,
+                        end: cursor + element,
+                    });
+                } else if *element == 0.0 && index > 0 {
+                    runs.push(Run::Dot { at: cursor });
+                }
+                cursor += element.abs();
+            }
+            if repeat < repeats {
+                runs.push(Run::Dash {
+                    start: cursor,
+                    end: cursor + elements[0],
+                });
+                cursor += elements[0];
+            }
+        }
+        runs.push(Run::Dash {
+            start: cursor,
+            end: length,
+        });
+        return runs;
+    }
     let repeats = match pattern_repeats(length, period) {
         Some(repeats) if !elements.is_empty() && period > 1e-12 => repeats,
         _ => {

@@ -1012,6 +1012,9 @@ impl MTextParser {
                 .clone_from(&SpanProperties::default());
             return;
         }
+        if expr.starts_with('x') {
+            self.current_paragraph.properties.in_text_heights = true;
+        }
         let chars: Vec<char> = expr.chars().collect();
         let mut i = 0;
 

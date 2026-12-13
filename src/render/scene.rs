@@ -266,6 +266,10 @@ pub struct GlyphRun {
     /// like an INSERT's children: each entity of the anonymous block of a
     /// dimension, and the border of a viewport (drawn after its content).
     pub order: u32,
+    /// Polygons this run crosses (viewport or block clips), in the space of
+    /// `anchor`: draw only what is inside all of them. Empty when the run is
+    /// wholly inside.
+    pub clips: Vec<std::sync::Arc<[crate::types::Vector2]>>,
 }
 
 /// A decoded raster placed on a quad, or on the clip polygon's triangles.

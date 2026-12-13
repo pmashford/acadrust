@@ -161,6 +161,10 @@ pub struct CompileOptions {
     /// specific viewport is still honored inside that viewport, and
     /// entities flagged invisible are still dropped. Defaults to `false`.
     pub include_hidden_layers: bool,
+    /// Text drawn as strokes (SHX) also gets a [`GlyphRun`] with no font and
+    /// opacity 0, its `width_factor` the drawn width in text heights, so a
+    /// writer can lay invisible text over the strokes for search and copying.
+    pub searchable_shape_text: bool,
     /// Compile the drawing as it plots: an entity whose layer is set not to
     /// plot ([`Layer::is_plottable`](crate::tables::Layer::is_plottable)
     /// false) or is `Defpoints`, which never plots, is skipped with reason
@@ -223,6 +227,7 @@ impl Default for CompileOptions {
             solid_style: SolidStyle::ShadedWithEdges,
             chord_tolerance: None,
             include_hidden_layers: false,
+            searchable_shape_text: false,
             skip_non_plot_layers: false,
             max_vertices: None,
             max_hatch_pattern_lines: None,

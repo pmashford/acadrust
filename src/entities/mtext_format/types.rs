@@ -280,6 +280,9 @@ impl StackingData {
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParagraphProperties {
+    /// The code was written `\px...;`: its indents, margins and tab stops are
+    /// in text heights, not drawing units.
+    pub in_text_heights: bool,
     /// Paragraph alignment from `q<char>`.
     pub alignment: Option<MTextParagraphAlignment>,
     /// First-line indent from `i<n>`.
@@ -1016,6 +1019,9 @@ impl MTextDocument {
             let para_props = &paragraph.properties;
             if para_has_props(para_props) {
                 result.push_str("\\p");
+                if para_props.in_text_heights {
+                    result.push('x');
+                }
                 if let Some(ref align) = para_props.alignment {
                     match align {
                         MTextParagraphAlignment::Left => result.push_str("ql"),

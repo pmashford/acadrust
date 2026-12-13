@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::document::CadDocument;
-use crate::entities::{EntityType, Insert, LwPolyline, Text};
-use crate::types::{Handle, Matrix3, Matrix4, Transform, Vector2, Vector3};
+use crate::document::{CadDocument, SeededMap};
+use crate::entities::{EntityType, Insert, LineSpacingStyle, LwPolyline, Text, TextHorizontalAlignment, TextVerticalAlignment};
+use crate::types::{Color, Handle, Matrix3, Matrix4, Transform, Vector2, Vector3};
 
 use super::curves::{
     arc_curve, arc_points, boundary_curves, bulge_curve, circle_curve, circle_points, curve_ends,
@@ -60,10 +60,19 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         sheet,
         pattern_scale: 1.0,
         block_scale: 1.0,
+        view_height: 0.0,
+        view_turn: 0.0,
         viewport_frozen: HashSet::new(),
+        layers: doc
+            .layers
+            .iter()
+            .map(|layer| (layer.name.clone(), LayerInfo::of(doc, &layer.name)))
+            .collect(),
+        sort_tables: sort_tables_by_owner(doc),
         solid_style: options.solid_style,
         chord_tolerance: options.chord_tolerance,
         include_hidden_layers: options.include_hidden_layers,
+        searchable_shape_text: options.searchable_shape_text,
         skip_non_plot_layers: options.skip_non_plot_layers,
         linetypes: options.linetypes,
         curve_samples: options.curve_samples,
@@ -267,12 +276,23 @@ struct Compiler<'a> {
     /// and mark offsets grow with the insert like the marks themselves (which
     /// are drawn through [`Self::active_transform`]). See [`insert_block_scale`].
     block_scale: f64,
+    /// Height of the view being drawn, in its own units; 0 when unknown.
+    view_height: f64,
+    /// How far the viewport being drawn turns the model on the paper.
+    view_turn: f64,
     viewport_frozen: HashSet<Handle>,
+    /// What the layer table says of each layer, looked up once: asked for every
+    /// entity in every viewport.
+    layers: HashMap<String, LayerInfo>,
+    /// Draw order tables by the block that owns them, for blocks without an
+    /// extension dictionary: asked for every insert.
+    sort_tables: HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
     solid_style: super::SolidStyle,
     /// ACIS chord tolerance from [`CompileOptions::chord_tolerance`](super::CompileOptions::chord_tolerance).
     chord_tolerance: Option<f64>,
     /// From [`CompileOptions::include_hidden_layers`](super::CompileOptions::include_hidden_layers).
     include_hidden_layers: bool,
+    searchable_shape_text: bool,
     /// From [`CompileOptions::skip_non_plot_layers`](super::CompileOptions::skip_non_plot_layers).
     skip_non_plot_layers: bool,
     /// Transform of the entity currently being emitted. This lets helpers
@@ -330,6 +350,36 @@ struct PatternTable {
     elements: Vec<Vec<f64>>,
     index: HashMap<Vec<u64>, u32>,
 }
+
+/// A TEXT justified to its middle or bottom also saves where its baseline
+/// starts (the insertion point), as worked out from the font's own middle and
+/// descenders. Stand it there instead of measuring again, when what is saved
+/// can be a baseline: near the alignment point and not on it.
+fn use_saved_baseline(label: &mut super::text_draw::GlyphLabel<'_>) {
+    const MIDDLE: u8 = 4;
+    if !label.use_alignment
+        || (label.vertical == 0 && label.horizontal != MIDDLE)
+        || label.backward
+        || label.upside_down
+    {
+        return;
+    }
+    let up = Matrix3::rotation_z(label.rotation) * Vector3::UNIT_Y;
+    let saved = label.insertion - label.alignment;
+    let rise = saved.dot(&up);
+    if saved.length() < 1e-9 || rise.abs() > 1.5 * label.height.abs() {
+        return;
+    }
+    label.alignment = label.alignment + up * rise;
+    label.vertical = 0;
+    if label.horizontal == MIDDLE {
+        label.horizontal = 1;
+    }
+}
+
+/// A MTEXT line's pitch in text heights at single spacing: five thirds, which
+/// is what BricsCAD plots.
+const PITCH: f64 = 5.0 / 3.0;
 
 impl PatternTable {
     fn intern(&mut self, elements: &[f64]) -> u32 {
@@ -415,7 +465,7 @@ struct ViewportCull {
 /// (all array cells together; the attributes of a nested insert count with
 /// that insert). Entities that draw nothing are absent; an entity that may
 /// draw outside any box it measures has [`UNBOUNDED`] and is never culled.
-type ModelBounds = HashMap<(Handle, Handle), (Vector3, Vector3)>;
+type ModelBounds = SeededMap<(Handle, Handle), (Vector3, Vector3)>;
 
 /// Extents measured under one visual style.
 struct MeasuredBounds {
@@ -427,7 +477,7 @@ struct MeasuredBounds {
     /// For keys whose entities draw complex linetype text or shapes: how far
     /// those reach beyond the curve, measured under `pattern_scale` with no
     /// viewport transform.
-    reach: HashMap<(Handle, Handle), f64>,
+    reach: SeededMap<(Handle, Handle), f64>,
 }
 
 /// Box of an entity that must not be culled: its centre is not finite, which
@@ -444,6 +494,14 @@ const UNBOUNDED: (Vector3, Vector3) = (
         z: f64::INFINITY,
     },
 );
+
+/// What [`Compiler::push_run`] takes from the font a run is drawn with.
+struct GlyphRunFont {
+    name: String,
+    path: std::path::PathBuf,
+    width_factor: f64,
+    opacity: f32,
+}
 
 /// A resolved TrueType font. `path` is empty when the bytes came from
 /// `CompileOptions::font_files`; `name` is the lower-case file name.
@@ -641,12 +699,159 @@ impl Compiler<'_> {
             || center.y - reach_y > high.y + slack
     }
 
+    /// Compute conservative model-space bounding boxes analytically from the
+    /// document's geometry, once per compile, so every model viewport —
+    /// including the first — culls entities outside its clip boundary without
+    /// walking or tessellating the entire model into a scratch scene.
+    fn analytic_model_bounds(&mut self) -> Option<usize> {
+        if self.measuring {
+            return None;
+        }
+        if !self.model_bounds.is_empty() {
+            return Some(0);
+        }
+        let mut bounds: ModelBounds = SeededMap::default();
+        let mut reach: SeededMap<(Handle, Handle), f64> = SeededMap::default();
+        let Some(record) = self.doc.block_records.get("*Model_Space") else {
+            self.model_bounds.push(MeasuredBounds {
+                visual: self.visual.clone(),
+                pattern_scale: 1.0,
+                boxes: bounds,
+                reach,
+            });
+            return Some(0);
+        };
+        let ctx = BoundsCtx::new(self.doc);
+        let mut block_cache: HashMap<String, Option<((Vector3, Vector3), f64)>> = HashMap::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        visiting.insert("*model_space".to_string());
+        bounds.reserve(record.entity_handles.len());
+        for &handle in &record.entity_handles {
+            let Some(entity) = self.doc.get_entity(handle) else {
+                continue;
+            };
+            if let EntityType::Insert(insert) = entity {
+                let mut top_box: Option<(Vector3, Vector3)> = None;
+                let mut top_reach: f64 = 0.0;
+                let cells = cell_transforms(insert);
+                if cells.is_empty() {
+                    continue;
+                }
+                if let Some(child_rec) = self.doc.block_records.get(&insert.block_name) {
+                    if !is_unresolved_xref(child_rec) {
+                        let key = insert.block_name.to_ascii_lowercase();
+                        if !visiting.contains(&key) {
+                            visiting.insert(key.clone());
+                            let base = Transform::from_translation(child_rec.base_point * -1.0);
+                            let cell_xforms: Vec<Transform> =
+                                cells.iter().map(|c| base.then(c)).collect();
+                            let ins_bscale = insert_block_scale(insert).abs().max(1.0);
+                            let ins_lt_reach = ctx.effective_lt_reach(&insert.common, 0.0) * ins_bscale;
+                            let ins_layer = if insert.common.layer.is_empty() {
+                                "0"
+                            } else {
+                                insert.common.layer.as_str()
+                            };
+                            bounds.reserve(child_rec.entity_handles.len());
+                            for &child_h in &child_rec.entity_handles {
+                                let Some(child_ent) = self.doc.get_entity(child_h) else {
+                                    continue;
+                                };
+                                let Some((local_box, local_reach)) = ctx.entity_bounds(
+                                    child_ent,
+                                    ins_layer,
+                                    ins_lt_reach,
+                                    &mut block_cache,
+                                    &mut visiting,
+                                ) else {
+                                    continue;
+                                };
+                                let mut world_box: Option<(Vector3, Vector3)> = None;
+                                if is_unbounded(local_box) {
+                                    world_box = Some(UNBOUNDED);
+                                } else {
+                                    for xf in &cell_xforms {
+                                        let tb = transform_bounds(xf, local_box.0, local_box.1);
+                                        world_box = merge_opt_bounds(world_box, Some(tb));
+                                    }
+                                }
+                                let scaled_reach = local_reach * ins_bscale;
+                                if let Some(wb) = world_box {
+                                    bounds.insert((handle, child_h), wb);
+                                    top_box = merge_opt_bounds(top_box, Some(wb));
+                                    if scaled_reach > 0.0 {
+                                        reach.insert((handle, child_h), scaled_reach);
+                                        top_reach = top_reach.max(scaled_reach);
+                                    }
+                                }
+                            }
+                            visiting.remove(&key);
+                        }
+                    }
+                }
+                let first = cells
+                    .first()
+                    .map_or(Vector3::ZERO, |c| c.apply(Vector3::ZERO));
+                for attribute in &insert.attributes {
+                    if attribute.flags.invisible {
+                        continue;
+                    }
+                    let use_align = attribute.horizontal_alignment as u8 != 0
+                        || attribute.vertical_alignment as u8 != 0;
+                    let ab = ctx.text_like_bounds(
+                        &attribute.value,
+                        attribute.insertion_point,
+                        use_align.then_some(attribute.alignment_point),
+                        attribute.height,
+                        attribute.width_factor,
+                        &attribute.text_style,
+                        attribute.normal,
+                        attribute.thickness,
+                    );
+                    if is_unbounded(ab) {
+                        top_box = Some(UNBOUNDED);
+                        break;
+                    }
+                    for cell in &cells {
+                        let shift = cell.apply(Vector3::ZERO) - first;
+                        top_box = merge_opt_bounds(top_box, Some((ab.0 + shift, ab.1 + shift)));
+                    }
+                }
+                if let Some(tb) = top_box {
+                    bounds.insert((handle, handle), tb);
+                    if top_reach > 0.0 {
+                        reach.insert((handle, handle), top_reach);
+                    }
+                }
+            } else if let Some((b, r)) = ctx.entity_bounds(
+                entity,
+                "0",
+                0.0,
+                &mut block_cache,
+                &mut visiting,
+            ) {
+                bounds.insert((handle, handle), b);
+                if r > 0.0 {
+                    reach.insert((handle, handle), r);
+                }
+            }
+        }
+        self.model_bounds.push(MeasuredBounds {
+            visual: self.visual.clone(),
+            pattern_scale: 1.0,
+            boxes: bounds,
+            reach,
+        });
+        Some(0)
+    }
+
     /// Measure [`Self::model_bounds`] for the current visual style, from the
     /// second model viewport of a sheet on: draw each top-level model entity
     /// alone into a scratch scene and keep the extents of what it emitted.
     /// Returns the index of those extents, `None` while already measuring.
     /// Font lookups made here are forgotten, so the scene records exactly the
     /// fonts of what the viewports draw.
+    #[allow(dead_code)]
     fn measure_model_bounds(&mut self) -> Option<usize> {
         if self.measuring {
             return None;
@@ -658,8 +863,8 @@ impl Compiler<'_> {
         {
             return Some(index);
         }
-        let mut bounds = HashMap::new();
-        let mut reach: HashMap<(Handle, Handle), f64> = HashMap::new();
+        let mut bounds = SeededMap::default();
+        let mut reach: SeededMap<(Handle, Handle), f64> = SeededMap::default();
         let Some(record) = self.doc.block_records.get("*Model_Space") else {
             self.model_bounds.push(MeasuredBounds {
                 visual: self.visual.clone(),
@@ -808,10 +1013,15 @@ impl Compiler<'_> {
     }
 
     fn note_missing_shape_file(&mut self, style_name: &str) {
-        let file = self
-            .doc
-            .text_styles
-            .get(style_name)
+        let style = super::style::text_style(self.doc, style_name);
+        if style.is_none() && style_name.starts_with('\u{0}') {
+            let lost = "linetype shape file (its style is not in the drawing)".to_string();
+            if !self.scene.missing_fonts.contains(&lost) {
+                self.scene.missing_fonts.push(lost);
+            }
+            return;
+        }
+        let file = style
             .map(|style| style.font_file.as_str())
             .filter(|file| !file.is_empty())
             .unwrap_or(style_name);
@@ -945,7 +1155,11 @@ impl Compiler<'_> {
             return;
         }
         let layer = effective_layer_of(entity.common(), frame);
-        if !self.include_hidden_layers && layer_is_hidden(self.doc, &layer) {
+        let on_layer = match self.layers.get(layer) {
+            Some(info) => *info,
+            None => LayerInfo::of(self.doc, layer),
+        };
+        if !self.include_hidden_layers && on_layer.hidden {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: format!("layer {layer} is off or frozen"),
@@ -953,7 +1167,7 @@ impl Compiler<'_> {
             });
             return;
         }
-        if self.skip_non_plot_layers && layer_is_not_plotted(self.doc, &layer) {
+        if self.skip_non_plot_layers && on_layer.not_plotted {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: format!("layer {layer} is not plotted"),
@@ -961,7 +1175,7 @@ impl Compiler<'_> {
             });
             return;
         }
-        if self.layer_frozen_in_viewport(&layer) {
+        if on_layer.handle.is_some_and(|handle| self.viewport_frozen.contains(&handle)) {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: format!("layer {layer} is frozen in this viewport"),
@@ -982,7 +1196,10 @@ impl Compiler<'_> {
             }
             EntityType::LwPolyline(poly) => {
                 if has_width(poly) {
-                    let triangles = world(transform, lwpolyline_wide_triangles(poly));
+                    let triangles = match self.dashed_wide_triangles(poly, transform, entity, frame, &source) {
+                        Some(dashed) => dashed,
+                        None => world(transform, lwpolyline_wide_triangles(poly)),
+                    };
                     if self.doc.header.fill_mode {
                         self.emit_fill(&triangles, entity, frame, source, false);
                     } else {
@@ -1054,7 +1271,11 @@ impl Compiler<'_> {
             EntityType::Point(point) => {
                 let mut size = self.doc.header.point_display_size;
                 if size <= 1e-9 {
-                    size = 1.0;
+                    let percent = if size < -1e-9 { -size } else { 5.0 };
+                    size = match self.view_height {
+                        height if height > 0.0 => height * percent / 100.0,
+                        _ => 1.0,
+                    };
                 }
                 let mode = self.doc.header.point_display_mode;
                 for chain in point_chains(point, mode, size) {
@@ -1257,6 +1478,29 @@ impl Compiler<'_> {
                     // nothing there either.
                     return;
                 }
+                let style = self.styles.share(resolve_style(
+                    self.doc,
+                    entity.common(),
+                    frame,
+                    &self.visual,
+                    self.sheet,
+                ));
+                let marks = pattern_elements(
+                    self.doc,
+                    entity.common(),
+                    frame,
+                    &self.visual,
+                    self.pattern_scale,
+                    self.block_scale,
+                );
+                let marks = self.drawable_marks(marks);
+                let has_complex = marks.iter().any(is_complex_mark);
+                let lengths: Vec<f64> = if self.measuring {
+                    Vec::new()
+                } else {
+                    marks.iter().map(|mark| mark.length).collect()
+                };
+                let whole = self.keeps_pattern(&marks);
                 for (index, line) in lines.into_iter().enumerate() {
                     // A hatch can hold up to a million lines: keep the budget
                     // checked while they are emitted, not only before.
@@ -1265,13 +1509,51 @@ impl Compiler<'_> {
                     }
                     match line {
                         EntityType::Line(segment) => {
-                            let points = world(transform, vec![segment.start, segment.end]);
-                            self.emit_dedicated(&points, entity, frame, source.clone());
+                            let a = transform.apply(segment.start);
+                            let b = transform.apply(segment.end);
+                            if !has_complex {
+                                if lengths.is_empty() {
+                                    self.scene.strokes.push(Stroke {
+                                        points: vec![a, b],
+                                        closed: false,
+                                        dot: false,
+                                        style: std::sync::Arc::clone(&style),
+                                        source: source.clone(),
+                                        path: DrawPath::Dedicated,
+                                        curves: Vec::new(),
+                                        pattern: None,
+                                        order: 0,
+                                    });
+                                } else {
+                                    let points = [a, b];
+                                    self.scene.dash_vertices += emit_chain(
+                                        &mut self.scene.strokes,
+                                        &points,
+                                        &lengths,
+                                        std::sync::Arc::clone(&style),
+                                        source.clone(),
+                                        DrawPath::Dedicated,
+                                        whole.then_some(&mut self.patterns),
+                                    );
+                                }
+                            } else {
+                                let points = [a, b];
+                                self.emit_dedicated(&points, entity, frame, source.clone());
+                            }
                         }
                         // The zero-length dashes of a dotted pattern.
                         EntityType::Point(dot) => {
-                            let points = world(transform, vec![dot.location]);
-                            self.emit_dot(&points, entity, frame, source.clone());
+                            self.scene.strokes.push(Stroke {
+                                points: vec![transform.apply(dot.location)],
+                                closed: false,
+                                dot: true,
+                                style: std::sync::Arc::clone(&style),
+                                source: source.clone(),
+                                path: DrawPath::Dedicated,
+                                curves: Vec::new(),
+                                pattern: None,
+                                order: 0,
+                            });
                         }
                         _ => {}
                     }
@@ -1285,15 +1567,20 @@ impl Compiler<'_> {
                         shape_number: None,
                         insertion: text.insertion_point,
                         alignment: text.alignment_point.unwrap_or(text.insertion_point),
-                        use_alignment: text.horizontal_alignment
-                            != crate::entities::TextHorizontalAlignment::Left
-                            || text.vertical_alignment
-                                != crate::entities::TextVerticalAlignment::Baseline,
+                        use_alignment: !spans(text.horizontal_alignment)
+                            && (text.horizontal_alignment
+                                != crate::entities::TextHorizontalAlignment::Left
+                                || text.vertical_alignment
+                                    != crate::entities::TextVerticalAlignment::Baseline),
                         height: text.height,
                         rotation: text.rotation,
-                        width_factor: text.width_factor,
+                        width_factor: text.width_factor / self.style_width(&text.style),
                         oblique: text.oblique_angle,
-                        horizontal: text.horizontal_alignment as u8,
+                        horizontal: if spans(text.horizontal_alignment) {
+                            0
+                        } else {
+                            text.horizontal_alignment as u8
+                        },
                         vertical: text.vertical_alignment as u8,
                         normal: text.normal,
                         backward: text.generation_flags & 2 != 0,
@@ -1325,7 +1612,7 @@ impl Compiler<'_> {
                             || attribute.vertical_alignment as u8 != 0,
                         height: attribute.height,
                         rotation: attribute.rotation,
-                        width_factor: attribute.width_factor,
+                        width_factor: attribute.width_factor / self.style_width(&attribute.text_style),
                         oblique: attribute.oblique_angle,
                         horizontal: attribute.horizontal_alignment as u8,
                         vertical: attribute.vertical_alignment as u8,
@@ -1367,7 +1654,7 @@ impl Compiler<'_> {
                             || attribute.vertical_alignment as u8 != 0,
                         height: attribute.height,
                         rotation: attribute.rotation,
-                        width_factor: attribute.width_factor,
+                        width_factor: attribute.width_factor / self.style_width(&attribute.text_style),
                         oblique: attribute.oblique_angle,
                         horizontal: attribute.horizontal_alignment as u8,
                         vertical: attribute.vertical_alignment as u8,
@@ -1413,6 +1700,7 @@ impl Compiler<'_> {
             | EntityType::MultiLeader(_)
             | EntityType::Tolerance(_)
             | EntityType::MLine(_) => self.draw_exploded(entity, frame, transform, path, source),
+            EntityType::Table(table) if self.draw_table_block(table, frame, transform, path) => {}
             EntityType::Table(table) => match self.table_with_style_flow(table) {
                 Some(up) => self.draw_exploded(
                     &EntityType::Table(Box::new(up)),
@@ -1529,15 +1817,6 @@ impl Compiler<'_> {
         }
     }
 
-    fn layer_frozen_in_viewport(&self, name: &str) -> bool {
-        if self.viewport_frozen.is_empty() {
-            return false;
-        }
-        self.doc.layers.get(name).is_some_and(|layer| {
-            !layer.handle.is_null() && self.viewport_frozen.contains(&layer.handle)
-        })
-    }
-
     fn draw_viewport(
         &mut self,
         viewport: &crate::entities::Viewport,
@@ -1562,6 +1841,10 @@ impl Compiler<'_> {
             });
             return;
         }
+        if viewport.id == 1 {
+            // The paper's own view, for point marks on the sheet.
+            self.view_height = viewport.view_height;
+        }
         if !super::sheet::viewport_shows_model(viewport) {
             let reason = if viewport.id == 1 {
                 "paper-space viewport"
@@ -1584,6 +1867,9 @@ impl Compiler<'_> {
         let center_z = viewport.center.z;
         let to_paper = super::sheet::model_to_paper(viewport).then(transform);
         let saved_scale = self.pattern_scale;
+        let paper_view = std::mem::replace(&mut self.view_height, viewport.view_height);
+        let along = to_paper.apply(Vector3::UNIT_X) - to_paper.apply(Vector3::ZERO);
+        let paper_turn = std::mem::replace(&mut self.view_turn, along.y.atan2(along.x));
         let saved_frozen = std::mem::replace(&mut self.viewport_frozen, frozen);
         let saved_visual = self.visual.clone();
         self.visual = if !viewport.visual_style_handle.is_null() {
@@ -1618,8 +1904,8 @@ impl Compiler<'_> {
             high = Vector2::new(high.x.max(point.x), high.y.max(point.y));
         }
         let saved_cull = self.viewport_cull.take();
-        if self.model_viewports > 0 && low.x <= high.x && low.y <= high.y {
-            if let Some(bounds) = self.measure_model_bounds() {
+        if low.x <= high.x && low.y <= high.y {
+            if let Some(bounds) = self.analytic_model_bounds() {
                 self.viewport_cull = Some(ViewportCull {
                     bounds,
                     axes: [Vector3::UNIT_X, Vector3::UNIT_Y, Vector3::UNIT_Z]
@@ -1638,6 +1924,8 @@ impl Compiler<'_> {
         self.current_viewport = saved_viewport;
         self.model_viewports += 1;
         self.viewport_cull = saved_cull;
+        self.view_height = paper_view;
+        self.view_turn = paper_turn;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
         self.visual = saved_visual;
@@ -1995,12 +2283,19 @@ impl Compiler<'_> {
             }
         }
         self.block_scale = saved_block_scale;
-        for attribute in &insert.attributes {
-            if attribute.flags.invisible {
-                continue;
+        // Attributes are held in place for the first cell of an array; the
+        // other cells show them moved along with the block.
+        let cells = cell_transforms(insert);
+        let first = cells.first().map_or(Vector3::ZERO, |c| c.apply(Vector3::ZERO));
+        for cell in &cells {
+            let moved = Transform::from_translation(cell.apply(Vector3::ZERO) - first).then(transform);
+            for attribute in &insert.attributes {
+                if attribute.flags.invisible {
+                    continue;
+                }
+                let attribute = EntityType::AttributeEntity(attribute.clone());
+                self.draw(&attribute, frame, &moved, path);
             }
-            let attribute = EntityType::AttributeEntity(attribute.clone());
-            self.draw(&attribute, frame, transform, path);
         }
         self.stack.remove(&key);
     }
@@ -2029,7 +2324,8 @@ impl Compiler<'_> {
         glyph_transform: &Transform,
         source: EntityRef,
     ) {
-        let effective_label = self.effective_label(label, style_name);
+        let mut effective_label = self.effective_label(label, style_name);
+        use_saved_baseline(&mut effective_label);
         let label = &effective_label;
         if self.doc.header.quick_text_mode {
             let points = world(anchor_transform, super::text_draw::quick_box(label));
@@ -2087,6 +2383,26 @@ impl Compiler<'_> {
         let style = self.styles.share(style);
         match produced {
             PreparedLabel::Strokes(chains) => {
+                if self.searchable_shape_text && !label.text.trim().is_empty() {
+                    if let Some(FaceFont::Shape(font)) = self.font_for(style_name) {
+                        let drawn = label
+                            .text
+                            .chars()
+                            .map(|ch| font.glyph_for_char(ch).1)
+                            .sum::<f64>()
+                            / font.above()
+                            * if label.width_factor == 0.0 { 1.0 } else { label.width_factor };
+                        let at = if label.use_alignment { label.alignment } else { label.insertion };
+                        let anchor = world(anchor_transform, vec![at]).first().copied();
+                        let unseen = GlyphRunFont {
+                            name: String::new(),
+                            path: std::path::PathBuf::new(),
+                            width_factor: drawn,
+                            opacity: 0.0,
+                        };
+                        self.push_run(label, anchor, glyph_transform, unseen, &style, source.clone());
+                    }
+                }
                 for chain in chains {
                     self.emit_plain(
                         &world(anchor_transform, chain),
@@ -2107,10 +2423,11 @@ impl Compiler<'_> {
                     let advances: Vec<f64> = self
                         .ttf_font(&font)
                         .map(|face| {
+                            let cap = face.metrics('H', 1000.0).height as f64 / 1000.0;
                             label
                                 .text
                                 .chars()
-                                .map(|ch| face.metrics(ch, 1.0).advance_width as f64)
+                                .map(|ch| face.metrics(ch, 1.0).advance_width as f64 / cap)
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -2131,45 +2448,63 @@ impl Compiler<'_> {
                         label.insertion
                     }],
                 );
-                let local_x = Matrix3::arbitrary_axis(label.normal)
-                    * (Matrix3::rotation_z(label.rotation) * Vector3::UNIT_X);
-                let local_y = Matrix3::arbitrary_axis(label.normal)
-                    * (Matrix3::rotation_z(label.rotation) * Vector3::UNIT_Y);
-                let axis_x = glyph_transform.apply_rotation(local_x);
-                let axis_y = glyph_transform.apply_rotation(local_y);
-                let scale_x = axis_x.length().max(1e-9);
-                let scale_y = axis_y.length().max(1e-9);
-                self.scene.glyphs.push(super::scene::GlyphRun {
-                    text: label.text.to_string(),
-                    anchor: anchor.first().copied().unwrap_or(label.insertion),
-                    rotation: 0.0,
-                    height: label.height * scale_y,
-                    width_factor: label.width_factor * scale_x / scale_y,
-                    horizontal: label.horizontal,
-                    vertical: label.vertical,
-                    normal: {
-                        let normal = axis_x.cross(&axis_y);
-                        if normal.length_squared() > 1e-18 {
-                            normal * (1.0 / normal.length())
-                        } else {
-                            Vector3::UNIT_Z
-                        }
-                    },
-                    axis_x: axis_x * (1.0 / scale_x),
-                    axis_y: axis_y * (1.0 / scale_y),
-                    oblique: label.oblique,
-                    backward: label.backward,
-                    upside_down: label.upside_down,
-                    font: font.name.clone(),
-                    font_path: font.path.clone(),
-                    rgb: style.rgb,
-                    aci7: style.aci7,
+                self.push_run(label, anchor.first().copied(), glyph_transform, GlyphRunFont {
+                    name: font.name.clone(),
+                    path: font.path.clone(),
+                    width_factor: label.width_factor,
                     opacity: style.opacity,
-                    source,
-                    order: 0,
-                });
+                }, &style, source);
             }
         }
+    }
+
+    fn push_run(
+        &mut self,
+        label: &super::text_draw::GlyphLabel<'_>,
+        anchor: Option<Vector3>,
+        glyph_transform: &Transform,
+        font: GlyphRunFont,
+        style: &std::sync::Arc<super::scene::Style>,
+        source: EntityRef,
+    ) {
+        let local_x = Matrix3::arbitrary_axis(label.normal)
+            * (Matrix3::rotation_z(label.rotation) * Vector3::UNIT_X);
+        let local_y = Matrix3::arbitrary_axis(label.normal)
+            * (Matrix3::rotation_z(label.rotation) * Vector3::UNIT_Y);
+        let axis_x = glyph_transform.apply_rotation(local_x);
+        let axis_y = glyph_transform.apply_rotation(local_y);
+        let scale_x = axis_x.length().max(1e-9);
+        let scale_y = axis_y.length().max(1e-9);
+        self.scene.glyphs.push(super::scene::GlyphRun {
+            text: label.text.to_string(),
+            anchor: anchor.unwrap_or(label.insertion),
+            rotation: 0.0,
+            height: label.height * scale_y,
+            width_factor: font.width_factor * scale_x / scale_y,
+            horizontal: label.horizontal,
+            vertical: label.vertical,
+            normal: {
+                let normal = axis_x.cross(&axis_y);
+                if normal.length_squared() > 1e-18 {
+                    normal * (1.0 / normal.length())
+                } else {
+                    Vector3::UNIT_Z
+                }
+            },
+            axis_x: axis_x * (1.0 / scale_x),
+            axis_y: axis_y * (1.0 / scale_y),
+            oblique: label.oblique,
+            backward: label.backward,
+            upside_down: label.upside_down,
+            font: font.name,
+            font_path: font.path,
+            rgb: style.rgb,
+            aci7: style.aci7,
+            opacity: font.opacity,
+            source,
+            order: 0,
+            clips: Vec::new(),
+        });
     }
 
     fn effective_label<'a>(
@@ -2177,7 +2512,7 @@ impl Compiler<'_> {
         label: &super::text_draw::GlyphLabel<'a>,
         style_name: &str,
     ) -> super::text_draw::GlyphLabel<'a> {
-        let Some(style) = self.doc.text_styles.get(style_name) else {
+        let Some(style) = super::style::text_style(self.doc, style_name) else {
             return super::text_draw::GlyphLabel {
                 text: label.text,
                 shape_number: label.shape_number,
@@ -2288,7 +2623,7 @@ impl Compiler<'_> {
 
     fn load_font(&mut self, style_name: &str) -> Option<FaceFont> {
         let doc = self.doc;
-        let style = doc.text_styles.get(style_name);
+        let style = super::style::text_style(doc, style_name);
         let shape_file = style.is_some_and(|style| style.is_shape_file);
         if let Some(style) = style {
             if let Some(font) = self.load_style_font(style) {
@@ -2304,7 +2639,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        if shape_file {
+        if shape_file || (style.is_none() && style_name.starts_with('\u{0}')) {
             None
         } else {
             Some(FaceFont::Shape(super::stroke_font::font()))
@@ -2407,6 +2742,36 @@ impl Compiler<'_> {
         }
     }
 
+    fn leader_as_drawn(&self, leader: &crate::entities::Leader) -> crate::entities::Leader {
+        let mut leader = leader.clone();
+        // What differs on this one leader from its style is in its own data.
+        let own = self.doc.dim_styles.get(&leader.dimension_style).map(|style| {
+            style
+                .with_overrides(&leader.common.extended_data)
+                .unwrap_or_else(|| style.clone())
+        });
+        let Some(style) = own else {
+            return leader;
+        };
+        let scale = if style.dimscale > 0.0 { style.dimscale } else { 1.0 };
+        if leader.arrow_size <= 1e-9 {
+            leader.arrow_size = style.dimasz * scale;
+        }
+        let text_width = match self.doc.get_entity(leader.annotation_handle) {
+            Some(EntityType::MText(text)) => text.extents_width,
+            _ => 0.0,
+        };
+        if leader.hookline_enabled && style.dimtad != 0 && text_width > 0.0 {
+            if let [.., before, last] = leader.vertices[..] {
+                let along = leader.horizontal_direction.normalize();
+                let side = if (last - before).dot(&along) < 0.0 { -1.0 } else { 1.0 };
+                let run = leader.arrow_size + style.dimgap.abs() * scale + text_width;
+                leader.vertices.push(last + along * (side * run));
+            }
+        }
+        leader
+    }
+
     fn draw_exploded(
         &mut self,
         entity: &EntityType,
@@ -2421,16 +2786,26 @@ impl Compiler<'_> {
             }
         }
         let mut parts = match entity {
+            EntityType::MText(mtext) => match self.layout_paragraphs(mtext) {
+                Some(laid) => laid,
+                None => {
+                    let mut p = entity.explode();
+                    self.layout_mtext_parts(mtext, &mut p);
+                    p
+                }
+            },
             EntityType::Dimension(dimension) => {
                 let style = self.doc.dim_styles.get(&dimension.base().style_name);
                 crate::entities::modification::explode::explode_dimension_with_style(
                     dimension, style,
                 )
             }
+            EntityType::MultiLeader(leader) => self.multileader_parts(leader),
+            EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
+            EntityType::Leader(leader) => EntityType::Leader(self.leader_as_drawn(leader)).explode(),
             _ => entity.explode(),
         };
         if let EntityType::MText(mtext) = entity {
-            self.layout_mtext_parts(mtext, &mut parts);
             self.draw_mtext_background(mtext, &parts, entity, frame, transform, &source);
             if parts.is_empty() && mtext_is_blank(mtext) {
                 // Nothing to draw, in AutoCAD either: no box in its place.
@@ -2446,6 +2821,15 @@ impl Compiler<'_> {
             self.fallback(entity, frame, source);
             return;
         }
+        // MTEXT lines become TEXT, which carries its width factor itself.
+        if matches!(entity, EntityType::MText(_)) {
+            for part in &mut parts {
+                if let EntityType::Text(text) = part {
+                    let own = if text.width_factor == 0.0 { 1.0 } else { text.width_factor };
+                    text.width_factor = own * self.style_width(&text.style);
+                }
+            }
+        }
         // The parts are the entity's own picture: they draw under its handle,
         // so a viewer selects and tells apart the entity, not anonymous parts.
         let handle = entity.common().handle;
@@ -2459,6 +2843,50 @@ impl Compiler<'_> {
         for part in &parts {
             self.draw_inner(part, frame, transform, path);
         }
+    }
+
+    /// A table's anonymous `*T` block holds the picture as AutoCAD shows it:
+    /// merged cells, borders, per-cell text height and alignment. Draw it, as
+    /// for a DIMENSION. `false` when there is none (or it is empty), so the
+    /// caller lays the table out from its cells.
+    fn draw_table_block(
+        &mut self,
+        table: &crate::entities::Table,
+        frame: &Frame,
+        transform: &Transform,
+        path: &[crate::types::Handle],
+    ) -> bool {
+        let record = table
+            .block_record_handle
+            .and_then(|handle| self.doc.block_records.iter().find(|r| r.handle == handle))
+            .or_else(|| self.doc.block_records.get(&table.block_name));
+        let Some(record) = record else {
+            return false;
+        };
+        if record.entity_handles.is_empty() || is_unresolved_xref(record) {
+            return false;
+        }
+        let key = record.name.to_ascii_lowercase();
+        if self.stack.contains(&key) {
+            return false;
+        }
+        // The block is saved already turned to the table's direction, about
+        // its own origin: only the insertion point places it. Turning it by
+        // `horizontal_direction` here would turn it twice.
+        let at = table.insertion_point;
+        let placed = Transform::from_matrix(Matrix4::translation(at.x, at.y, at.z)).then(transform);
+        let child = Frame::from_insert(frame, &table.common);
+        let mut child_path = path.to_vec();
+        child_path.push(table.common.handle);
+        let handles = self.ordered_handles(record);
+        self.stack.insert(key.clone());
+        for handle in &handles {
+            if let Some(entity) = self.doc.get_entity(*handle) {
+                self.draw(entity, &child, &placed, &child_path);
+            }
+        }
+        self.stack.remove(&key);
+        true
     }
 
     /// Draw AutoCAD's cached dimension picture when the DIMENSION references a
@@ -2510,6 +2938,575 @@ impl Compiler<'_> {
         true
     }
 
+    /// MTEXT with paragraph indents, tab stops or columns, laid out by
+    /// measured widths: one TEXT per run. `None` for text with none of those.
+    fn layout_paragraphs(&mut self, mtext: &crate::entities::MText) -> Option<Vec<EntityType>> {
+        use crate::entities::mtext_format::{MTextColor, MTextParagraphAlignment, MTextScalar, SpanProperties, TabStop};
+        let columned = mtext.column_data.column_type != 0;
+        let document = crate::entities::mtext_format::parse_mtext(&mtext.value, false);
+        let base = if mtext.height > 0.0 { mtext.height } else { 1.0 };
+        let factor = if mtext.line_spacing_factor > 0.0 { mtext.line_spacing_factor } else { 1.0 };
+        let height_of = |p: &SpanProperties| match p.height {
+            Some(MTextScalar::Factor(f)) => (base * f).max(1e-9),
+            Some(MTextScalar::Absolute(v)) => v.max(1e-9),
+            None => base,
+        };
+        // TEXT heights are cap heights; `text_advance` takes a TrueType
+        // height as the em size.
+        let cap = self.cap_ratio(&mtext.style);
+        let template = Text {
+            common: mtext.common.clone(),
+            value: String::new(),
+            insertion_point: mtext.insertion_point,
+            alignment_point: None,
+            height: base,
+            rotation: 0.0,
+            width_factor: 1.0,
+            oblique_angle: 0.0,
+            style: mtext.style.clone(),
+            horizontal_alignment: TextHorizontalAlignment::Left,
+            vertical_alignment: TextVerticalAlignment::Baseline,
+            normal: mtext.normal,
+            thickness: 0.0,
+            generation_flags: 0,
+        };
+        let run_of = |props: &SpanProperties, value: String| {
+            let mut text = template.clone();
+            text.value = value;
+            text.height = height_of(props);
+            text.width_factor = props.width_factor.unwrap_or(1.0).max(1e-9);
+            if let Some(font) = props.font.as_ref() {
+                if !font.name.is_empty() {
+                    text.style = if font.bold || font.italic {
+                        format!("{}|b{}i{}", font.name, font.bold as u8, font.italic as u8)
+                    } else {
+                        font.name.clone()
+                    };
+                }
+            }
+            if let Some(angle) = props.oblique_angle {
+                text.oblique_angle = angle.to_radians();
+            }
+            if let Some(color) = props.color {
+                text.common.color = match color {
+                    MTextColor::Index(i) => Color::from_index(i as i16),
+                    MTextColor::TrueColor(v) => Color::from_true_color_value(v as i32),
+                    MTextColor::ByLayer => Color::ByLayer,
+                    MTextColor::ByBlock => Color::ByBlock,
+                    MTextColor::None => text.common.color,
+                };
+            }
+            if let Some((r, g, b)) = props.color_rgb {
+                text.common.color = Color::Rgb { r, g, b };
+            }
+            text
+        };
+
+        struct Line {
+            /// Ended by wrapping, so justified text stretches it.
+            wrapped: bool,
+            /// Across, up from the baseline, the text, and whether underlined.
+            runs: Vec<(f64, f64, Text, u8)>,
+            /// Fraction bars: from and to, relative to the line's start.
+            bars: Vec<([f64; 2], [f64; 2], crate::entities::EntityCommon)>,
+            /// How far a stacked fraction reaches above an ordinary line.
+            rise: f64,
+            height: f64,
+            width: f64,
+            align: Option<MTextParagraphAlignment>,
+            column_break: bool,
+            /// Paragraph spacing above this line, in drawing units.
+            gap: f64,
+        }
+        let wrap_width = if columned && mtext.column_data.width > 0.0 {
+            mtext.column_data.width
+        } else {
+            mtext.rectangle_width
+        };
+        let (mut first, mut left, mut right) = (0.0, 0.0, 0.0);
+        let mut stops: Vec<f64> = Vec::new();
+        let mut align = None;
+        let mut lines: Vec<Line> = Vec::new();
+        let (mut before, mut after, mut below) = (0.0, 0.0, 0.0);
+        for paragraph in &document.paragraphs {
+            let props = &paragraph.properties;
+            // Indents, margins and tabs written `\px...` are in text heights;
+            // without the `x` they are drawing units. Each code says for itself.
+            let unit = if props.in_text_heights { base } else { 1.0 };
+            first = props.first_line_indent.map_or(first, |v| v * unit);
+            left = props.left_margin.map_or(left, |v| v * unit);
+            right = props.right_margin.map_or(right, |v| v * unit);
+            if !props.tab_stops.is_empty() {
+                stops = props
+                    .tab_stops
+                    .iter()
+                    .map(|stop| match stop {
+                        TabStop::Left(v) | TabStop::Center(v) | TabStop::Right(v) | TabStop::Decimal(v) => v * unit,
+                        TabStop::DecimalWithCharacter { position, .. } => position * unit,
+                    })
+                    .filter(|v| *v > 0.0)
+                    .collect();
+            }
+            align = props.alignment.clone().or(align);
+            // Spacing is in text heights and falls between paragraphs only.
+            before = props.spacing_before.map_or(before, |v| v * base);
+            after = props.spacing_after.map_or(after, |v| v * base);
+            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align: align.clone(), column_break, gap: 0.0 };
+            let mut line = new_line(paragraph.starts_column);
+            line.gap = below + before;
+            below = after;
+            let mut x = left + first;
+            for span in &paragraph.spans {
+                let underline = u8::from(span.properties.underline())
+                    | u8::from(span.properties.overline()) << 1
+                    | u8::from(span.properties.strikethrough()) << 2;
+                let height = height_of(&span.properties);
+                // Stacked text keeps its height; measured off BricsCAD's plot,
+                // the upper part sits 1.34 heights up (1.0 for a diagonal).
+                if let Some(stack) = span.stacking.as_ref() {
+                    use crate::entities::mtext_format::StackingType;
+                    let upper = run_of(&span.properties, stack.numerator.clone());
+                    let lower = run_of(&span.properties, stack.denominator.clone());
+                    let face = self.cap_ratio(&upper.style);
+                    let (wu, wl) = (self.text_advance(&upper) / face, self.text_advance(&lower) / face);
+                    let diagonal = matches!(stack.stacking_type, StackingType::Diagonal);
+                    let gap = 0.27 * height;
+                    let wide = if diagonal { wu + gap + wl } else { wu.max(wl) };
+                    if wrap_width > 0.0 && x + wide > wrap_width - right + 0.3 * base && x > left + 1e-6 {
+                        line.wrapped = true;
+                        lines.push(std::mem::replace(&mut line, new_line(false)));
+                        x = left;
+                    }
+                    let rise = if diagonal { height } else { 1.34 * height };
+                    let common = upper.common.clone();
+                    let (xu, xl) = match stack.stacking_type {
+                        StackingType::Diagonal => (x, x + wu + gap),
+                        StackingType::Limit => (x, x),
+                        _ => (x + (wide - wu) / 2.0, x + (wide - wl) / 2.0),
+                    };
+                    line.runs.push((xu, rise, upper, underline));
+                    line.runs.push((xl, 0.0, lower, underline));
+                    if diagonal {
+                        line.bars.push(([x + wu * 0.5, 0.2 * height], [x + wu + gap * 2.0, 1.85 * height], common));
+                    } else if !matches!(stack.stacking_type, StackingType::Limit) {
+                        line.bars.push(([x, 1.17 * height], [x + wide, 1.17 * height], common));
+                    }
+                    line.rise = line.rise.max(rise);
+                    line.height = line.height.max(height);
+                    x += wide;
+                    line.width = x;
+                    continue;
+                }
+                let value = span.text.clone();
+                // `\T` spreads the letters by a quarter of the height for
+                // each whole step above one, so each is placed on its own.
+                let tracking = (span.properties.tracking.unwrap_or(1.0) - 1.0) * 0.256 * height;
+                let mut run = String::new();
+                let mut run_x = x;
+                // Words with the spaces after them; a tab is its own token.
+                let mut tokens: Vec<String> = Vec::new();
+                for ch in value.chars() {
+                    let starts = match tokens.last().and_then(|t| t.chars().last()) {
+                        None => true,
+                        Some(previous) => ch == '\t' || previous == '\t' || (previous == ' ' && ch != ' '),
+                    };
+                    if starts {
+                        tokens.push(String::new());
+                    }
+                    tokens.last_mut().unwrap().push(ch);
+                }
+                for token in tokens {
+                    if token == "\t" {
+                        if !run.is_empty() {
+                            line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
+                        }
+                        let next = stops
+                            .iter()
+                            .copied()
+                            .find(|stop| *stop > x + 1e-6)
+                            .unwrap_or_else(|| {
+                                if x < left - 1e-6 {
+                                    left
+                                } else {
+                                    ((x / (4.0 * base) + 1e-6).floor() + 1.0) * 4.0 * base
+                                }
+                            });
+                        x = next;
+                        line.height = line.height.max(height);
+                        continue;
+                    }
+                    let face = self.cap_ratio(&run_of(&span.properties, String::new()).style);
+                    let ink = self.text_advance(&run_of(&span.properties, token.trim_end().to_string())) / face;
+                    let full = self.text_advance(&run_of(&span.properties, token.clone())) / face;
+                    if wrap_width > 0.0 && x + ink > wrap_width - right + 0.1 * base && x > left + 1e-6 {
+                        if !run.is_empty() {
+                            line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
+                        }
+                        line.wrapped = true;
+                        lines.push(std::mem::replace(&mut line, new_line(false)));
+                        x = left;
+                    }
+                    if tracking.abs() > 1e-9 {
+                        for ch in token.chars() {
+                            let glyph = run_of(&span.properties, ch.to_string());
+                            let advance = self.text_advance(&glyph) / face + tracking;
+                            line.runs.push((x, 0.0, glyph, underline));
+                            x += advance;
+                        }
+                        line.width = x;
+                        line.height = line.height.max(height);
+                        continue;
+                    }
+                    if run.is_empty() {
+                        run_x = x;
+                    }
+                    run.push_str(&token);
+                    line.width = x + ink;
+                    line.height = line.height.max(height);
+                    x += full;
+                    // Justified words are placed one at a time.
+                    if matches!(align, Some(MTextParagraphAlignment::Justified | MTextParagraphAlignment::Distributed)) {
+                        line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
+                    }
+                }
+                if !run.is_empty() {
+                    line.runs.push((run_x, 0.0, run_of(&span.properties, run), underline));
+                }
+            }
+            if line.height <= 0.0 {
+                line.height = height_of(&paragraph.end_properties);
+            }
+            lines.push(line);
+        }
+
+        // Down the column, then into the next one.
+        let limit = (columned && mtext.column_data.column_count > 1)
+            .then(|| {
+                mtext
+                    .column_data
+                    .heights
+                    .first()
+                    .copied()
+                    .filter(|h| *h > 0.0)
+                    .or(mtext.rectangle_height)
+            })
+            .flatten();
+        let step = if mtext.column_data.width > 0.0 {
+            mtext.column_data.width
+        } else {
+            mtext.rectangle_width
+        } + mtext.column_data.gutter;
+        // Line pitch in text heights, as measured off BricsCAD's plot. A line
+        // drops by its own height, by a third of the height of the line above
+        // (its descent) and by a third of the MTEXT's own height (the leading),
+        // so blank lines made small to space notes are not scaled down whole.
+        const HALF_LEADING: f64 = (PITCH - 1.0) / 2.0;
+        // With "at least" spacing a line also makes room for whatever in it
+        // rises above the line's height: a bigger letter is already counted in
+        // that height, the overshoot of an "O" or a bracket is not. With
+        // "exactly" spacing the pitch is fixed, whatever the lines hold.
+        let exactly = mtext.line_spacing_style == LineSpacingStyle::Exactly;
+        let over: Vec<f64> = lines
+            .iter()
+            .map(|line| {
+                if exactly {
+                    return 0.0;
+                }
+                line.runs
+                    .iter()
+                    .filter(|(_, up, ..)| *up == 0.0)
+                    .map(|(_, _, text, _)| self.ink_top(text) * text.height.abs() - line.height)
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        let mut placed = Vec::with_capacity(lines.len());
+        let (mut column, mut y, mut bottom, mut top) = (0usize, 0.0f64, 0.0f64, true);
+        let mut above = 0.0;
+        for (line, over) in lines.iter().zip(over) {
+            let advance = if exactly {
+                PITCH * mtext.height.abs()
+            } else {
+                line.height + over + HALF_LEADING * (above + mtext.height)
+            };
+            above = line.height;
+            let extra = line.gap + line.rise;
+            let mut next = if top { -line.height - over - extra } else { y - advance * factor - extra };
+            if !top && (line.column_break || limit.is_some_and(|h| -next > h + 1e-6)) {
+                column += 1;
+                next = -line.height - over - line.rise;
+            }
+            y = next;
+            top = false;
+            bottom = bottom.min(y);
+            placed.push((column, y));
+        }
+
+        let attachment = mtext.attachment_point as i32;
+        let (across, down) = ((attachment - 1).rem_euclid(3), (attachment - 1).div_euclid(3).clamp(0, 2));
+        let widest = lines.iter().map(|l| l.width).fold(0.0, f64::max);
+        let box_width = if wrap_width > 0.0 { wrap_width } else { widest };
+        let shift_x = -(box_width + step * column as f64) * f64::from(across) / 2.0;
+        // Measured against BricsCAD: the box runs from the cap top down to the
+        // lowest ink of the last line (its baseline, without a descender or an
+        // underline). With "exactly" spacing it goes a fixed third of the text
+        // height below that baseline instead. Middle and bottom anchors allow
+        // for it.
+        let descent = match lines.last() {
+            Some(_) if mtext.line_spacing_style == LineSpacingStyle::Exactly => {
+                HALF_LEADING * mtext.height.abs()
+            }
+            Some(line) if down > 0 => line
+                .runs
+                .iter()
+                .map(|(_, up, text, underline)| {
+                    let under = if underline & 1 != 0 { 0.3 } else { 0.0 };
+                    self.ink_depth(text).max(under) * text.height.abs() - up
+                })
+                .fold(0.0, f64::max),
+            _ => 0.0,
+        };
+        let shift_y = (descent - bottom) * f64::from(down) / 2.0;
+        let (x_axis, y_axis) = mtext_text_axes(mtext);
+        let rotation = x_axis.y.atan2(x_axis.x);
+        let mut result = Vec::new();
+        for (line, (column, y)) in lines.into_iter().zip(placed) {
+            let spare = box_width - line.width;
+            let offset = match line.align {
+                Some(MTextParagraphAlignment::Left) => 0.0,
+                Some(MTextParagraphAlignment::Center) => spare / 2.0,
+                Some(MTextParagraphAlignment::Right) => spare,
+                _ => spare * f64::from(across) / 2.0,
+            };
+            let start_of_line = shift_x + step * column as f64 + offset;
+            for (from, to, common) in line.bars {
+                let at = |p: [f64; 2]| mtext.insertion_point + x_axis * (start_of_line + p[0]) + y_axis * (shift_y + y + p[1]);
+                let mut rule = crate::entities::Line::from_points(at(from), at(to));
+                rule.common = common;
+                rule.common.linetype = "Continuous".to_string();
+                result.push(EntityType::Line(rule));
+            }
+            let stretch = match line.align {
+                Some(MTextParagraphAlignment::Justified) if line.wrapped && line.runs.len() > 1 => spare.max(0.0) / (line.runs.len() - 1) as f64,
+                Some(MTextParagraphAlignment::Distributed) if line.runs.len() > 1 => spare.max(0.0) / (line.runs.len() - 1) as f64,
+                _ => 0.0,
+            };
+            for (index, (x, up, mut text, underline)) in line.runs.into_iter().enumerate() {
+                let x = x + stretch * index as f64;
+                let along = shift_x + step * column as f64 + offset + x;
+                text.insertion_point = mtext.insertion_point + x_axis * along + y_axis * (shift_y + y + up);
+                text.rotation = rotation;
+                // Under, over and through, as heights from the baseline.
+                for (_, level) in [(1, -0.3), (2, 1.25), (4, 0.5)].into_iter().filter(|(bit, _)| underline & bit != 0) {
+                    let mut ink = text.clone();
+                    ink.value = ink.value.trim_end().to_string();
+                    let face = self.cap_ratio(&text.style);
+                    let length = self.text_advance(&ink) / face;
+                    let start = text.insertion_point + y_axis * (level * text.height);
+                    let mut rule = crate::entities::Line::from_points(start, start + x_axis * length);
+                    rule.common = text.common.clone();
+                    rule.common.linetype = "Continuous".to_string();
+                    result.push(EntityType::Line(rule));
+                }
+                result.push(EntityType::Text(text));
+            }
+        }
+        Some(result)
+    }
+
+    /// A multileader as it shows, not as EXPLODE leaves it: filled
+    /// arrowheads, its landing lines, block arrowheads and its own text style.
+    fn multileader_parts(&self, leader: &crate::entities::MultiLeader) -> Vec<EntityType> {
+        use crate::entities::modification::explode as ex;
+        let mut parts = ex::explode_multileader(leader);
+        let style = leader
+            .context
+            .text_style_handle
+            .or(leader.text_style_handle)
+            .and_then(|handle| self.doc.text_styles.iter().find(|s| s.handle == handle))
+            .map(|s| s.name.clone());
+        if let Some(style) = style {
+            for part in &mut parts {
+                if let EntityType::MText(mtext) = part {
+                    mtext.style = style.clone();
+                }
+            }
+        }
+        // The text mask is kept on the leader, not on the text it shows.
+        let context = &leader.context;
+        if context.background_fill_enabled || context.background_mask_fill_on {
+            for part in &mut parts {
+                if let EntityType::MText(mtext) = part {
+                    // The first flag (DXF 291) asks for the window colour, the
+                    // second (292) says there is a fill.
+                    mtext.background_fill_flags = if context.background_fill_enabled { 3 } else { 1 };
+                    mtext.background_scale = context.background_scale_factor;
+                    mtext.background_color = context.background_fill_color;
+                }
+            }
+        }
+        if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
+            return parts;
+        }
+        for root in &leader.context.leader_roots {
+            for line in &root.lines {
+                let Some(handle) = ex::line_arrowhead_handle(leader, line) else {
+                    continue;
+                };
+                let Some(block) = self.doc.block_records.iter().find(|r| r.handle == handle) else {
+                    continue;
+                };
+                let path = ex::leader_line_path(root, line);
+                let (Some(tip), Some(next)) = (path.first(), path.get(1)) else {
+                    continue;
+                };
+                let size = ex::line_arrowhead_size(leader, line);
+                let mut arrow = Insert::new(block.name.clone(), *tip);
+                arrow.common = ex::leader_common(leader, Some(line));
+                arrow.common.handle = Handle::NULL;
+                arrow.set_x_scale(size);
+                arrow.set_y_scale(size);
+                arrow.set_z_scale(size);
+                arrow.rotation = (tip.y - next.y).atan2(tip.x - next.x);
+                parts.push(EntityType::Insert(arrow));
+            }
+        }
+        parts
+    }
+
+    /// A feature control frame: one row of boxed cells per line of the text,
+    /// cells split at `%%v`, symbols from the `gdt` shape font. Sizes measured
+    /// off BricsCAD: a cell is its text plus one text height, two heights tall.
+    fn tolerance_parts(&mut self, tolerance: &crate::entities::Tolerance) -> Vec<EntityType> {
+        let style = self.doc.dim_styles.get(&tolerance.dimension_style_name);
+        let height = style
+            .map(|s| s.dimtxt * if s.dimscale > 0.0 { s.dimscale } else { 1.0 })
+            .filter(|h| *h > 0.0)
+            .unwrap_or(if tolerance.text_height > 0.0 { tolerance.text_height } else { 2.5 });
+        let text_style = style.map_or_else(|| "Standard".to_string(), |s| s.dimtxsty.clone());
+        let direction = if tolerance.direction.length_squared() > 1e-12 {
+            tolerance.direction.normalize()
+        } else {
+            Vector3::UNIT_X
+        };
+        let up = Vector3::new(-direction.y, direction.x, 0.0);
+        let at = |x: f64, y: f64| tolerance.insertion_point + direction * x + up * y;
+        let mut parts = Vec::new();
+        let mut rule = |from: Vector3, to: Vector3| {
+            let mut line = crate::entities::Line::from_points(from, to);
+            line.common = tolerance.common.clone();
+            line.common.handle = Handle::NULL;
+            line.common.linetype = "Continuous".to_string();
+            EntityType::Line(line)
+        };
+        let rows = tolerance.text.replace("^J", "\n");
+        for (row, text) in rows.lines().filter(|r| !r.trim().is_empty()).enumerate() {
+            let middle = -2.0 * height * row as f64;
+            let mut x = 0.0;
+            for cell in text.split("%%v").filter(|c| !c.is_empty()) {
+                let document = crate::entities::mtext_format::parse_mtext(cell, false);
+                let mut width = 0.0;
+                for span in document.paragraphs.iter().flat_map(|p| &p.spans) {
+                    let style = span.properties.font.as_ref().map_or_else(|| text_style.clone(), |f| f.name.clone());
+                    let cap = self.cap_ratio(&style);
+                    let mut run = Text::new();
+                    run.value = span.text.clone();
+                    run.height = height;
+                    run.style = style;
+                    width += self.text_advance(&run) / cap;
+                }
+                if width <= 0.0 {
+                    continue;
+                }
+                let mut mtext = crate::entities::MText::new();
+                mtext.common = tolerance.common.clone();
+                mtext.common.handle = Handle::NULL;
+                mtext.value = cell.to_string();
+                mtext.style = text_style.clone();
+                mtext.height = height;
+                mtext.insertion_point = at(x + 0.5 * height, middle - 0.5 * height);
+                mtext.attachment_point = crate::entities::AttachmentPoint::BottomLeft;
+                mtext.rotation = direction.y.atan2(direction.x);
+                mtext.rectangle_width = 0.0;
+                if let Some(mut laid) = self.layout_paragraphs(&mtext) {
+                    // The bottom anchor's descender allowance is not wanted here.
+                    for part in &mut laid {
+                        if let EntityType::Text(t) = part {
+                            t.insertion_point = t.insertion_point - up * (0.28 * height);
+                        }
+                    }
+                    parts.extend(laid);
+                }
+                let right = x + width + height;
+                parts.push(rule(at(x, middle + height), at(right, middle + height)));
+                parts.push(rule(at(x, middle - height), at(right, middle - height)));
+                parts.push(rule(at(x, middle - height), at(x, middle + height)));
+                parts.push(rule(at(right, middle - height), at(right, middle + height)));
+                x = right;
+            }
+        }
+        parts
+    }
+
+    /// Cap height as a part of the em, to turn an advance measured at a TEXT
+    /// height into the drawn width.
+    fn cap_ratio(&mut self, style: &str) -> f64 {
+        match self.font_for(style) {
+            Some(FaceFont::TrueType(font)) => {
+                let font = font.clone();
+                self.ttf_font(&font)
+                    .map_or(1.0, |f| f.metrics('H', 1000.0).height as f64 / 1000.0)
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// How far the ink of `text` reaches below its baseline, in text heights.
+    /// How high the tallest ink of `text` stands, in text heights: a little over
+    /// one for round letters and brackets. One for stroke fonts, whose capitals
+    /// are drawn to the height.
+    fn ink_top(&mut self, text: &Text) -> f64 {
+        if let Some(FaceFont::TrueType(font)) = self.font_for(&text.style) {
+            let font = font.clone();
+            if let Some(f) = self.ttf_font(&font) {
+                let cap = f.metrics('H', 1000.0).height.max(1) as f64;
+                let highest = text
+                    .value
+                    .chars()
+                    .map(|c| f.metrics(c, 1000.0))
+                    .map(|m| m.ymin + m.height as i32)
+                    .max();
+                return f64::from(highest.unwrap_or(0).max(0)) / cap;
+            }
+        }
+        1.0
+    }
+
+    fn ink_depth(&mut self, text: &Text) -> f64 {
+        if let Some(FaceFont::TrueType(font)) = self.font_for(&text.style) {
+            let font = font.clone();
+            if let Some(f) = self.ttf_font(&font) {
+                let cap = f.metrics('H', 1000.0).height.max(1) as f64;
+                let lowest = text.value.chars().map(|c| f.metrics(c, 1000.0).ymin).min();
+                return f64::from((-lowest.unwrap_or(0)).max(0)) / cap;
+            }
+        }
+        // Stroke fonts: the characters that hang, by a usual descent.
+        if text.value.chars().any(|c| "gjpqy,;()[]{}|_".contains(c)) {
+            0.28
+        } else {
+            0.0
+        }
+    }
+
+    fn style_width(&self, name: &str) -> f64 {
+        self.doc
+            .text_styles
+            .get(name)
+            .map(|style| style.width_factor)
+            .filter(|width| *width != 0.0)
+            .unwrap_or(1.0)
+    }
+
     fn layout_mtext_parts(&mut self, mtext: &crate::entities::MText, parts: &mut [EntityType]) {
         let (x_axis, y_axis) = mtext_text_axes(mtext);
 
@@ -2549,7 +3546,9 @@ impl Compiler<'_> {
         source: &EntityRef,
     ) {
         let flags = mtext.background_fill_flags;
-        if flags & (1 | 2 | 16) == 0 {
+        // Flag 2 (the window colour) only says what colour a mask has: on its
+        // own, BricsCAD draws none.
+        if flags & (1 | 16) == 0 {
             return;
         }
         let (x_axis, y_axis) = mtext_text_axes(mtext);
@@ -2560,8 +3559,23 @@ impl Compiler<'_> {
             };
             let relative = text.insertion_point - mtext.insertion_point;
             let (x, y) = (relative.dot(&x_axis), relative.dot(&y_axis));
-            let advance = self.text_advance(text);
-            min = [min[0].min(x), min[1].min(y)];
+            let advance = self.text_advance(text) / self.cap_ratio(&text.style);
+            // A centred or right line hangs from its point, not right of it.
+            let x = x - match text.horizontal_alignment {
+                TextHorizontalAlignment::Center => advance / 2.0,
+                TextHorizontalAlignment::Right => advance,
+                _ => 0.0,
+            };
+            // The box goes round the ink, so down to any descender. With
+            // "exactly" spacing it reaches at least as far as `layout_mtext`
+            // allowed below; BricsCAD stops there and lets deeper ink out.
+            let ink = self.ink_depth(text) * text.height.abs();
+            let foot = y - if mtext.line_spacing_style == LineSpacingStyle::Exactly {
+                ink.max((PITCH - 1.0) / 2.0 * mtext.height.abs())
+            } else {
+                ink
+            };
+            min = [min[0].min(x), min[1].min(foot)];
             max = [max[0].max(x + advance), max[1].max(y + text.height.abs())];
         }
         if min[0] > max[0] {
@@ -2570,11 +3584,9 @@ impl Compiler<'_> {
         if mtext.rectangle_width > 0.0 {
             max[0] = max[0].max(min[0] + mtext.rectangle_width);
         }
-        let margin = if flags & (1 | 2) != 0 {
-            (mtext.background_scale - 1.0).max(0.0) * mtext.height.abs() / 2.0
-        } else {
-            0.0
-        };
+        // Measured off BricsCAD's plot: the border of a mask or frame is the
+        // whole of (scale - 1) text heights.
+        let margin = (mtext.background_scale - 1.0).max(0.0) * mtext.height.abs();
         let corner = |x: f64, y: f64| {
             transform.apply(mtext.insertion_point + x_axis * x + y_axis * y)
         };
@@ -2584,7 +3596,7 @@ impl Compiler<'_> {
             corner(max[0] + margin, max[1] + margin),
             corner(min[0] - margin, max[1] + margin),
         ];
-        if flags & (1 | 2) != 0 {
+        if flags & 1 != 0 {
             let triangles = fan_triangles(&ring);
             if flags & 2 != 0 {
                 // The drawing's background: the GPU supplies it.
@@ -2659,7 +3671,7 @@ impl Compiler<'_> {
         if self.doc.header.sort_entities & (4 | 16) == 0 {
             return handles;
         }
-        let Some(table) = sort_table(self.doc, record) else {
+        let Some(table) = sort_table(self.doc, record, &self.sort_tables) else {
             return handles;
         };
         let mut ordered: Vec<(u64, usize, crate::types::Handle)> = handles
@@ -2771,13 +3783,24 @@ impl Compiler<'_> {
         let Some(repeats) = super::dash::pattern_repeats(length, period) else {
             return;
         };
-        let stretch = length / (repeats * period);
+        let mut stretch = length / (repeats * period);
         let mut cursor = 0.0;
-        for _ in 0..repeats as usize {
+        let mut repeats = repeats as usize;
+        // Marks sit where the dashes of `fit_ends` put their gaps.
+        let elements: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
+        if elements.first().is_some_and(|&e| e > 0.0) {
+            let Some((whole, end)) = super::dash::fit_ends(length, &elements) else {
+                return;
+            };
+            (stretch, cursor, repeats) = (1.0, end - elements[0], whole + 1);
+        }
+        for _ in 0..repeats {
             for mark in marks {
                 let span = mark.length.abs() * stretch;
                 if is_complex_mark(mark) {
-                    if let Some((position, tangent)) = point_along(points, cursor + span * 0.5) {
+                    // The mark sits where its element ends, then takes the
+                    // linetype's own offset, as AutoCAD reads the definition.
+                    if let Some((position, tangent)) = point_along(points, cursor + span) {
                         self.place_mark(position, tangent, mark, entity, frame, source.clone());
                     }
                 }
@@ -2803,26 +3826,20 @@ impl Compiler<'_> {
             tangent.y.atan2(tangent.x) + mark.rotation
         };
         if mark.upright {
-            let turned = angle.sin().abs();
-            if angle.cos() < 0.0 && turned < 0.999 {
+            // Upright is judged in the model, not as the view turns it.
+            let in_model = angle - self.view_turn;
+            if in_model.cos() < 0.0 && in_model.sin().abs() < 0.999 {
                 angle += std::f64::consts::PI;
             }
         }
         let side = Vector3::new(-tangent.y, tangent.x, 0.0);
         let anchor = position + tangent * mark.offset_along + side * mark.offset_perp;
         let text = mark.text.clone().unwrap_or_default();
-        let glyph_transform = self.active_transform.clone();
-        let shape_scale = if matches!(
-            self.font_for(mark.style_name.as_ref()),
-            Some(FaceFont::Shape(_))
-        ) {
-            glyph_transform
-                .apply_rotation(Vector3::UNIT_X)
-                .length()
-                .max(1e-9)
-        } else {
-            1.0
-        };
+        // The curve's points are already where they plot, so the text takes no
+        // second transform: its size is the mark's, times the block scale that
+        // the dash lengths take too.
+        let glyph_transform = Transform::identity();
+        let block_scale = self.block_scale.abs().max(1e-9);
         self.draw_label_with_transforms(
             &super::text_draw::GlyphLabel {
                 text: &text,
@@ -2830,12 +3847,13 @@ impl Compiler<'_> {
                 insertion: anchor,
                 alignment: anchor,
                 use_alignment: false,
-                height: mark.scale.abs().max(1e-6) * shape_scale,
+                height: (mark.scale.abs() * block_scale).max(1e-6),
                 rotation: angle,
                 width_factor: 1.0,
                 oblique: 0.0,
-                horizontal: 1,
-                vertical: 2,
+                // A linetype's text is placed by its lower left corner.
+                horizontal: 0,
+                vertical: 0,
                 normal: Vector3::UNIT_Z,
                 backward: false,
                 upside_down: false,
@@ -2925,6 +3943,58 @@ impl Compiler<'_> {
             let along = curve_polyline(curves, samples);
             self.place_complex(&along, &marks, entity, frame, source);
         }
+    }
+
+    /// A wide polyline with a dashed linetype: one band per dash. `None` when
+    /// the linetype is continuous, and the whole band is filled.
+    fn dashed_wide_triangles(
+        &mut self,
+        poly: &LwPolyline,
+        transform: &Transform,
+        entity: &EntityType,
+        frame: &Frame,
+        source: &EntityRef,
+    ) -> Option<Vec<Vector3>> {
+        let points = world(transform, lwpolyline_points(poly));
+        let marks = pattern_elements(
+            self.doc,
+            entity.common(),
+            frame,
+            &self.visual,
+            self.pattern_scale,
+            self.block_scale,
+        );
+        let marks = self.drawable_marks(marks);
+        let marks = self.measured_marks(marks, || points.clone(), entity, frame, source);
+        let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
+        if lengths.len() < 2 {
+            return None;
+        }
+        // The band's width, in the units the points are now in.
+        let first = poly.vertices.first()?;
+        let (width, _) = segment_widths(first.start_width, first.end_width, poly.constant_width);
+        let ocs = Matrix3::arbitrary_axis(poly.normal);
+        let origin = transform.apply(ocs * Vector3::ZERO);
+        let width = width * (transform.apply(ocs * Vector3::UNIT_X) - origin).length();
+        let runs = fit_runs(super::dash::polyline_length(&points), &lengths);
+        // One chain per dash, however many segments it runs across.
+        let mut dashes: Vec<Vec<Vector3>> = Vec::new();
+        for piece in runs_on_segments(&points, &runs) {
+            if let SegmentPiece::Dash { start, end } = piece {
+                match dashes.last_mut() {
+                    Some(dash) if dash.last().is_some_and(|&p| (p - start).length() < 1e-9) => {
+                        dash.push(end)
+                    }
+                    _ => dashes.push(vec![start, end]),
+                }
+            }
+        }
+        Some(
+            dashes
+                .iter()
+                .flat_map(|dash| wide_triangles(dash, width, width, Vector3::UNIT_Z))
+                .collect(),
+        )
     }
 
     fn emit_lwpolyline(
@@ -4069,7 +5139,9 @@ impl Compiler<'_> {
             });
             return;
         }
-        self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+        if self.image_frames_plot() {
+            self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+        }
         let path = self.image_file_path(image);
         let Some(bytes) = self.read_resource(&path) else {
             self.scene.skipped.push(SkippedEntity {
@@ -4491,6 +5563,16 @@ impl Compiler<'_> {
                 false,
             );
         }
+    }
+
+    /// On screen a frame shows unless hidden; on a layout it is drawn only
+    /// when IMAGEFRAME says frames plot.
+    fn image_frames_plot(&self) -> bool {
+        let mode = self.doc.objects.values().find_map(|object| match object {
+            crate::objects::ObjectType::RasterVariables(v) => Some(v.display_image_frame),
+            _ => None,
+        });
+        !self.sheet || mode == Some(1)
     }
 
     fn draw_image_frame(
@@ -5032,6 +6114,7 @@ fn emit_curve_chain(
 fn sort_table<'a>(
     doc: &'a CadDocument,
     record: &crate::tables::BlockRecord,
+    by_owner: &HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
 ) -> Option<&'a crate::objects::SortEntitiesTable> {
     if let Some(entity) = doc.get_entity(record.block_entity_handle) {
         if let Some(dictionary) = entity.common().xdictionary_handle {
@@ -5050,14 +6133,7 @@ fn sort_table<'a>(
             }
         }
     }
-    doc.objects.values().find_map(|object| match object {
-        crate::objects::ObjectType::SortEntitiesTable(table)
-            if table.block_owner_handle == record.handle =>
-        {
-            Some(table)
-        }
-        _ => None,
-    })
+    by_owner.get(&record.handle).copied()
 }
 
 /// Apply an entity/insert transform to an analytic surface descriptor.
@@ -5633,22 +6709,26 @@ fn surface_extent(surface: &super::scene::CurvedSurface) -> (Vector3, Vector3) {
     (center - reach, center + reach)
 }
 
-/// Box of a glyph run, with the same generous width estimate as the clip
-/// test of glyph runs.
+/// A box generously holding a run of text, whichever way it is aligned from
+/// its anchor. Too big only costs a clip that cuts nothing; too small loses
+/// text that shows.
+fn glyph_box(glyph: &super::scene::GlyphRun) -> [Vector3; 4] {
+    let width = glyph.height
+        * glyph.width_factor.abs().max(0.1)
+        * glyph.text.chars().count().max(1) as f64
+        * 1.2;
+    [(-width, -1.5), (width, -1.5), (width, 1.5), (-width, 1.5)]
+        .map(|(x, y)| glyph.anchor + glyph.axis_x * x + glyph.axis_y * (y * glyph.height))
+}
+
+/// The extents of [`glyph_box`].
 fn glyph_extent(glyph: &super::scene::GlyphRun) -> Option<(Vector3, Vector3)> {
-    let width =
-        glyph.height * glyph.width_factor.abs() * glyph.text.chars().count().max(1) as f64 * 0.6;
-    let corners = [
-        glyph.anchor,
-        glyph.anchor + glyph.axis_x * width,
-        glyph.anchor + glyph.axis_x * width + glyph.axis_y * glyph.height,
-        glyph.anchor + glyph.axis_y * glyph.height,
-    ];
+    let corners = glyph_box(glyph);
     let mut min = corners[0];
     let mut max = corners[0];
     for c in corners {
-        min = Vector3::new(min.x.min(c.x), min.y.min(c.y), min.z.min(c.z));
-        max = Vector3::new(max.x.max(c.x), max.y.max(c.y), max.z.max(c.z));
+        min = component_min(min, c);
+        max = component_max(max, c);
     }
     Some((min, max))
 }
@@ -6183,6 +7263,8 @@ fn spatial_filter<'a>(
 }
 
 /// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
+/// Clips against a polygon of any simple shape: a concave one (an L-shaped
+/// viewport) is cut into triangles and the geometry clipped to each.
 fn clip_recent_geometry(
     scene: &mut Scene,
     patterns: &[Vec<f64>],
@@ -6193,15 +7275,409 @@ fn clip_recent_geometry(
     polygon: &[crate::types::Vector2],
     curve_samples: bool,
 ) {
+    // Text is not cut into geometry: a run that crosses the boundary keeps the
+    // boundary, for whoever draws the letters to clip with.
+    let outline: std::sync::Arc<[crate::types::Vector2]> = polygon.into();
+    for glyph in scene.glyphs.iter_mut().skip(glyph_from) {
+        if !glyph_wholly_inside(glyph, polygon) {
+            glyph.clips.push(std::sync::Arc::clone(&outline));
+        }
+    }
+    let pieces = convex_pieces(polygon);
+    if pieces.len() == 1 {
+        return clip_recent_convex(
+            scene,
+            patterns,
+            stroke_from,
+            fill_from,
+            glyph_from,
+            picture_from,
+            &pieces[0],
+            curve_samples,
+        );
+    }
+    let poly_box = polygon_aabb_2d(polygon);
+    let piece_boxes: Vec<[f64; 4]> = pieces.iter().map(|p| polygon_aabb_2d(p)).collect();
+
+    let strokes = scene
+        .strokes
+        .split_off(stroke_from.min(scene.strokes.len()));
+    for stroke in strokes {
+        let Some(sbox) = stroke_aabb_2d(&stroke) else {
+            continue;
+        };
+        if !aabb_overlaps_2d(sbox, poly_box) {
+            continue;
+        }
+        for (piece, &pbox) in pieces.iter().zip(&piece_boxes) {
+            if !aabb_overlaps_2d(sbox, pbox) {
+                continue;
+            }
+            clip_one_stroke_ref(scene, &stroke, sbox, patterns, piece, curve_samples);
+        }
+    }
+
+    let fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
+    for fill in fills {
+        let Some(fbox) = fill_aabb_2d(&fill) else {
+            continue;
+        };
+        if !aabb_overlaps_2d(fbox, poly_box) {
+            continue;
+        }
+        for (piece, &pbox) in pieces.iter().zip(&piece_boxes) {
+            if !aabb_overlaps_2d(fbox, pbox) {
+                continue;
+            }
+            if let Some(clipped) = clip_one_fill_ref(&fill, fbox, piece) {
+                scene.fills.push(clipped);
+            }
+        }
+    }
+
+    let pictures = scene
+        .pictures
+        .split_off(picture_from.min(scene.pictures.len()));
+    for picture in pictures {
+        let Some(pbox) = points_aabb_2d(&picture.triangles) else {
+            continue;
+        };
+        if !aabb_overlaps_2d(pbox, poly_box) {
+            continue;
+        }
+        for (piece, &piece_box) in pieces.iter().zip(&piece_boxes) {
+            if !aabb_overlaps_2d(pbox, piece_box) {
+                continue;
+            }
+            if let Some(clipped) = clip_one_picture_ref(&picture, piece) {
+                scene.pictures.push(clipped);
+            }
+        }
+    }
+
+    let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
+    scene.glyphs.extend(glyphs.into_iter().filter(|glyph| {
+        let gbox = glyph_box(glyph);
+        let Some(gaabb) = points_aabb_2d(&gbox) else {
+            return false;
+        };
+        if !aabb_overlaps_2d(gaabb, poly_box) {
+            return false;
+        }
+        pieces
+            .iter()
+            .zip(&piece_boxes)
+            .any(|(piece, &pbox)| {
+                aabb_overlaps_2d(gaabb, pbox) && !super::clip::clip_polygon(&gbox, piece).is_empty()
+            })
+    }));
+}
+
+fn polygon_aabb_2d(polygon: &[crate::types::Vector2]) -> [f64; 4] {
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in polygon {
+        b[0] = b[0].min(p.x);
+        b[1] = b[1].min(p.y);
+        b[2] = b[2].max(p.x);
+        b[3] = b[3].max(p.y);
+    }
+    b
+}
+
+#[inline]
+fn aabb_overlaps_2d(a: [f64; 4], b: [f64; 4]) -> bool {
+    const EPS: f64 = 1e-6;
+    a[2] >= b[0] - EPS && a[0] <= b[2] + EPS && a[3] >= b[1] - EPS && a[1] <= b[3] + EPS
+}
+
+#[inline]
+fn aabb_wholly_inside_convex(b: [f64; 4], polygon: &[crate::types::Vector2]) -> bool {
+    super::clip::point_inside(Vector3::new(b[0], b[1], 0.0), polygon)
+        && super::clip::point_inside(Vector3::new(b[2], b[1], 0.0), polygon)
+        && super::clip::point_inside(Vector3::new(b[2], b[3], 0.0), polygon)
+        && super::clip::point_inside(Vector3::new(b[0], b[3], 0.0), polygon)
+}
+
+fn points_aabb_2d(points: &[Vector3]) -> Option<[f64; 4]> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for p in points {
+        b[0] = b[0].min(p.x);
+        b[1] = b[1].min(p.y);
+        b[2] = b[2].max(p.x);
+        b[3] = b[3].max(p.y);
+    }
+    Some(b)
+}
+
+fn stroke_aabb_2d(stroke: &Stroke) -> Option<[f64; 4]> {
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut any = false;
+    for p in &stroke.points {
+        b[0] = b[0].min(p.x);
+        b[1] = b[1].min(p.y);
+        b[2] = b[2].max(p.x);
+        b[3] = b[3].max(p.y);
+        any = true;
+    }
+    for curve in &stroke.curves {
+        let (low, high) = curve_extent(curve);
+        b[0] = b[0].min(low.x);
+        b[1] = b[1].min(low.y);
+        b[2] = b[2].max(high.x);
+        b[3] = b[3].max(high.y);
+        any = true;
+    }
+    any.then_some(b)
+}
+
+fn fill_aabb_2d(fill: &super::scene::Fill) -> Option<[f64; 4]> {
+    points_aabb_2d(&fill.triangles)
+}
+
+fn clip_one_stroke_ref(
+    scene: &mut Scene,
+    stroke: &Stroke,
+    sbox: [f64; 4],
+    patterns: &[Vec<f64>],
+    polygon: &[crate::types::Vector2],
+    curve_samples: bool,
+) {
+    if let Some(pattern) = stroke.pattern.as_deref().copied() {
+        clip_patterned_stroke(scene, stroke, pattern, patterns, polygon);
+        return;
+    }
+    if !stroke.curves.is_empty() {
+        if aabb_wholly_inside_convex(sbox, polygon) {
+            scene.strokes.push(stroke.clone());
+            return;
+        }
+        let pieces = super::curves::clip_curves(&stroke.curves, polygon);
+        for curve in pieces {
+            let points = if curve_samples {
+                sample_curve(&curve, 12)
+            } else {
+                curve_ends(std::slice::from_ref(&curve))
+            };
+            scene.strokes.push(Stroke {
+                points,
+                closed: false,
+                dot: false,
+                style: std::sync::Arc::clone(&stroke.style),
+                source: stroke.source.clone(),
+                path: stroke.path,
+                curves: vec![curve],
+                pattern: None,
+                order: stroke.order,
+            });
+        }
+        return;
+    }
+    if stroke.dot {
+        if stroke
+            .points
+            .first()
+            .is_some_and(|point| super::clip::point_inside(*point, polygon))
+        {
+            scene.strokes.push(stroke.clone());
+        }
+        return;
+    }
+    if (!stroke.closed || stroke.points.first() == stroke.points.last())
+        && stroke.points.len() >= 2
+        && aabb_wholly_inside_convex(sbox, polygon)
+        && stroke.points.windows(2).any(|p| (p[1] - p[0]).length_squared() > 1e-18)
+    {
+        let mut kept = stroke.clone();
+        kept.closed = false;
+        scene.strokes.push(kept);
+        return;
+    }
+    let mut run: Vec<Vector3> = Vec::new();
+    for pair in stroke.points.windows(2) {
+        if pair[0] == pair[1] {
+            continue;
+        }
+        match super::clip::clip_segment(pair[0], pair[1], polygon) {
+            Some((start, end)) if run.last() == Some(&start) => run.push(end),
+            Some((start, end)) => {
+                push_clipped_run(scene, stroke, std::mem::take(&mut run));
+                run.extend([start, end]);
+            }
+            None => push_clipped_run(scene, stroke, std::mem::take(&mut run)),
+        }
+    }
+    push_clipped_run(scene, stroke, run);
+}
+
+fn clip_one_fill_ref(
+    fill: &super::scene::Fill,
+    fbox: [f64; 4],
+    polygon: &[crate::types::Vector2],
+) -> Option<super::scene::Fill> {
+    if fill.triangles.is_empty() {
+        return None;
+    }
+    if fill.analytic.is_none() && aabb_wholly_inside_convex(fbox, polygon) {
+        return Some(fill.clone());
+    }
+    let mut triangles = Vec::new();
+    let mut colours = Vec::new();
+    let shaded = fill.vertex_rgb.len() == fill.triangles.len();
+    for (number, corner) in fill.triangles.chunks_exact(3).enumerate() {
+        let clipped = super::clip::clip_polygon(corner, polygon);
+        for index in 1..clipped.len().saturating_sub(1) {
+            let part = [clipped[0], clipped[index], clipped[index + 1]];
+            triangles.extend(part);
+            if shaded {
+                let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
+                colours.extend(part.map(|point| colour_at(point, corner, rgb)));
+            }
+        }
+    }
+    if triangles.is_empty() {
+        return None;
+    }
+    let mut normals = Vec::with_capacity(triangles.len());
+    for triangle in triangles.chunks_exact(3) {
+        let normal = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
+        let normal = if normal.length_squared() > 1e-18 {
+            normal * (1.0 / normal.length())
+        } else {
+            Vector3::ZERO
+        };
+        normals.extend([normal; 3]);
+    }
+    Some(super::scene::Fill {
+        triangles,
+        normals,
+        analytic: None,
+        vertex_rgb: colours,
+        style: std::sync::Arc::clone(&fill.style),
+        source: fill.source.clone(),
+        background: fill.background,
+        lighting: fill.lighting,
+        path: fill.path,
+        order: fill.order,
+    })
+}
+
+fn clip_one_picture_ref(
+    picture: &super::scene::Picture,
+    polygon: &[crate::types::Vector2],
+) -> Option<super::scene::Picture> {
+    let mut triangles = Vec::new();
+    let mut uvs = Vec::new();
+    for (triangle, uv) in picture
+        .triangles
+        .chunks_exact(3)
+        .zip(picture.uvs.chunks_exact(3))
+    {
+        let clipped = clip_picture_triangle(triangle, uv, polygon);
+        for (points, coords) in clipped {
+            triangles.extend(points);
+            uvs.extend(coords);
+        }
+    }
+    if triangles.is_empty() {
+        return None;
+    }
+    let mut kept = picture.clone();
+    kept.triangles = triangles;
+    kept.uvs = uvs;
+    Some(kept)
+}
+
+/// Counter-clockwise convex pieces covering a simple polygon (ear clipping).
+/// A convex polygon comes back as it is.
+fn convex_pieces(polygon: &[crate::types::Vector2]) -> Vec<Vec<crate::types::Vector2>> {
+    let cross = |a: crate::types::Vector2, b: crate::types::Vector2, c: crate::types::Vector2| {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    };
+    let mut ring: Vec<_> = polygon.to_vec();
+    ring.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+    if ring.len() > 1 && (ring[0].x - ring[ring.len() - 1].x).abs() < 1e-9 && (ring[0].y - ring[ring.len() - 1].y).abs() < 1e-9 {
+        ring.pop();
+    }
+    if ring.len() < 4 {
+        return vec![polygon.to_vec()];
+    }
+    let area: f64 = (0..ring.len())
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    if area < 0.0 {
+        ring.reverse();
+    }
+    let n = ring.len();
+    if (0..n).all(|i| cross(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]) >= -1e-9) {
+        return vec![polygon.to_vec()];
+    }
+    let mut pieces = Vec::new();
+    while ring.len() > 3 {
+        let n = ring.len();
+        let ear = (0..n).find(|&i| {
+            let (a, b, c) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+            cross(a, b, c) > 1e-9
+                && !(0..n).any(|j| {
+                    let p = ring[j];
+                    j != (i + n - 1) % n
+                        && j != i
+                        && j != (i + 1) % n
+                        && cross(a, b, p) >= 0.0
+                        && cross(b, c, p) >= 0.0
+                        && cross(c, a, p) >= 0.0
+                })
+        });
+        // Collinear runs leave no ear: drop a flat vertex and carry on.
+        let i = ear.unwrap_or_else(|| {
+            (0..n)
+                .find(|&i| cross(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]).abs() <= 1e-9)
+                .unwrap_or(0)
+        });
+        if ear.is_some() {
+            pieces.push(vec![ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]]);
+        }
+        ring.remove(i);
+    }
+    pieces.push(ring);
+    pieces
+}
+
+fn clip_recent_convex(
+    scene: &mut Scene,
+    patterns: &[Vec<f64>],
+    stroke_from: usize,
+    fill_from: usize,
+    glyph_from: usize,
+    picture_from: usize,
+    polygon: &[crate::types::Vector2],
+    curve_samples: bool,
+) {
+    let pbox = polygon_aabb_2d(polygon);
     let fresh = scene
         .strokes
         .split_off(stroke_from.min(scene.strokes.len()));
-    for stroke in fresh {
+    for mut stroke in fresh {
+        let Some(sbox) = stroke_aabb_2d(&stroke) else {
+            continue;
+        };
+        if !aabb_overlaps_2d(sbox, pbox) {
+            continue;
+        }
         if let Some(pattern) = stroke.pattern.as_deref().copied() {
             clip_patterned_stroke(scene, &stroke, pattern, patterns, polygon);
             continue;
         }
         if !stroke.curves.is_empty() {
+            if aabb_wholly_inside_convex(sbox, polygon) {
+                scene.strokes.push(stroke);
+                continue;
+            }
             let pieces = super::curves::clip_curves(&stroke.curves, polygon);
             for curve in pieces {
                 let points = if curve_samples {
@@ -6233,6 +7709,18 @@ fn clip_recent_geometry(
             }
             continue;
         }
+        if (!stroke.closed || stroke.points.first() == stroke.points.last())
+            && stroke.points.len() >= 2
+            && aabb_wholly_inside_convex(sbox, polygon)
+            && stroke
+                .points
+                .windows(2)
+                .any(|p| (p[1] - p[0]).length_squared() > 1e-18)
+        {
+            stroke.closed = false;
+            scene.strokes.push(stroke);
+            continue;
+        }
         // Kept pieces that follow each other stay one polyline: a piece starts
         // exactly where the previous one ended unless the boundary cut it.
         // One two-point stroke per segment multiplied the strokes of a layout
@@ -6254,20 +7742,39 @@ fn clip_recent_geometry(
         }
         push_clipped_run(scene, &stroke, run);
     }
-    for fill in &mut scene.fills[fill_from..] {
+    let fresh_fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
+    for mut fill in fresh_fills {
+        let Some(fbox) = fill_aabb_2d(&fill) else {
+            continue;
+        };
+        if !aabb_overlaps_2d(fbox, pbox) {
+            continue;
+        }
+        if fill.analytic.is_none() && aabb_wholly_inside_convex(fbox, polygon) {
+            scene.fills.push(fill);
+            continue;
+        }
         let mut triangles = Vec::new();
-        for corner in fill.triangles.chunks_exact(3) {
+        let mut colours = Vec::new();
+        let shaded = fill.vertex_rgb.len() == fill.triangles.len();
+        for (number, corner) in fill.triangles.chunks_exact(3).enumerate() {
             let clipped = super::clip::clip_polygon(corner, polygon);
             for index in 1..clipped.len().saturating_sub(1) {
-                triangles.extend([clipped[0], clipped[index], clipped[index + 1]]);
+                let part = [clipped[0], clipped[index], clipped[index + 1]];
+                triangles.extend(part);
+                if shaded {
+                    let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
+                    colours.extend(part.map(|point| colour_at(point, corner, rgb)));
+                }
             }
+        }
+        if triangles.is_empty() {
+            continue;
         }
         fill.triangles = triangles;
         // A clipped face is no longer the whole analytic surface descriptor.
         fill.analytic = None;
-        if !fill.vertex_rgb.is_empty() {
-            fill.vertex_rgb.clear();
-        }
+        fill.vertex_rgb = colours;
         let mut normals = Vec::with_capacity(fill.triangles.len());
         for triangle in fill.triangles.chunks_exact(3) {
             let normal = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
@@ -6279,11 +7786,18 @@ fn clip_recent_geometry(
             normals.extend([normal; 3]);
         }
         fill.normals = normals;
+        scene.fills.push(fill);
     }
     let pictures = scene
         .pictures
         .split_off(picture_from.min(scene.pictures.len()));
     for mut picture in pictures {
+        let Some(pic_box) = points_aabb_2d(&picture.triangles) else {
+            continue;
+        };
+        if !aabb_overlaps_2d(pic_box, pbox) {
+            continue;
+        }
         let mut triangles = Vec::new();
         let mut uvs = Vec::new();
         for (triangle, uv) in picture
@@ -6305,21 +7819,26 @@ fn clip_recent_geometry(
     }
     let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
     scene.glyphs.extend(glyphs.into_iter().filter(|glyph| {
-        let width = glyph.height
-            * glyph.width_factor.abs()
-            * glyph.text.chars().count().max(1) as f64
-            * 0.6;
-        let corners = [
-            glyph.anchor,
-            glyph.anchor + glyph.axis_x * width,
-            glyph.anchor + glyph.axis_x * width + glyph.axis_y * glyph.height,
-            glyph.anchor + glyph.axis_y * glyph.height,
-        ];
-        corners.iter().any(|point| {
-            super::clip::clip_segment(*point, *point + Vector3::new(1e-3, 0.0, 0.0), polygon)
-                .is_some()
+        let gbox = glyph_box(glyph);
+        points_aabb_2d(&gbox).is_some_and(|gaabb| {
+            aabb_overlaps_2d(gaabb, pbox) && !super::clip::clip_polygon(&gbox, polygon).is_empty()
         })
     }));
+}
+
+/// Whether a box generously larger than the run lies inside `polygon`. A false
+/// "no" only costs a clip that cuts nothing.
+fn glyph_wholly_inside(glyph: &super::scene::GlyphRun, polygon: &[crate::types::Vector2]) -> bool {
+    let width = glyph.height * glyph.width_factor.abs() * glyph.text.chars().count() as f64 * 1.2;
+    let back = if glyph.horizontal == 0 { 0.0 } else { width };
+    let corners = [
+        (-back, -0.5),
+        (width, -0.5),
+        (width, 1.5),
+        (-back, 1.5),
+    ]
+    .map(|(x, y)| glyph.anchor + glyph.axis_x * x + glyph.axis_y * (y * glyph.height));
+    corners.iter().all(|corner| super::clip::point_inside(*corner, polygon))
 }
 
 /// Pushes one run of kept segments of `stroke` as an open solid stroke; runs of
@@ -6661,28 +8180,39 @@ fn wide_triangles(
     if samples.len() < 2 || (start_width <= 1e-9 && end_width <= 1e-9) {
         return Vec::new();
     }
-    let mut triangles = Vec::new();
     let steps = samples.len() - 1;
+    let sides: Vec<Option<Vector3>> = samples
+        .windows(2)
+        .map(|pair| {
+            let direction = pair[1] - pair[0];
+            let mut side = normal.cross(&direction);
+            if side.length_squared() <= 1e-18 {
+                side = Vector3::new(-direction.y, direction.x, 0.0);
+            }
+            (side.length_squared() > 1e-18).then(|| side.normalize())
+        })
+        .collect();
+    // Where two segments meet at less than a right angle they share a mitred
+    // end, so a tessellated arc has no notches along its outer edge.
+    let joint = |own: Vector3, other: Option<Vector3>| match other {
+        Some(other) if own.dot(&other) > 0.0 => (own + other) * (1.0 / (1.0 + own.dot(&other))),
+        _ => own,
+    };
+    let mut triangles = Vec::new();
     for index in 0..steps {
+        let Some(side) = sides[index] else { continue };
         let t0 = index as f64 / steps as f64;
         let t1 = (index + 1) as f64 / steps as f64;
         let width0 = start_width + (end_width - start_width) * t0;
         let width1 = start_width + (end_width - start_width) * t1;
         let a = samples[index];
         let b = samples[index + 1];
-        let direction = b - a;
-        let mut side = normal.cross(&direction);
-        if side.length_squared() <= 1e-18 {
-            side = Vector3::new(-direction.y, direction.x, 0.0);
-        }
-        if side.length_squared() <= 1e-18 {
-            continue;
-        }
-        side = side.normalize();
-        let a_left = a + side * (width0 * 0.5);
-        let a_right = a - side * (width0 * 0.5);
-        let b_left = b + side * (width1 * 0.5);
-        let b_right = b - side * (width1 * 0.5);
+        let from = joint(side, index.checked_sub(1).and_then(|i| sides[i]));
+        let to = joint(side, sides.get(index + 1).copied().flatten());
+        let a_left = a + from * (width0 * 0.5);
+        let a_right = a - from * (width0 * 0.5);
+        let b_left = b + to * (width1 * 0.5);
+        let b_right = b - to * (width1 * 0.5);
         triangles.extend([a_left, b_left, b_right, a_left, b_right, a_right]);
     }
     triangles
@@ -7149,4 +8679,866 @@ pub fn glyph_run_strokes(run: &super::scene::GlyphRun) -> Vec<Stroke> {
         );
     }
     strokes
+}
+
+/// The colour a shaded triangle has at a point of it.
+fn colour_at(point: Vector3, corner: &[Vector3], rgb: &[[u8; 3]]) -> [u8; 3] {
+    let (a, b) = (corner[1] - corner[0], corner[2] - corner[0]);
+    let p = point - corner[0];
+    let (aa, ab, bb) = (a.dot(&a), a.dot(&b), b.dot(&b));
+    let (pa, pb) = (p.dot(&a), p.dot(&b));
+    let det = aa * bb - ab * ab;
+    if det.abs() < 1e-18 {
+        return rgb[0];
+    }
+    let v = (bb * pa - ab * pb) / det;
+    let w = (aa * pb - ab * pa) / det;
+    let weight = [1.0 - v - w, v, w];
+    std::array::from_fn(|channel| {
+        let value: f64 = (0..3).map(|i| weight[i] * f64::from(rgb[i][channel])).sum();
+        value.round().clamp(0.0, 255.0) as u8
+    })
+}
+
+/// Aligned and fit text run between two points.
+fn spans(alignment: crate::entities::TextHorizontalAlignment) -> bool {
+    use crate::entities::TextHorizontalAlignment as H;
+    matches!(alignment, H::Aligned | H::Fit)
+}
+
+#[derive(Clone, Copy)]
+struct LayerInfo {
+    hidden: bool,
+    not_plotted: bool,
+    handle: Option<Handle>,
+}
+
+impl LayerInfo {
+    fn of(doc: &CadDocument, name: &str) -> Self {
+        Self {
+            hidden: layer_is_hidden(doc, name),
+            not_plotted: layer_is_not_plotted(doc, name),
+            handle: doc.layers.get(name).map(|l| l.handle).filter(|h| !h.is_null()),
+        }
+    }
+}
+
+fn sort_tables_by_owner(doc: &CadDocument) -> HashMap<Handle, &crate::objects::SortEntitiesTable> {
+    let mut tables = HashMap::new();
+    for object in doc.objects.values() {
+        if let crate::objects::ObjectType::SortEntitiesTable(table) = object {
+            tables.entry(table.block_owner_handle).or_insert(table);
+        }
+    }
+    tables
+}
+
+#[inline]
+fn is_unbounded(b: (Vector3, Vector3)) -> bool {
+    !(b.0.x.is_finite()
+        && b.0.y.is_finite()
+        && b.0.z.is_finite()
+        && b.1.x.is_finite()
+        && b.1.y.is_finite()
+        && b.1.z.is_finite())
+}
+
+#[inline]
+fn merge_opt_bounds(
+    a: Option<(Vector3, Vector3)>,
+    b: Option<(Vector3, Vector3)>,
+) -> Option<(Vector3, Vector3)> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(x), Some(y)) => {
+            if is_unbounded(x) || is_unbounded(y) {
+                Some(UNBOUNDED)
+            } else {
+                Some((component_min(x.0, y.0), component_max(x.1, y.1)))
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_unit_z(n: Vector3) -> bool {
+    (n.x).abs() <= 1e-12 && (n.y).abs() <= 1e-12 && (n.z - 1.0).abs() <= 1e-12
+}
+
+fn ocs_box_to_wcs(normal: Vector3, min: Vector3, max: Vector3) -> (Vector3, Vector3) {
+    if is_unit_z(normal) {
+        return (min, max);
+    }
+    let basis = Matrix3::arbitrary_axis(normal);
+    let mut out_min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut out_max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for x in [min.x, max.x] {
+        for y in [min.y, max.y] {
+            for z in [min.z, max.z] {
+                let p = basis * Vector3::new(x, y, z);
+                out_min = component_min(out_min, p);
+                out_max = component_max(out_max, p);
+            }
+        }
+    }
+    (out_min, out_max)
+}
+
+fn expand_thickness(b: (Vector3, Vector3), normal: Vector3, thickness: f64) -> (Vector3, Vector3) {
+    if thickness.abs() <= 1e-12 || is_unbounded(b) {
+        return b;
+    }
+    let off = if normal.length_squared() > 1e-20 {
+        normal.normalize() * thickness
+    } else {
+        Vector3::new(0.0, 0.0, thickness)
+    };
+    (
+        component_min(b.0, b.0 + off),
+        component_max(b.1, b.1 + off),
+    )
+}
+
+fn bulge_segment_pad(a: Vector2, b: Vector2, bulge: f64) -> f64 {
+    let ab = bulge.abs();
+    if ab <= 1e-10 {
+        return 0.0;
+    }
+    let chord = (b.x - a.x).hypot(b.y - a.y);
+    if ab <= 1.0 {
+        // Arc <= 180 deg: sagitta = chord * |bulge| / 2; conservative pad = sagitta.
+        chord * ab * 0.5
+    } else {
+        // Arc > 180 deg: circle diameter = chord * (1 + b^2) / (2|b|).
+        chord * (1.0 + ab * ab) / (2.0 * ab)
+    }
+}
+
+struct BoundsCtx<'a> {
+    doc: &'a CadDocument,
+    /// Upper-bound decoration reach (at `pattern_scale = 1`, `entity_ltscale = 1`, `block_scale = 1`)
+    /// keyed by exact linetype name and uppercased linetype name.
+    complex_lt_reach: SeededMap<String, f64>,
+    /// Upper-bound decoration reach keyed by exact layer name and uppercased layer name.
+    complex_layer_reach: SeededMap<String, f64>,
+    style_widths: SeededMap<String, f64>,
+    global_ltscale: f64,
+}
+
+impl<'a> BoundsCtx<'a> {
+    fn new(doc: &'a CadDocument) -> Self {
+        let mut complex_lt_reach: SeededMap<String, f64> = SeededMap::default();
+        for lt in doc.line_types.iter() {
+            let mut max_reach = 0.0f64;
+            for elem in &lt.elements {
+                if let Some(c) = elem.complex.as_ref() {
+                    let text_factor = match &c.content {
+                        crate::tables::LineTypeComplexContent::Shape { shape_number } => {
+                            if *shape_number == 0 {
+                                continue;
+                            }
+                            4.0
+                        }
+                        crate::tables::LineTypeComplexContent::Text { text } => {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            text.chars().count().max(1) as f64 * 2.0 + 2.0
+                        }
+                    };
+                    let off = c.offset[0].hypot(c.offset[1]);
+                    let mark_r = off + c.scale.abs().max(1.0) * text_factor;
+                    max_reach = max_reach.max(mark_r);
+                }
+            }
+            if max_reach > 0.0 {
+                complex_lt_reach.insert(lt.name.clone(), max_reach);
+                complex_lt_reach.insert(lt.name.to_ascii_uppercase(), max_reach);
+            }
+        }
+        let mut complex_layer_reach: SeededMap<String, f64> = SeededMap::default();
+        if !complex_lt_reach.is_empty() {
+            for layer in doc.layers.iter() {
+                let r = complex_lt_reach
+                    .get(&layer.line_type)
+                    .or_else(|| complex_lt_reach.get(&layer.line_type.to_ascii_uppercase()))
+                    .copied()
+                    .unwrap_or(0.0);
+                if r > 0.0 {
+                    complex_layer_reach.insert(layer.name.clone(), r);
+                    complex_layer_reach.insert(layer.name.to_ascii_uppercase(), r);
+                }
+            }
+        }
+        let mut style_widths: SeededMap<String, f64> = SeededMap::default();
+        for s in doc.text_styles.iter() {
+            let w = if s.width_factor == 0.0 { 1.0 } else { s.width_factor.abs() };
+            style_widths.insert(s.name.clone(), w);
+            style_widths.insert(s.name.to_ascii_uppercase(), w);
+        }
+        Self {
+            doc,
+            complex_lt_reach,
+            complex_layer_reach,
+            style_widths,
+            global_ltscale: doc.header.linetype_scale.abs(),
+        }
+    }
+
+    #[inline]
+    fn effective_lt_reach(&self, common: &crate::entities::EntityCommon, parent_reach: f64) -> f64 {
+        if self.complex_lt_reach.is_empty() {
+            return 0.0;
+        }
+        let lt = common.linetype.as_str();
+        let base = if lt.is_empty() || lt.eq_ignore_ascii_case("bylayer") {
+            self.complex_layer_reach
+                .get(&common.layer)
+                .or_else(|| self.complex_layer_reach.get(&common.layer.to_ascii_uppercase()))
+                .copied()
+                .unwrap_or(0.0)
+        } else if lt.eq_ignore_ascii_case("byblock") {
+            return parent_reach;
+        } else {
+            self.complex_lt_reach
+                .get(lt)
+                .or_else(|| self.complex_lt_reach.get(&lt.to_ascii_uppercase()))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        base * self.global_ltscale * common.linetype_scale.abs()
+    }
+
+    #[inline]
+    fn style_width_factor(&self, style: &str) -> f64 {
+        self.style_widths
+            .get(style)
+            .or_else(|| self.style_widths.get(&style.to_ascii_uppercase()))
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_like_bounds(
+        &self,
+        value: &str,
+        insertion: Vector3,
+        alignment: Option<Vector3>,
+        height: f64,
+        width_factor: f64,
+        style: &str,
+        normal: Vector3,
+        thickness: f64,
+    ) -> (Vector3, Vector3) {
+        let h = height.abs();
+        if !h.is_finite() || h <= 0.0 {
+            return UNBOUNDED;
+        }
+        let wf = (if width_factor == 0.0 { 1.0 } else { width_factor.abs() })
+            * self.style_width_factor(style).max(1.0);
+        let chars = value.chars().count().max(1) as f64;
+        // Very generous pad covering any alignment, rotation, oblique, or wide TTF font.
+        let reach = h * (chars * wf * 1.5 + 3.0);
+        if !reach.is_finite() {
+            return UNBOUNDED;
+        }
+        let mut min = insertion;
+        let mut max = insertion;
+        if let Some(al) = alignment {
+            min = component_min(min, al);
+            max = component_max(max, al);
+        }
+        let pad = Vector3::new(reach, reach, reach);
+        let ocs = ocs_box_to_wcs(normal, min - pad, max + pad);
+        expand_thickness(ocs, normal, thickness)
+    }
+
+    fn block_bounds(
+        &self,
+        block_name: &str,
+        parent_layer: &str,
+        parent_lt_reach: f64,
+        cache: &mut HashMap<String, Option<((Vector3, Vector3), f64)>>,
+        visiting: &mut HashSet<String>,
+    ) -> Option<((Vector3, Vector3), f64)> {
+        let key = block_name.to_ascii_lowercase();
+        if parent_lt_reach == 0.0 {
+            if let Some(&cached) = cache.get(&key) {
+                return cached;
+            }
+        }
+        if visiting.contains(&key) {
+            return None;
+        }
+        let record = self.doc.block_records.get(block_name)?;
+        if is_unresolved_xref(record) || record.entity_handles.is_empty() {
+            return None;
+        }
+        visiting.insert(key.clone());
+        let mut acc: Option<(Vector3, Vector3)> = None;
+        let mut max_reach = 0.0f64;
+        for &h in &record.entity_handles {
+            let Some(ent) = self.doc.get_entity(h) else {
+                continue;
+            };
+            if let Some((b, r)) = self.entity_bounds(ent, parent_layer, parent_lt_reach, cache, visiting) {
+                acc = merge_opt_bounds(acc, Some(b));
+                max_reach = max_reach.max(r);
+                if acc.is_some_and(is_unbounded) {
+                    break;
+                }
+            }
+        }
+        visiting.remove(&key);
+        let shifted = acc.map(|b| {
+            let bx = if is_unbounded(b) {
+                UNBOUNDED
+            } else {
+                (b.0 - record.base_point, b.1 - record.base_point)
+            };
+            (bx, max_reach)
+        });
+        if parent_lt_reach == 0.0 {
+            cache.insert(key, shifted);
+        }
+        shifted
+    }
+
+    fn entity_bounds(
+        &self,
+        entity: &EntityType,
+        parent_layer: &str,
+        parent_lt_reach: f64,
+        cache: &mut HashMap<String, Option<((Vector3, Vector3), f64)>>,
+        visiting: &mut HashSet<String>,
+    ) -> Option<((Vector3, Vector3), f64)> {
+        let common = entity.common();
+        if common.invisible {
+            return None;
+        }
+        let lt_reach = self.effective_lt_reach(common, parent_lt_reach);
+        match entity {
+            EntityType::Block(_) | EntityType::BlockEnd(_) | EntityType::Seqend(_) | EntityType::Viewport(_) => {
+                None
+            }
+            EntityType::Line(line) => {
+                let b = (
+                    component_min(line.start, line.end),
+                    component_max(line.start, line.end),
+                );
+                Some((expand_thickness(b, line.normal, line.thickness), lt_reach))
+            }
+            EntityType::Circle(circle) => {
+                let r = circle.radius.abs();
+                let c = circle.center_wcs();
+                let pad = Vector3::new(r, r, r);
+                Some((expand_thickness((c - pad, c + pad), circle.normal, circle.thickness), lt_reach))
+            }
+            EntityType::Arc(arc) => {
+                let r = arc.radius.abs();
+                let c = if is_unit_z(arc.normal) {
+                    arc.center
+                } else {
+                    Matrix3::arbitrary_axis(arc.normal) * arc.center
+                };
+                let pad = Vector3::new(r, r, r);
+                Some((expand_thickness((c - pad, c + pad), arc.normal, arc.thickness), lt_reach))
+            }
+            EntityType::Ellipse(ellipse) => {
+                let r = ellipse.major_axis.length() * (1.0 + ellipse.minor_axis_ratio.abs());
+                let pad = Vector3::new(r, r, r);
+                Some(((ellipse.center - pad, ellipse.center + pad), lt_reach))
+            }
+            EntityType::LwPolyline(poly) => {
+                let verts = &poly.vertices;
+                if verts.is_empty() {
+                    return None;
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut max_w = poly.constant_width.abs();
+                for v in verts {
+                    min_x = min_x.min(v.location.x);
+                    min_y = min_y.min(v.location.y);
+                    max_x = max_x.max(v.location.x);
+                    max_y = max_y.max(v.location.y);
+                    max_w = max_w.max(v.start_width.abs()).max(v.end_width.abs());
+                }
+                let segs = if poly.is_closed && verts.len() >= 2 {
+                    verts.len()
+                } else {
+                    verts.len().saturating_sub(1)
+                };
+                for i in 0..segs {
+                    let b = verts[i].bulge;
+                    if b.abs() > 1e-10 {
+                        let a = verts[i].location;
+                        let c = verts[(i + 1) % verts.len()].location;
+                        let pad = bulge_segment_pad(a, c, b);
+                        min_x = min_x.min(a.x.min(c.x) - pad);
+                        min_y = min_y.min(a.y.min(c.y) - pad);
+                        max_x = max_x.max(a.x.max(c.x) + pad);
+                        max_y = max_y.max(a.y.max(c.y) + pad);
+                    }
+                }
+                let hw = max_w * 0.5;
+                let ocs = ocs_box_to_wcs(
+                    poly.normal,
+                    Vector3::new(min_x - hw, min_y - hw, poly.elevation),
+                    Vector3::new(max_x + hw, max_y + hw, poly.elevation),
+                );
+                Some((expand_thickness(ocs, poly.normal, poly.thickness), lt_reach))
+            }
+            EntityType::Polyline2D(poly) => {
+                let verts = &poly.vertices;
+                if verts.is_empty() {
+                    return None;
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut max_w = poly.start_width.abs().max(poly.end_width.abs());
+                for v in verts {
+                    min_x = min_x.min(v.location.x);
+                    min_y = min_y.min(v.location.y);
+                    max_x = max_x.max(v.location.x);
+                    max_y = max_y.max(v.location.y);
+                    max_w = max_w.max(v.start_width.abs()).max(v.end_width.abs());
+                }
+                let segs = if poly.is_closed() && verts.len() >= 2 {
+                    verts.len()
+                } else {
+                    verts.len().saturating_sub(1)
+                };
+                for i in 0..segs {
+                    let b = verts[i].bulge;
+                    if b.abs() > 1e-10 {
+                        let a = Vector2::new(verts[i].location.x, verts[i].location.y);
+                        let nxt = verts[(i + 1) % verts.len()].location;
+                        let c = Vector2::new(nxt.x, nxt.y);
+                        let pad = bulge_segment_pad(a, c, b);
+                        min_x = min_x.min(a.x.min(c.x) - pad);
+                        min_y = min_y.min(a.y.min(c.y) - pad);
+                        max_x = max_x.max(a.x.max(c.x) + pad);
+                        max_y = max_y.max(a.y.max(c.y) + pad);
+                    }
+                }
+                let hw = max_w * 0.5;
+                let ocs = ocs_box_to_wcs(
+                    poly.normal,
+                    Vector3::new(min_x - hw, min_y - hw, poly.elevation),
+                    Vector3::new(max_x + hw, max_y + hw, poly.elevation),
+                );
+                Some((expand_thickness(ocs, poly.normal, poly.thickness), lt_reach))
+            }
+            EntityType::Polyline(poly) => {
+                if poly.vertices.is_empty() {
+                    return None;
+                }
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for v in &poly.vertices {
+                    min = component_min(min, v.location);
+                    max = component_max(max, v.location);
+                }
+                Some(((min, max), lt_reach))
+            }
+            EntityType::Polyline3D(poly) => {
+                if poly.vertices.is_empty() {
+                    return None;
+                }
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for v in &poly.vertices {
+                    min = component_min(min, v.position);
+                    max = component_max(max, v.position);
+                }
+                Some(((min, max), lt_reach))
+            }
+            EntityType::Solid(solid) => {
+                let basis = Matrix3::arbitrary_axis(solid.normal);
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for c in solid.boundary_corners() {
+                    let p = if is_unit_z(solid.normal) { c } else { basis * c };
+                    min = component_min(min, p);
+                    max = component_max(max, p);
+                }
+                Some((expand_thickness((min, max), solid.normal, solid.thickness), 0.0))
+            }
+            EntityType::Face3D(face) => {
+                let mut min = face.first_corner;
+                let mut max = face.first_corner;
+                for p in [face.second_corner, face.third_corner, face.fourth_corner] {
+                    min = component_min(min, p);
+                    max = component_max(max, p);
+                }
+                Some(((min, max), 0.0))
+            }
+            EntityType::Wipeout(wipeout) => {
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for c in wipeout.corners() {
+                    min = component_min(min, c);
+                    max = component_max(max, c);
+                }
+                Some(((min, max), 0.0))
+            }
+            EntityType::RasterImage(image) => {
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for c in image.corners() {
+                    min = component_min(min, c);
+                    max = component_max(max, c);
+                }
+                Some(((min, max), 0.0))
+            }
+            EntityType::Hatch(hatch) => {
+                if hatch.paths.is_empty() {
+                    return None;
+                }
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut any = false;
+                for path in &hatch.paths {
+                    for edge in &path.edges {
+                        match edge {
+                            crate::entities::BoundaryEdge::Line(l) => {
+                                min_x = min_x.min(l.start.x).min(l.end.x);
+                                min_y = min_y.min(l.start.y).min(l.end.y);
+                                max_x = max_x.max(l.start.x).max(l.end.x);
+                                max_y = max_y.max(l.start.y).max(l.end.y);
+                                any = true;
+                            }
+                            crate::entities::BoundaryEdge::CircularArc(a) => {
+                                let r = a.radius.abs();
+                                min_x = min_x.min(a.center.x - r);
+                                min_y = min_y.min(a.center.y - r);
+                                max_x = max_x.max(a.center.x + r);
+                                max_y = max_y.max(a.center.y + r);
+                                any = true;
+                            }
+                            crate::entities::BoundaryEdge::EllipticArc(e) => {
+                                let r = e.major_axis_endpoint.x.hypot(e.major_axis_endpoint.y)
+                                    * (1.0 + e.minor_axis_ratio.abs());
+                                min_x = min_x.min(e.center.x - r);
+                                min_y = min_y.min(e.center.y - r);
+                                max_x = max_x.max(e.center.x + r);
+                                max_y = max_y.max(e.center.y + r);
+                                any = true;
+                            }
+                            crate::entities::BoundaryEdge::Polyline(p) => {
+                                let n = p.vertices.len();
+                                if n == 0 {
+                                    continue;
+                                }
+                                for v in &p.vertices {
+                                    min_x = min_x.min(v.x);
+                                    min_y = min_y.min(v.y);
+                                    max_x = max_x.max(v.x);
+                                    max_y = max_y.max(v.y);
+                                }
+                                let segs = if p.is_closed && n >= 2 { n } else { n.saturating_sub(1) };
+                                for i in 0..segs {
+                                    let b = p.vertices[i].z;
+                                    if b.abs() > 1e-10 {
+                                        let a = Vector2::new(p.vertices[i].x, p.vertices[i].y);
+                                        let nxt = p.vertices[(i + 1) % n];
+                                        let c = Vector2::new(nxt.x, nxt.y);
+                                        let pad = bulge_segment_pad(a, c, b);
+                                        min_x = min_x.min(a.x.min(c.x) - pad);
+                                        min_y = min_y.min(a.y.min(c.y) - pad);
+                                        max_x = max_x.max(a.x.max(c.x) + pad);
+                                        max_y = max_y.max(a.y.max(c.y) + pad);
+                                    }
+                                }
+                                any = true;
+                            }
+                            crate::entities::BoundaryEdge::Spline(s) => {
+                                if s.control_points.is_empty()
+                                    || (s.rational && s.control_points.iter().any(|cp| cp.z <= 0.0))
+                                {
+                                    return Some((UNBOUNDED, 0.0));
+                                }
+                                for cp in &s.control_points {
+                                    min_x = min_x.min(cp.x);
+                                    min_y = min_y.min(cp.y);
+                                    max_x = max_x.max(cp.x);
+                                    max_y = max_y.max(cp.y);
+                                }
+                                for fp in &s.fit_points {
+                                    min_x = min_x.min(fp.x);
+                                    min_y = min_y.min(fp.y);
+                                    max_x = max_x.max(fp.x);
+                                    max_y = max_y.max(fp.y);
+                                }
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                if !any {
+                    return None;
+                }
+                Some((
+                    ocs_box_to_wcs(
+                        hatch.normal,
+                        Vector3::new(min_x, min_y, hatch.elevation),
+                        Vector3::new(max_x, max_y, hatch.elevation),
+                    ),
+                    lt_reach,
+                ))
+            }
+            EntityType::Spline(spline) => {
+                if spline.control_points.is_empty()
+                    || (!spline.weights.is_empty() && spline.weights.iter().any(|w| *w <= 0.0))
+                {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for p in spline.control_points.iter().chain(&spline.fit_points) {
+                    min = component_min(min, *p);
+                    max = component_max(max, *p);
+                }
+                Some(((min, max), lt_reach))
+            }
+            EntityType::Point(point) => {
+                let sz = self.doc.header.point_display_size;
+                if sz <= 1e-9 {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                let r = sz.abs() * 1.5;
+                let pad = Vector3::new(r, r, r);
+                Some(((point.location - pad, point.location + pad), 0.0))
+            }
+            EntityType::Text(text) => Some((
+                self.text_like_bounds(
+                    &text.value,
+                    text.insertion_point,
+                    text.alignment_point,
+                    text.height,
+                    text.width_factor,
+                    &text.style,
+                    text.normal,
+                    text.thickness,
+                ),
+                0.0,
+            )),
+            EntityType::AttributeEntity(attr) => {
+                if attr.flags.invisible {
+                    return None;
+                }
+                let use_align = attr.horizontal_alignment as u8 != 0
+                    || attr.vertical_alignment as u8 != 0;
+                Some((
+                    self.text_like_bounds(
+                        &attr.value,
+                        attr.insertion_point,
+                        use_align.then_some(attr.alignment_point),
+                        attr.height,
+                        attr.width_factor,
+                        &attr.text_style,
+                        attr.normal,
+                        attr.thickness,
+                    ),
+                    0.0,
+                ))
+            }
+            EntityType::AttributeDefinition(attr) => {
+                if attr.flags.invisible {
+                    return None;
+                }
+                let use_align = attr.horizontal_alignment as u8 != 0
+                    || attr.vertical_alignment as u8 != 0;
+                Some((
+                    self.text_like_bounds(
+                        &attr.default_value,
+                        attr.insertion_point,
+                        use_align.then_some(attr.alignment_point),
+                        attr.height,
+                        attr.width_factor,
+                        &attr.text_style,
+                        attr.normal,
+                        attr.thickness,
+                    ),
+                    0.0,
+                ))
+            }
+            EntityType::MText(mtext) => {
+                let h = mtext.height.abs();
+                if !h.is_finite() || h <= 0.0 || mtext.column_data.column_type != 0 {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                let chars = mtext.value.chars().count().max(1) as f64;
+                let w = mtext
+                    .rectangle_width
+                    .abs()
+                    .max(mtext.extents_width.abs())
+                    .max(chars * h * 1.2);
+                let line_est =
+                    (mtext.value.matches("\\P").count() + mtext.value.matches('\n').count() + 1) as f64;
+                let rh = mtext
+                    .rectangle_height
+                    .unwrap_or(0.0)
+                    .abs()
+                    .max(mtext.extents_height.abs())
+                    .max(line_est * h * 2.5);
+                let bg_pad = if mtext.background_fill_flags & (1 | 2) != 0 {
+                    (mtext.background_scale.abs() + 1.0) * h
+                } else {
+                    0.0
+                };
+                let reach = (w.hypot(rh) + bg_pad + h * 4.0) * 1.25;
+                if !reach.is_finite() {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                let pad = Vector3::new(reach, reach, reach);
+                Some(((mtext.insertion_point - pad, mtext.insertion_point + pad), 0.0))
+            }
+            EntityType::Leader(leader) => {
+                if leader.vertices.is_empty() {
+                    return None;
+                }
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for &v in &leader.vertices {
+                    min = component_min(min, v);
+                    max = component_max(max, v);
+                }
+                let ann_w = match self.doc.get_entity(leader.annotation_handle) {
+                    Some(EntityType::MText(t)) => t.extents_width.abs().max(t.rectangle_width.abs()),
+                    _ => 0.0,
+                };
+                let pad_v = leader.arrow_size.abs() * 4.0 + ann_w + 10.0;
+                let pad = Vector3::new(pad_v, pad_v, pad_v);
+                Some(((min - pad, max + pad), lt_reach))
+            }
+            EntityType::MultiLeader(ml) => {
+                let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                let mut any = false;
+                for root in &ml.context.leader_roots {
+                    min = component_min(min, root.connection_point);
+                    max = component_max(max, root.connection_point);
+                    any = true;
+                    for line in &root.lines {
+                        for &p in &line.points {
+                            min = component_min(min, p);
+                            max = component_max(max, p);
+                        }
+                    }
+                }
+                if !ml.context.text_string.is_empty() {
+                    let h = ml.context.text_height.abs().max(1.0);
+                    let chars = ml.context.text_string.chars().count().max(1) as f64;
+                    let reach = (ml.context.text_width.abs().max(chars * h * 1.5) + h * 6.0) * 1.5;
+                    let pad = Vector3::new(reach, reach, reach);
+                    min = component_min(min, ml.context.text_location - pad);
+                    max = component_max(max, ml.context.text_location + pad);
+                    any = true;
+                }
+                if ml.context.block_content_handle.is_some() {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                if !any {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                let pad_v = (ml.arrowhead_size.abs() * ml.context.scale_factor.abs().max(1.0) * 4.0).max(1.0);
+                let pad = Vector3::new(pad_v, pad_v, pad_v);
+                Some(((min - pad, max + pad), lt_reach))
+            }
+            EntityType::Dimension(dim) => {
+                let bname = &dim.base().block_name;
+                if bname.is_empty() {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                match self.block_bounds(bname, parent_layer, lt_reach, cache, visiting) {
+                    Some(b) => Some(b),
+                    None => Some((UNBOUNDED, 0.0)),
+                }
+            }
+            EntityType::Table(table) => {
+                let bname = table
+                    .block_record_handle
+                    .and_then(|h| self.doc.block_records.iter().find(|r| r.handle == h))
+                    .map(|r| r.name.as_str())
+                    .unwrap_or(table.block_name.as_str());
+                if bname.is_empty() {
+                    return Some((UNBOUNDED, 0.0));
+                }
+                match self.block_bounds(bname, parent_layer, lt_reach, cache, visiting) {
+                    Some((b, r)) if !is_unbounded(b) => {
+                        Some(((b.0 + table.insertion_point, b.1 + table.insertion_point), r))
+                    }
+                    _ => Some((UNBOUNDED, 0.0)),
+                }
+            }
+            EntityType::Insert(insert) => {
+                let cells = cell_transforms(insert);
+                if cells.is_empty() {
+                    return None;
+                }
+                let ins_layer = if insert.common.layer.is_empty()
+                    || insert.common.layer.eq_ignore_ascii_case("0")
+                {
+                    parent_layer
+                } else {
+                    insert.common.layer.as_str()
+                };
+                let ins_bscale = insert_block_scale(insert).abs().max(1.0);
+                let mut total: Option<(Vector3, Vector3)> = None;
+                let mut total_reach = 0.0f64;
+                if let Some((bb, br)) = self.block_bounds(
+                    &insert.block_name,
+                    ins_layer,
+                    lt_reach,
+                    cache,
+                    visiting,
+                ) {
+                    if is_unbounded(bb) {
+                        return Some((UNBOUNDED, 0.0));
+                    }
+                    total_reach = total_reach.max(br * ins_bscale);
+                    for cell in &cells {
+                        total = merge_opt_bounds(total, Some(transform_bounds(cell, bb.0, bb.1)));
+                    }
+                }
+                let first = cells
+                    .first()
+                    .map_or(Vector3::ZERO, |c| c.apply(Vector3::ZERO));
+                for attribute in &insert.attributes {
+                    if attribute.flags.invisible {
+                        continue;
+                    }
+                    let use_align = attribute.horizontal_alignment as u8 != 0
+                        || attribute.vertical_alignment as u8 != 0;
+                    let ab = self.text_like_bounds(
+                        &attribute.value,
+                        attribute.insertion_point,
+                        use_align.then_some(attribute.alignment_point),
+                        attribute.height,
+                        attribute.width_factor,
+                        &attribute.text_style,
+                        attribute.normal,
+                        attribute.thickness,
+                    );
+                    if is_unbounded(ab) {
+                        return Some((UNBOUNDED, 0.0));
+                    }
+                    for cell in &cells {
+                        let shift = cell.apply(Vector3::ZERO) - first;
+                        total = merge_opt_bounds(total, Some((ab.0 + shift, ab.1 + shift)));
+                    }
+                }
+                total.map(|b| (b, total_reach))
+            }
+            _ => Some((UNBOUNDED, 0.0)),
+        }
+    }
 }
