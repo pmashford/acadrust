@@ -106,3 +106,20 @@ fn centred_text_well_clear_of_the_window_is_not_drawn() {
     text.horizontal_alignment = TextHorizontalAlignment::Center;
     assert_eq!(runs_shown(text, false), 0);
 }
+
+#[test]
+fn text_crossing_the_window_keeps_it_to_be_clipped_with() {
+    let mut doc = CadDocument::new();
+    doc.text_styles.get_mut("Standard").unwrap().font_file = "arial.ttf".to_string();
+    doc.add_entity(EntityType::Text(across())).unwrap();
+    let viewport = window(Vector3::ZERO, Vector3::new(2.0, 0.0, 0.0));
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
+        .unwrap();
+    let options = CompileOptions {
+        space: DisplaySpace::Layout("Layout1".to_string()),
+        font_files: vec![("arial.ttf".to_string(), FONT.to_vec())],
+        ..CompileOptions::default()
+    };
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.glyphs[0].clips.len(), 1);
+}

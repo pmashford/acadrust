@@ -7322,6 +7322,14 @@ fn clip_recent_geometry(
     polygon: &[crate::types::Vector2],
     curve_samples: bool,
 ) {
+    // Text is not cut into geometry: a run that crosses the boundary keeps the
+    // boundary, for whoever draws the letters to clip with.
+    let outline: std::sync::Arc<[crate::types::Vector2]> = polygon.into();
+    for glyph in scene.glyphs.iter_mut().skip(glyph_from) {
+        if !glyph_wholly_inside(glyph, polygon) {
+            glyph.clips.push(std::sync::Arc::clone(&outline));
+        }
+    }
     let pieces = convex_pieces(polygon);
     if pieces.len() == 1 {
         return clip_recent_convex(
