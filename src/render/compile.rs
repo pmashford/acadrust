@@ -253,6 +253,9 @@ fn blank_scene(
 
 struct Compiler<'a> {
     doc: &'a CadDocument,
+    /// Draw order tables by the block that owns them, for blocks without an
+    /// extension dictionary: asked for every insert.
+    sort_tables: HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
     scene: Scene,
     /// Current visual style. Mirrors `scene.visual_style` so emitters can read
     /// it without cloning the resolved style for every primitive.
@@ -284,9 +287,6 @@ struct Compiler<'a> {
     /// What the layer table says of each layer, looked up once: asked for every
     /// entity in every viewport.
     layers: HashMap<String, LayerInfo>,
-    /// Draw order tables by the block that owns them, for blocks without an
-    /// extension dictionary: asked for every insert.
-    sort_tables: HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
     solid_style: super::SolidStyle,
     /// ACIS chord tolerance from [`CompileOptions::chord_tolerance`](super::CompileOptions::chord_tolerance).
     chord_tolerance: Option<f64>,
@@ -1167,7 +1167,12 @@ impl Compiler<'_> {
             });
             return;
         }
-        if self.skip_non_plot_layers && on_layer.not_plotted {
+        // A viewport on a layer that does not plot still plots what it shows;
+        // `draw_viewport` leaves out its frame.
+        if self.skip_non_plot_layers
+            && !matches!(entity, EntityType::Viewport(_))
+            && on_layer.not_plotted
+        {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: format!("layer {layer} is not plotted"),
@@ -1863,7 +1868,9 @@ impl Compiler<'_> {
         let custom = self.boundary_polygon(viewport.clip_boundary_handle);
         let rect = super::sheet::viewport_rectangle(viewport);
         let clip = super::sheet::map_polygon(transform, custom.as_deref().unwrap_or(&rect));
-        let border = (custom.is_none() && !viewport.common.invisible).then_some(rect);
+        let unplotted = self.skip_non_plot_layers
+            && layer_is_not_plotted(self.doc, &effective_layer_of(&viewport.common, frame));
+        let border = (custom.is_none() && !viewport.common.invisible && !unplotted).then_some(rect);
         let center_z = viewport.center.z;
         let to_paper = super::sheet::model_to_paper(viewport).then(transform);
         let saved_scale = self.pattern_scale;
@@ -2639,6 +2646,8 @@ impl Compiler<'_> {
                 }
             }
         }
+        // A missing shape style must not borrow the stroke font: its numbers
+        // mean something else there.
         if shape_file || (style.is_none() && style_name.starts_with('\u{0}')) {
             None
         } else {
@@ -2870,11 +2879,19 @@ impl Compiler<'_> {
         if self.stack.contains(&key) {
             return false;
         }
-        // The block is saved already turned to the table's direction, about
-        // its own origin: only the insertion point places it. Turning it by
-        // `horizontal_direction` here would turn it twice.
+        // The block is saved already turned to the table's direction (a
+        // table turned 90° stores block lines along +Y and MTEXT with
+        // direction (0,1)), so it is only moved to the insertion point.
         let at = table.insertion_point;
-        let placed = Transform::from_matrix(Matrix4::translation(at.x, at.y, at.z)).then(transform);
+        let placed = Transform::from_matrix(Matrix4 {
+            m: [
+                [1.0, 0.0, 0.0, at.x],
+                [0.0, 1.0, 0.0, at.y],
+                [0.0, 0.0, 1.0, at.z],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        })
+        .then(transform);
         let child = Frame::from_insert(frame, &table.common);
         let mut child_path = path.to_vec();
         child_path.push(table.common.handle);
@@ -3532,10 +3549,10 @@ impl Compiler<'_> {
         }
     }
 
-    /// The background mask (flags 1 and 2) under an MTEXT's laid-out lines and
-    /// its text frame (flag 16) around them (#1080): the lines' extents, at
-    /// least the defined width, grown by `background_scale` - 1 times the text
-    /// height in all (half on each side).
+    /// The background mask (flag 1, in the drawing's background colour with
+    /// flag 2) under an MTEXT's laid-out lines and its text frame (flag 16)
+    /// around them (#1080): the lines' extents, at least the defined width,
+    /// grown on every side by `background_scale` - 1 times the text height.
     fn draw_mtext_background(
         &mut self,
         mtext: &crate::entities::MText,
@@ -3546,8 +3563,7 @@ impl Compiler<'_> {
         source: &EntityRef,
     ) {
         let flags = mtext.background_fill_flags;
-        // Flag 2 (the window colour) only says what colour a mask has: on its
-        // own, BricsCAD draws none.
+        // Flag 2 only says what colour a mask has: on its own there is none.
         if flags & (1 | 16) == 0 {
             return;
         }
@@ -3584,8 +3600,6 @@ impl Compiler<'_> {
         if mtext.rectangle_width > 0.0 {
             max[0] = max[0].max(min[0] + mtext.rectangle_width);
         }
-        // Measured off BricsCAD's plot: the border of a mask or frame is the
-        // whole of (scale - 1) text heights.
         let margin = (mtext.background_scale - 1.0).max(0.0) * mtext.height.abs();
         let corner = |x: f64, y: f64| {
             transform.apply(mtext.insertion_point + x_axis * x + y_axis * y)
@@ -5139,7 +5153,7 @@ impl Compiler<'_> {
             });
             return;
         }
-        if self.image_frames_plot() {
+        if self.image_frame_shows() {
             self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
         }
         let path = self.image_file_path(image);
@@ -5565,14 +5579,14 @@ impl Compiler<'_> {
         }
     }
 
-    /// On screen a frame shows unless hidden; on a layout it is drawn only
-    /// when IMAGEFRAME says frames plot.
-    fn image_frames_plot(&self) -> bool {
-        let mode = self.doc.objects.values().find_map(|object| match object {
-            crate::objects::ObjectType::RasterVariables(v) => Some(v.display_image_frame),
-            _ => None,
-        });
-        !self.sheet || mode == Some(1)
+    /// A layout leaves a raster image's frame out when IMAGEFRAME hides it (0)
+    /// or keeps it to the screen (2).
+    fn image_frame_shows(&self) -> bool {
+        !self.sheet
+            || !self.doc.objects.values().any(|object| {
+                matches!(object, crate::objects::ObjectType::RasterVariables(settings)
+                    if matches!(settings.display_image_frame, 0 | 2))
+            })
     }
 
     fn draw_image_frame(
@@ -6134,6 +6148,25 @@ fn sort_table<'a>(
         }
     }
     by_owner.get(&record.handle).copied()
+}
+
+/// The sort entities table of each owner: the one with the lowest handle,
+/// should a block have two, so every run draws it in the same order.
+fn sort_tables_by_owner(doc: &CadDocument) -> HashMap<Handle, &crate::objects::SortEntitiesTable> {
+    let mut found: Vec<_> = doc
+        .objects
+        .iter()
+        .filter_map(|(handle, object)| match object {
+            crate::objects::ObjectType::SortEntitiesTable(table) => Some((*handle, table)),
+            _ => None,
+        })
+        .collect();
+    found.sort_unstable_by_key(|(handle, _)| *handle);
+    let mut tables = HashMap::new();
+    for (_, table) in found {
+        tables.entry(table.block_owner_handle).or_insert(table);
+    }
+    tables
 }
 
 /// Apply an entity/insert transform to an analytic surface descriptor.
@@ -6709,15 +6742,29 @@ fn surface_extent(surface: &super::scene::CurvedSurface) -> (Vector3, Vector3) {
     (center - reach, center + reach)
 }
 
-/// A box generously holding a run of text, whichever way it is aligned from
-/// its anchor. Too big only costs a clip that cuts nothing; too small loses
-/// text that shows.
+/// A box generously holding a run of text, on the side of its anchor that the
+/// justification sends it. A little too long only costs a clip that cuts
+/// nothing; too short loses text that shows.
 fn glyph_box(glyph: &super::scene::GlyphRun) -> [Vector3; 4] {
     let width = glyph.height
         * glyph.width_factor.abs().max(0.1)
         * glyph.text.chars().count().max(1) as f64
         * 1.2;
-    [(-width, -1.5), (width, -1.5), (width, 1.5), (-width, 1.5)]
+    let (mut from, mut to) = match glyph.horizontal {
+        // Centre and middle.
+        1 | 4 => (-width / 2.0, width / 2.0),
+        // Right.
+        2 => (-width, 0.0),
+        // Left, and aligned and fit, which start at their anchor.
+        _ => (0.0, width),
+    };
+    if glyph.backward {
+        (from, to) = (-to, -from);
+    }
+    // Room for overhanging and slanted letters.
+    let spare = glyph.height * (0.2 + glyph.oblique.tan().abs().min(2.0));
+    let (from, to) = (from - spare, to + spare);
+    [(from, -1.5), (to, -1.5), (to, 1.5), (from, 1.5)]
         .map(|(x, y)| glyph.anchor + glyph.axis_x * x + glyph.axis_y * (y * glyph.height))
 }
 
@@ -7262,9 +7309,9 @@ fn spatial_filter<'a>(
     }
 }
 
-/// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
-/// Clips against a polygon of any simple shape: a concave one (an L-shaped
-/// viewport) is cut into triangles and the geometry clipped to each.
+/// Clips what was drawn since the given marks to `polygon`. A concave boundary
+/// (an L shaped viewport) is cut into convex pieces and the geometry clipped to
+/// each.
 fn clip_recent_geometry(
     scene: &mut Scene,
     patterns: &[Vec<f64>],
@@ -7275,319 +7322,81 @@ fn clip_recent_geometry(
     polygon: &[crate::types::Vector2],
     curve_samples: bool,
 ) {
-    // Text is not cut into geometry: a run that crosses the boundary keeps the
-    // boundary, for whoever draws the letters to clip with.
-    let outline: std::sync::Arc<[crate::types::Vector2]> = polygon.into();
-    for glyph in scene.glyphs.iter_mut().skip(glyph_from) {
-        if !glyph_wholly_inside(glyph, polygon) {
-            glyph.clips.push(std::sync::Arc::clone(&outline));
-        }
-    }
     let pieces = convex_pieces(polygon);
     if pieces.len() == 1 {
         return clip_recent_convex(
-            scene,
-            patterns,
-            stroke_from,
-            fill_from,
-            glyph_from,
-            picture_from,
-            &pieces[0],
+            scene, patterns, stroke_from, fill_from, glyph_from, picture_from, polygon,
             curve_samples,
         );
     }
-    let poly_box = polygon_aabb_2d(polygon);
-    let piece_boxes: Vec<[f64; 4]> = pieces.iter().map(|p| polygon_aabb_2d(p)).collect();
-
-    let strokes = scene
-        .strokes
-        .split_off(stroke_from.min(scene.strokes.len()));
-    for stroke in strokes {
-        let Some(sbox) = stroke_aabb_2d(&stroke) else {
-            continue;
-        };
-        if !aabb_overlaps_2d(sbox, poly_box) {
-            continue;
-        }
-        for (piece, &pbox) in pieces.iter().zip(&piece_boxes) {
-            if !aabb_overlaps_2d(sbox, pbox) {
-                continue;
-            }
-            clip_one_stroke_ref(scene, &stroke, sbox, patterns, piece, curve_samples);
-        }
-    }
-
+    let strokes = scene.strokes.split_off(stroke_from.min(scene.strokes.len()));
     let fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
-    for fill in fills {
-        let Some(fbox) = fill_aabb_2d(&fill) else {
-            continue;
-        };
-        if !aabb_overlaps_2d(fbox, poly_box) {
-            continue;
-        }
-        for (piece, &pbox) in pieces.iter().zip(&piece_boxes) {
-            if !aabb_overlaps_2d(fbox, pbox) {
-                continue;
-            }
-            if let Some(clipped) = clip_one_fill_ref(&fill, fbox, piece) {
-                scene.fills.push(clipped);
-            }
-        }
-    }
-
-    let pictures = scene
-        .pictures
-        .split_off(picture_from.min(scene.pictures.len()));
-    for picture in pictures {
-        let Some(pbox) = points_aabb_2d(&picture.triangles) else {
-            continue;
-        };
-        if !aabb_overlaps_2d(pbox, poly_box) {
-            continue;
-        }
-        for (piece, &piece_box) in pieces.iter().zip(&piece_boxes) {
-            if !aabb_overlaps_2d(pbox, piece_box) {
-                continue;
-            }
-            if let Some(clipped) = clip_one_picture_ref(&picture, piece) {
-                scene.pictures.push(clipped);
-            }
-        }
-    }
-
     let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
-    scene.glyphs.extend(glyphs.into_iter().filter(|glyph| {
-        let gbox = glyph_box(glyph);
-        let Some(gaabb) = points_aabb_2d(&gbox) else {
-            return false;
-        };
-        if !aabb_overlaps_2d(gaabb, poly_box) {
-            return false;
-        }
-        pieces
-            .iter()
-            .zip(&piece_boxes)
-            .any(|(piece, &pbox)| {
-                aabb_overlaps_2d(gaabb, pbox) && !super::clip::clip_polygon(&gbox, piece).is_empty()
-            })
-    }));
-}
-
-fn polygon_aabb_2d(polygon: &[crate::types::Vector2]) -> [f64; 4] {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for p in polygon {
-        b[0] = b[0].min(p.x);
-        b[1] = b[1].min(p.y);
-        b[2] = b[2].max(p.x);
-        b[3] = b[3].max(p.y);
-    }
-    b
-}
-
-#[inline]
-fn aabb_overlaps_2d(a: [f64; 4], b: [f64; 4]) -> bool {
-    const EPS: f64 = 1e-6;
-    a[2] >= b[0] - EPS && a[0] <= b[2] + EPS && a[3] >= b[1] - EPS && a[1] <= b[3] + EPS
-}
-
-#[inline]
-fn aabb_wholly_inside_convex(b: [f64; 4], polygon: &[crate::types::Vector2]) -> bool {
-    super::clip::point_inside(Vector3::new(b[0], b[1], 0.0), polygon)
-        && super::clip::point_inside(Vector3::new(b[2], b[1], 0.0), polygon)
-        && super::clip::point_inside(Vector3::new(b[2], b[3], 0.0), polygon)
-        && super::clip::point_inside(Vector3::new(b[0], b[3], 0.0), polygon)
-}
-
-fn points_aabb_2d(points: &[Vector3]) -> Option<[f64; 4]> {
-    if points.is_empty() {
-        return None;
-    }
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for p in points {
-        b[0] = b[0].min(p.x);
-        b[1] = b[1].min(p.y);
-        b[2] = b[2].max(p.x);
-        b[3] = b[3].max(p.y);
-    }
-    Some(b)
-}
-
-fn stroke_aabb_2d(stroke: &Stroke) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
-    for p in &stroke.points {
-        b[0] = b[0].min(p.x);
-        b[1] = b[1].min(p.y);
-        b[2] = b[2].max(p.x);
-        b[3] = b[3].max(p.y);
-        any = true;
-    }
-    for curve in &stroke.curves {
-        let (low, high) = curve_extent(curve);
-        b[0] = b[0].min(low.x);
-        b[1] = b[1].min(low.y);
-        b[2] = b[2].max(high.x);
-        b[3] = b[3].max(high.y);
-        any = true;
-    }
-    any.then_some(b)
-}
-
-fn fill_aabb_2d(fill: &super::scene::Fill) -> Option<[f64; 4]> {
-    points_aabb_2d(&fill.triangles)
-}
-
-fn clip_one_stroke_ref(
-    scene: &mut Scene,
-    stroke: &Stroke,
-    sbox: [f64; 4],
-    patterns: &[Vec<f64>],
-    polygon: &[crate::types::Vector2],
-    curve_samples: bool,
-) {
-    if let Some(pattern) = stroke.pattern.as_deref().copied() {
-        clip_patterned_stroke(scene, stroke, pattern, patterns, polygon);
-        return;
-    }
-    if !stroke.curves.is_empty() {
-        if aabb_wholly_inside_convex(sbox, polygon) {
-            scene.strokes.push(stroke.clone());
-            return;
-        }
-        let pieces = super::curves::clip_curves(&stroke.curves, polygon);
-        for curve in pieces {
-            let points = if curve_samples {
-                sample_curve(&curve, 12)
-            } else {
-                curve_ends(std::slice::from_ref(&curve))
-            };
-            scene.strokes.push(Stroke {
-                points,
-                closed: false,
-                dot: false,
-                style: std::sync::Arc::clone(&stroke.style),
-                source: stroke.source.clone(),
-                path: stroke.path,
-                curves: vec![curve],
-                pattern: None,
-                order: stroke.order,
-            });
-        }
-        return;
-    }
-    if stroke.dot {
-        if stroke
-            .points
-            .first()
-            .is_some_and(|point| super::clip::point_inside(*point, polygon))
-        {
-            scene.strokes.push(stroke.clone());
-        }
-        return;
-    }
-    if (!stroke.closed || stroke.points.first() == stroke.points.last())
-        && stroke.points.len() >= 2
-        && aabb_wholly_inside_convex(sbox, polygon)
-        && stroke.points.windows(2).any(|p| (p[1] - p[0]).length_squared() > 1e-18)
-    {
-        let mut kept = stroke.clone();
-        kept.closed = false;
-        scene.strokes.push(kept);
-        return;
-    }
-    let mut run: Vec<Vector3> = Vec::new();
-    for pair in stroke.points.windows(2) {
-        if pair[0] == pair[1] {
-            continue;
-        }
-        match super::clip::clip_segment(pair[0], pair[1], polygon) {
-            Some((start, end)) if run.last() == Some(&start) => run.push(end),
-            Some((start, end)) => {
-                push_clipped_run(scene, stroke, std::mem::take(&mut run));
-                run.extend([start, end]);
-            }
-            None => push_clipped_run(scene, stroke, std::mem::take(&mut run)),
-        }
-    }
-    push_clipped_run(scene, stroke, run);
-}
-
-fn clip_one_fill_ref(
-    fill: &super::scene::Fill,
-    fbox: [f64; 4],
-    polygon: &[crate::types::Vector2],
-) -> Option<super::scene::Fill> {
-    if fill.triangles.is_empty() {
-        return None;
-    }
-    if fill.analytic.is_none() && aabb_wholly_inside_convex(fbox, polygon) {
-        return Some(fill.clone());
-    }
-    let mut triangles = Vec::new();
-    let mut colours = Vec::new();
-    let shaded = fill.vertex_rgb.len() == fill.triangles.len();
-    for (number, corner) in fill.triangles.chunks_exact(3).enumerate() {
-        let clipped = super::clip::clip_polygon(corner, polygon);
-        for index in 1..clipped.len().saturating_sub(1) {
-            let part = [clipped[0], clipped[index], clipped[index + 1]];
-            triangles.extend(part);
-            if shaded {
-                let rgb = &fill.vertex_rgb[number * 3..number * 3 + 3];
-                colours.extend(part.map(|point| colour_at(point, corner, rgb)));
+    let pictures = scene.pictures.split_off(picture_from.min(scene.pictures.len()));
+    let mut kept: Vec<super::scene::GlyphRun> = Vec::new();
+    for piece in &pieces {
+        let at = (
+            scene.strokes.len(),
+            scene.fills.len(),
+            scene.glyphs.len(),
+            scene.pictures.len(),
+        );
+        // Only what reaches this piece is copied for it.
+        let window = extent_2d(piece.iter().map(|p| (p.x, p.y)));
+        scene.strokes.extend(
+            strokes
+                .iter()
+                .filter(|stroke| overlaps(stroke_extent(stroke), window))
+                .cloned(),
+        );
+        scene.fills.extend(
+            fills
+                .iter()
+                .filter(|fill| overlaps(extent_2d(fill.triangles.iter().map(|p| (p.x, p.y))), window))
+                .cloned(),
+        );
+        scene.glyphs.extend(glyphs.iter().cloned());
+        scene.pictures.extend(
+            pictures
+                .iter()
+                .filter(|picture| {
+                    overlaps(extent_2d(picture.triangles.iter().map(|p| (p.x, p.y))), window)
+                })
+                .cloned(),
+        );
+        clip_recent_convex(scene, patterns, at.0, at.1, at.2, at.3, piece, curve_samples);
+        // Text is kept whole, so one on a seam must not be drawn twice.
+        for glyph in scene.glyphs.split_off(at.2) {
+            if !kept.contains(&glyph) {
+                kept.push(glyph);
             }
         }
     }
-    if triangles.is_empty() {
-        return None;
-    }
-    let mut normals = Vec::with_capacity(triangles.len());
-    for triangle in triangles.chunks_exact(3) {
-        let normal = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
-        let normal = if normal.length_squared() > 1e-18 {
-            normal * (1.0 / normal.length())
-        } else {
-            Vector3::ZERO
-        };
-        normals.extend([normal; 3]);
-    }
-    Some(super::scene::Fill {
-        triangles,
-        normals,
-        analytic: None,
-        vertex_rgb: colours,
-        style: std::sync::Arc::clone(&fill.style),
-        source: fill.source.clone(),
-        background: fill.background,
-        lighting: fill.lighting,
-        path: fill.path,
-        order: fill.order,
+    scene.glyphs.extend(kept);
+}
+
+/// `[min x, min y, max x, max y]` of the points; inside out when there are
+/// none, so that it overlaps nothing.
+fn extent_2d(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
+    let empty = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    points.fold(empty, |b, (x, y)| {
+        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
     })
 }
 
-fn clip_one_picture_ref(
-    picture: &super::scene::Picture,
-    polygon: &[crate::types::Vector2],
-) -> Option<super::scene::Picture> {
-    let mut triangles = Vec::new();
-    let mut uvs = Vec::new();
-    for (triangle, uv) in picture
-        .triangles
-        .chunks_exact(3)
-        .zip(picture.uvs.chunks_exact(3))
-    {
-        let clipped = clip_picture_triangle(triangle, uv, polygon);
-        for (points, coords) in clipped {
-            triangles.extend(points);
-            uvs.extend(coords);
-        }
-    }
-    if triangles.is_empty() {
-        return None;
-    }
-    let mut kept = picture.clone();
-    kept.triangles = triangles;
-    kept.uvs = uvs;
-    Some(kept)
+/// A stroke's chords and curves together: a curve reaches past its chords.
+fn stroke_extent(stroke: &Stroke) -> [f64; 4] {
+    let curves = stroke.curves.iter().flat_map(|curve| {
+        let (low, high) = curve_extent(curve);
+        [(low.x, low.y), (high.x, high.y)]
+    });
+    extent_2d(stroke.points.iter().map(|p| (p.x, p.y)).chain(curves))
+}
+
+/// Whether two extents meet, with the clipper's tolerance to spare.
+fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    const SPARE: f64 = 1e-6;
+    a[2] >= b[0] - SPARE && a[0] <= b[2] + SPARE && a[3] >= b[1] - SPARE && a[1] <= b[3] + SPARE
 }
 
 /// Counter-clockwise convex pieces covering a simple polygon (ear clipping).
@@ -7648,6 +7457,8 @@ fn convex_pieces(polygon: &[crate::types::Vector2]) -> Vec<Vec<crate::types::Vec
     pieces
 }
 
+/// [`clip_recent_geometry`] for a convex `polygon`.
+/// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
 fn clip_recent_convex(
     scene: &mut Scene,
     patterns: &[Vec<f64>],
@@ -7658,26 +7469,15 @@ fn clip_recent_convex(
     polygon: &[crate::types::Vector2],
     curve_samples: bool,
 ) {
-    let pbox = polygon_aabb_2d(polygon);
     let fresh = scene
         .strokes
         .split_off(stroke_from.min(scene.strokes.len()));
-    for mut stroke in fresh {
-        let Some(sbox) = stroke_aabb_2d(&stroke) else {
-            continue;
-        };
-        if !aabb_overlaps_2d(sbox, pbox) {
-            continue;
-        }
+    for stroke in fresh {
         if let Some(pattern) = stroke.pattern.as_deref().copied() {
             clip_patterned_stroke(scene, &stroke, pattern, patterns, polygon);
             continue;
         }
         if !stroke.curves.is_empty() {
-            if aabb_wholly_inside_convex(sbox, polygon) {
-                scene.strokes.push(stroke);
-                continue;
-            }
             let pieces = super::curves::clip_curves(&stroke.curves, polygon);
             for curve in pieces {
                 let points = if curve_samples {
@@ -7709,18 +7509,6 @@ fn clip_recent_convex(
             }
             continue;
         }
-        if (!stroke.closed || stroke.points.first() == stroke.points.last())
-            && stroke.points.len() >= 2
-            && aabb_wholly_inside_convex(sbox, polygon)
-            && stroke
-                .points
-                .windows(2)
-                .any(|p| (p[1] - p[0]).length_squared() > 1e-18)
-        {
-            stroke.closed = false;
-            scene.strokes.push(stroke);
-            continue;
-        }
         // Kept pieces that follow each other stay one polyline: a piece starts
         // exactly where the previous one ended unless the boundary cut it.
         // One two-point stroke per segment multiplied the strokes of a layout
@@ -7744,16 +7532,6 @@ fn clip_recent_convex(
     }
     let fresh_fills = scene.fills.split_off(fill_from.min(scene.fills.len()));
     for mut fill in fresh_fills {
-        let Some(fbox) = fill_aabb_2d(&fill) else {
-            continue;
-        };
-        if !aabb_overlaps_2d(fbox, pbox) {
-            continue;
-        }
-        if fill.analytic.is_none() && aabb_wholly_inside_convex(fbox, polygon) {
-            scene.fills.push(fill);
-            continue;
-        }
         let mut triangles = Vec::new();
         let mut colours = Vec::new();
         let shaded = fill.vertex_rgb.len() == fill.triangles.len();
@@ -7767,9 +7545,6 @@ fn clip_recent_convex(
                     colours.extend(part.map(|point| colour_at(point, corner, rgb)));
                 }
             }
-        }
-        if triangles.is_empty() {
-            continue;
         }
         fill.triangles = triangles;
         // A clipped face is no longer the whole analytic surface descriptor.
@@ -7786,18 +7561,14 @@ fn clip_recent_convex(
             normals.extend([normal; 3]);
         }
         fill.normals = normals;
-        scene.fills.push(fill);
+        if !fill.triangles.is_empty() {
+            scene.fills.push(fill);
+        }
     }
     let pictures = scene
         .pictures
         .split_off(picture_from.min(scene.pictures.len()));
     for mut picture in pictures {
-        let Some(pic_box) = points_aabb_2d(&picture.triangles) else {
-            continue;
-        };
-        if !aabb_overlaps_2d(pic_box, pbox) {
-            continue;
-        }
         let mut triangles = Vec::new();
         let mut uvs = Vec::new();
         for (triangle, uv) in picture
@@ -7819,10 +7590,7 @@ fn clip_recent_convex(
     }
     let glyphs = scene.glyphs.split_off(glyph_from.min(scene.glyphs.len()));
     scene.glyphs.extend(glyphs.into_iter().filter(|glyph| {
-        let gbox = glyph_box(glyph);
-        points_aabb_2d(&gbox).is_some_and(|gaabb| {
-            aabb_overlaps_2d(gaabb, pbox) && !super::clip::clip_polygon(&gbox, polygon).is_empty()
-        })
+        !super::clip::clip_polygon(&glyph_box(glyph), polygon).is_empty()
     }));
 }
 
@@ -8721,16 +8489,6 @@ impl LayerInfo {
             handle: doc.layers.get(name).map(|l| l.handle).filter(|h| !h.is_null()),
         }
     }
-}
-
-fn sort_tables_by_owner(doc: &CadDocument) -> HashMap<Handle, &crate::objects::SortEntitiesTable> {
-    let mut tables = HashMap::new();
-    for object in doc.objects.values() {
-        if let crate::objects::ObjectType::SortEntitiesTable(table) = object {
-            tables.entry(table.block_owner_handle).or_insert(table);
-        }
-    }
-    tables
 }
 
 #[inline]

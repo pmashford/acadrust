@@ -108,6 +108,8 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_ALIGNMENT_STATION_LABEL_GROUP", cpp: "AeccDbAlignmentStationLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ALIGNMENT_MINOR_STATION_LABEL_GROUP", cpp: "AeccDbAlignmentMinorStationLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ALIGNMENT_GEOMPOINT_LABEL_GROUP", cpp: "AeccDbAlignmentGeomPointLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_TANGENT_LABEL", cpp: "AeccDbAlignmentTangentLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_CURVE_LABEL", cpp: "AeccDbAlignmentCurveLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ASSEMBLY", cpp: "AeccDbAssembly", module: "AeccRoadway130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SUBASSEMBLY", cpp: "AeccDbSubassembly", module: "AeccRoadway130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SUBASSEMBLY_STYLE", cpp: "AeccDbSubAssemblyStyle", module: "AeccRoadway130", proxy_flags: 0x81, entity: false },
@@ -132,6 +134,7 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_SECTION_VIEW_STYLE", cpp: "AeccDbGraphStyleCrossSection", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_SECTION_VIEW_BAND_STYLE_SET", cpp: "AeccDbGraphSectionBandStyleSet", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_SECTIONDATABAND_LABELGROUP", cpp: "AeccDbSectionDataBandLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_GRADEBREAK_LABEL_GROUP", cpp: "AeccDbSectionGradeBreakLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_INTERSECTION_STYLE", cpp: "AeccDbIntersectionStyle", module: "AeccRoadway130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_ROADWAYMARKER_STYLE", cpp: "AeccDbRoadwayMarkerStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_LABEL_NODE", cpp: "AeccDbLabelNode", module: "AeccLand130", proxy_flags: 0x81, entity: false },
@@ -589,6 +592,39 @@ pub(super) fn add_node_child(doc: &mut CadDocument, node: Handle, key: i32, chil
     let bucket = |k: i32| node_bucket(k as u32, buckets);
     let at = list.iter().position(|c| bucket(c.0) > bucket(key)).unwrap_or(list.len());
     list.insert(at, (key, child.value(), text(key).then(|| name.to_string())));
+    n.children = list.iter().map(|c| (c.0, c.1)).collect();
+    let mut refs: Vec<Ref> = list.iter().map(|c| soft_owner(c.1)).collect();
+    refs.extend(n.refs);
+    let mut strings = n.own;
+    strings.extend(list.iter().filter_map(|c| c.2.clone()));
+    strings.extend(n.texts);
+    put_object(
+        doc,
+        &dxf,
+        node,
+        owner,
+        reactors,
+        |w| {
+            w.write_bit_long(n.key);
+            w.write_bit_long(n.children.len() as i32);
+            for c in &n.children {
+                w.write_bit_long(c.0);
+            }
+            bits(w, &n.bits);
+        },
+        Body { refs, strings },
+    )
+}
+
+/// Takes child `child` out of a node, keeping everything else the node
+/// holds (the other children keep their order, so their buckets stand).
+pub(super) fn remove_node_child(doc: &mut CadDocument, node: Handle, child: Handle) -> Result<(), DxfError> {
+    let mut n = read_node(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
+    let o = object(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
+    let (dxf, owner, reactors) = (o.dxf_name.clone(), o.owner, o.reactors.clone());
+    let text = |k: i32| k as u32 & 0x8000_0000 != 0;
+    let mut names = n.names.clone().into_iter();
+    let list: Vec<(i32, u64, Option<String>)> = n.children.iter().map(|c| (c.0, c.1, text(c.0).then(|| names.next().unwrap_or_default()))).filter(|c| c.1 != child.value()).collect();
     n.children = list.iter().map(|c| (c.0, c.1)).collect();
     let mut refs: Vec<Ref> = list.iter().map(|c| soft_owner(c.1)).collect();
     refs.extend(n.refs);

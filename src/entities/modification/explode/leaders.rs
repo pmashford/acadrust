@@ -316,11 +316,13 @@ pub(crate) fn explode_multileader(ml: &MultiLeader) -> Vec<EntityType> {
     result
 }
 
-/// The angle of a multileader's text. A drawing keeps it as a direction; the
-/// rotation beside it can stay zero for a leader drawn in a turned view.
+/// The angle of a multileader's text. A drawing keeps it as a direction, and
+/// the rotation beside it can stay zero for a leader placed in a turned view.
+/// A direction left at +X says nothing, so the rotation is used then.
 fn text_rotation(ml: &MultiLeader) -> f64 {
     let along = ml.context.text_direction;
-    if ml.context.text_normal.z > 0.99 && along.x.hypot(along.y) > 1e-9 {
+    let turned = along.y.abs() > 1e-9 || along.x < -1e-9;
+    if turned && ml.context.text_normal.z > 0.99 {
         along.y.atan2(along.x)
     } else {
         ml.context.text_rotation

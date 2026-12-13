@@ -151,6 +151,29 @@ styles. The points settings name the default point label style, so the
 points written into the drawing take it, and sample line groups and
 profile views find their label styles.
 
+`add_new_label_style` writes a style of one of 60 kinds from nothing —
+the five of the labelempty round (parcel line, parcel curve, parcel
+area, point, alignment major station) and the 55 further kinds of the
+`label_style_more_kinds` module (the general line/curve/link/marker/
+note/shape collections, the other 13 alignment kinds, catchment,
+intersection, match line, the three pipe kinds, the other six profile
+kinds, profile view, projection, sample line, the five section kinds,
+section view, structure, the four surface kinds, the three survey kinds
+and view frame): every collection the typed label-style tree of Civil 3D
+2027 offers (`LabelStylesRoot` and its 15 roots, each leaf a
+`LabelStyleCollection` with `Add`). A kind's template carries the
+application's created record of the capture drawing E2 (a fresh acadiso
+drawing saved, closed and reopened before the adds); the radial line
+components (18 kinds carry them) and the two text iterators are written
+as the template's records are and refused any edit, like the direction
+arrows. The id block scan walks all 60 kinds' collections. The point
+kind's records carry the application's unitless forms too (`InsUnits`
+0): the created-style constants scale with the drawing's units there and
+nowhere else — the same kind's records captured in a Feet drawing equal
+the metric forms bit for bit, so the writer selects the recorded
+unitless forms by the drawing's own units and writes the metric ones
+for every unit-carrying drawing.
+
 The 38 records follow the style layout of §2a (id, children, keys,
 component lists, class data). They are the application's records with
 the users empty and the dates the time of writing; the children and
@@ -275,6 +298,16 @@ key (users, the class name `AeccDbCogoPoint` and the like), then a text
 component's anchor component name when that component sits under a text
 id.
 
+`set_label_style` edits an existing style in place (settings and component
+values through the copy writer's edit closure; the component set, name,
+texts and stamps carried — a changed set is the copy writer's route).
+Measured on the application's own typed edit (Civil 3D 2027: the parcel
+line label style's visibility, `Properties.Label.Visibility.Value = false`):
+the collector record changed by the one mask bit of the setting alone —
+mask A 0x1 set, the stored value bit already clear — and nothing else of
+the style, its components, its references or its texts moved; the style's
+stamp words stood (the typed API edit updates no stamp).
+
 Enumerations: orientation 0 object, 1 view, 2 world; insert 0 none, 1
 top, 2 bottom; attachment and anchor point 0 top left to 8 bottom right;
 leader attachment 2 middle, 3 middle of the bottom line; border type 0
@@ -372,7 +405,19 @@ added): AUDIT 0; the API lists the five copies with the written values.
 
 Writing: `add_label_style` copies a label style of the drawing and its
 components with the settings and text component values given;
-`add_point_label_style` does so from the default point label style. A
+`add_point_label_style` does so from the default point label style;
+`add_new_label_style(doc, kind, name, edit)` writes a style of a kind
+without a source: the record the application's typed label style
+collections `Add(name)` writes for the kind (parcel line, parcel curve,
+parcel area, point, alignment major station; the application's records
+captured 2026-12-12, stages A/B/D of the labelempty round — style and
+component records equal across the three stages, ids 0x80001406..0a
+shared by all kinds). The kind's collection must exist under the label
+node (every application-saved drawing carries it; the first-style
+collection creation itself, stage D, is a separate named capture). The
+defaults are the application's metric forms; the captured records'
+label property codes and unit-scaled offsets follow the application's
+state and are set through `edit`. A
 copy is a new text id in the source's collection with its name; its
 records equal the source's apart from the head and the changed fields
 (an application copy of "Standard" is the same, L03). The copy leaves out
