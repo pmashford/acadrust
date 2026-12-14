@@ -227,6 +227,18 @@ pub struct SkippedEntity {
     pub source: EntityRef,
 }
 
+/// The draw-order ranks one object took in one view, see
+/// [`CompileOptions::units`](super::CompileOptions::units). The marks it drew
+/// are those whose `order` lies in `first..=last`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    /// The viewport it was seen through; `Handle::NULL` for the space itself.
+    pub view: Handle,
+    pub handle: Handle,
+    pub first: u32,
+    pub last: u32,
+}
+
 /// A TrueType run. The atlas is built when the scene is prepared for a view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlyphRun {
@@ -325,6 +337,8 @@ pub struct Scene {
     /// Lets a caller weigh what the linetypes cost and compile again without
     /// them ([`CompileOptions::linetypes`](super::CompileOptions::linetypes)).
     pub dash_vertices: usize,
+    /// Empty unless [`CompileOptions::units`](super::CompileOptions::units) is set.
+    pub spans: Vec<Span>,
     /// Linetype patterns of the strokes that carry one
     /// ([`StrokePattern::pattern`]), each listed once: signed element lengths
     /// in drawing units, already scaled by `LTSCALE`, the entity linetype

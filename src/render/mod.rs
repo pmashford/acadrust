@@ -59,8 +59,8 @@ pub use gpu::{
 };
 pub use dash::{pattern_runs, Run};
 pub use scene::{
-    Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke,
-    StrokePattern, Style,
+    Curve, CurvedSurface, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Span,
+    Stroke, StrokePattern, Style,
 };
 pub use stroke_font::{acadrust_shp, acadrust_shx};
 pub use visual_style::{
@@ -130,6 +130,10 @@ pub enum DisplaySpace {
 /// What to compile, independent of the camera.
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
+    /// Keep track of which marks each object drew ([`Scene::spans`]), and
+    /// optionally draw only some objects, so that a caller can redraw what an
+    /// edit touched and keep the rest. `None`, the default, does neither.
+    pub units: Option<Units>,
     pub font_dirs: Vec<std::path::PathBuf>,
     /// Font files supplied directly by the caller. The name is matched
     /// against a text style's font filename, which lets browser callers use
@@ -228,9 +232,25 @@ pub struct CompileOptions {
 /// [`CompileOptions::max_vertices`].
 pub const VERTEX_BUDGET_EXCEEDED: &str = "vertex budget exceeded";
 
+/// What [`CompileOptions::units`] asks for. A unit is one object as seen in one
+/// view. The objects of the space being drawn (paper, and model through each
+/// viewport) are units, and so are those of the blocks named in `containers`,
+/// whose inserts are looked through (an attached drawing holding a whole
+/// design is one insert).
+#[derive(Debug, Clone, Default)]
+pub struct Units {
+    /// Block names, lower case.
+    pub containers: std::collections::HashSet<String>,
+    /// `None` draws everything. `Some` draws, in each space or container (by
+    /// lower-case block name), only the objects listed: those to redraw, and
+    /// the viewports and container inserts that lead to them.
+    pub only: Option<std::collections::HashMap<String, Vec<crate::types::Handle>>>,
+}
+
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
+            units: None,
             font_dirs: Vec::new(),
             font_files: Vec::new(),
             resource_dirs: Vec::new(),

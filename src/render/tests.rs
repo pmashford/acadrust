@@ -6034,3 +6034,26 @@ fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
     assert_eq!(lines(8.10), 2);
 }
 
+
+#[test]
+fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
+    let mut doc = CadDocument::new();
+    let line = |y: f64| EntityType::Line(crate::entities::Line::from_points(Vector3::new(0.0, y, 0.0), Vector3::new(1.0, y, 0.0)));
+    let first = doc.add_entity(line(0.0)).unwrap();
+    let second = doc.add_entity(line(1.0)).unwrap();
+
+    let mut options = CompileOptions::default();
+    assert!(compile(&doc, &options).spans.is_empty(), "nothing is tracked unless asked");
+    options.units = Some(crate::render::Units::default());
+    let whole = compile(&doc, &options);
+    assert_eq!(whole.spans.iter().map(|s| s.handle).collect::<Vec<_>>(), [first, second]);
+    for (span, stroke) in whole.spans.iter().zip(&whole.strokes) {
+        assert!((span.first..=span.last).contains(&stroke.order), "{span:?} {}", stroke.order);
+    }
+
+    options.units.as_mut().unwrap().only = Some([("*model_space".to_string(), vec![second])].into());
+    let part = compile(&doc, &options);
+    assert_eq!(part.strokes.len(), 1);
+    assert_eq!(part.strokes[0].points, whole.strokes[1].points);
+    assert_eq!(part.spans.iter().map(|s| s.handle).collect::<Vec<_>>(), [second]);
+}

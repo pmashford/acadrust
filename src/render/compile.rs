@@ -92,6 +92,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         code_lineweights: options.code_lineweights.clone(),
         patterns: PatternTable::default(),
         order: 0,
+        units: options.units.as_ref(),
     };
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     let mut scene = compiler.scene;
@@ -242,6 +243,7 @@ fn blank_scene(
         fonts: Vec::new(),
         missing_fonts: Vec::new(),
         dash_vertices: 0,
+        spans: Vec::new(),
         patterns: Vec::new(),
         visual_style: visual,
         model_lineweight_px_per_mm: options.model_lineweight_px_per_mm,
@@ -255,6 +257,7 @@ fn blank_scene(
 
 struct Compiler<'a> {
     doc: &'a CadDocument,
+    units: Option<&'a super::Units>,
     /// Draw order tables by the block that owns them, for blocks without an
     /// extension dictionary: asked for every insert.
     sort_tables: HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
@@ -569,11 +572,13 @@ impl Compiler<'_> {
         if !self.stack.insert(key.clone()) {
             return;
         }
-        let handles = self.ordered_handles(record);
+        let unit_block = self.units.is_some_and(|u| path.is_empty() || u.containers.contains(&key));
+        let handles = self.unit_handles(record, &key, unit_block);
         let cull = path.is_empty() && key == "*model_space";
         let top_model = path.is_empty() && key == "*model_space";
         for handle in handles {
-            if cull && self.outside_viewport(handle) {
+            let culled = cull && self.outside_viewport(handle);
+            if culled && !unit_block {
                 continue;
             }
             let Some(entity) = self.doc.get_entity(handle) else {
@@ -582,9 +587,43 @@ impl Compiler<'_> {
             if top_model && !self.shows_drawing_view(entity) {
                 continue;
             }
-            self.draw(entity, frame, transform, path);
+            if unit_block {
+                self.draw_unit(culled, entity, frame, transform, path);
+            } else {
+                self.draw(entity, frame, transform, path);
+            }
         }
         self.stack.remove(&key);
+    }
+
+    /// The objects of a block to walk: all of them in draw order, or those a
+    /// partial compile lists for it.
+    fn unit_handles(&self, record: &crate::tables::BlockRecord, key: &str, unit_block: bool) -> Vec<Handle> {
+        match self.units.and_then(|u| u.only.as_ref()) {
+            Some(only) if unit_block => only.get(key).cloned().unwrap_or_default(),
+            _ => self.ordered_handles(record),
+        }
+    }
+
+    /// [`Self::draw`] for an object of a space or container, recording the
+    /// ranks it takes. One that is culled keeps a place, so that it can be
+    /// redrawn there later. A container's insert is not a unit itself.
+    fn draw_unit(&mut self, culled: bool, entity: &EntityType, frame: &Frame, transform: &Transform, path: &[Handle]) {
+        let through = matches!(entity, EntityType::Insert(i) if self.units.is_some_and(|u| u.containers.contains(&i.block_name.to_ascii_lowercase())));
+        let first = self.order + 1;
+        if culled {
+            self.order += 1;
+        } else {
+            self.draw(entity, frame, transform, path);
+        }
+        if !through {
+            self.scene.spans.push(super::scene::Span {
+                view: self.current_viewport.unwrap_or(Handle::NULL),
+                handle: entity.common().handle,
+                first,
+                last: self.order,
+            });
+        }
     }
 
     /// `true` once the vertex budget is spent. The first time, records one
@@ -891,6 +930,7 @@ impl Compiler<'_> {
             fonts: Vec::new(),
             missing_fonts: Vec::new(),
             dash_vertices: 0,
+            spans: Vec::new(),
             patterns: Vec::new(),
             visual_style: self.scene.visual_style.clone(),
             model_lineweight_px_per_mm: self.scene.model_lineweight_px_per_mm,
@@ -1926,7 +1966,8 @@ impl Compiler<'_> {
             high = Vector2::new(high.x.max(point.x), high.y.max(point.y));
         }
         let saved_cull = self.viewport_cull.take();
-        if low.x <= high.x && low.y <= high.y {
+        let partial = self.units.is_some_and(|u| u.only.is_some());
+        if !partial && low.x <= high.x && low.y <= high.y {
             if let Some(bounds) = self.analytic_model_bounds() {
                 self.viewport_cull = Some(ViewportCull {
                     bounds,
@@ -2273,7 +2314,8 @@ impl Compiler<'_> {
         child_path.push(insert.common.handle);
         let base = Transform::from_translation(record.base_point * -1.0);
         self.stack.insert(key.clone());
-        let handles = self.ordered_handles(record);
+        let unit_block = self.units.is_some_and(|u| u.containers.contains(&key));
+        let handles = self.unit_handles(record, &key, unit_block);
         let saved_block_scale = self.block_scale;
         self.block_scale *= insert_block_scale(insert);
         for cell in cells {
@@ -2283,13 +2325,18 @@ impl Compiler<'_> {
             let glyph_from = self.scene.glyphs.len();
             let picture_from = self.scene.pictures.len();
             for handle in &handles {
-                if path.is_empty() && self.child_outside_viewport(insert.common.handle, *handle) {
+                let culled = path.is_empty() && self.child_outside_viewport(insert.common.handle, *handle);
+                if culled && !unit_block {
                     continue;
                 }
                 let Some(entity) = self.doc.get_entity(*handle) else {
                     continue;
                 };
-                self.draw(entity, &child, &to_world, &child_path);
+                if unit_block {
+                    self.draw_unit(culled, entity, &child, &to_world, &child_path);
+                } else {
+                    self.draw(entity, &child, &to_world, &child_path);
+                }
             }
             if let Some(polygon) = clip_polygon_world(self.doc, insert, &to_world) {
                 clip_recent_geometry(
