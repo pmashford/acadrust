@@ -27,11 +27,11 @@ fn ranks(paper_last: bool) -> (u32, u32) {
     viewport.view_direction = Vector3::new(0.0, 0.0, 1.0);
     doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
         .unwrap();
-    for object in doc.objects.values_mut() {
+    doc.objects.values_mut().for_each(|object| {
         if let ObjectType::Layout(layout) = object {
             layout.plot_flags.draw_viewports_first = paper_last;
         }
-    }
+    });
     let scene = compile(
         &doc,
         &CompileOptions {
