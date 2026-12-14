@@ -6008,3 +6008,29 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
         assert!((area - 1040.0).abs() < 1e-6, "{style:?}: the fill covers {area}");
     }
 }
+
+#[test]
+fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
+    let path = std::path::Path::new(r"C:\Windows\Fonts\arial.ttf");
+    if !path.is_file() {
+        return;
+    }
+    // At height 1 "HHHH HHHH" advances 8.45 and its ink, from the pen to the
+    // last H's right edge less the blank before that word, is about 8.23.
+    let lines = |width: f64| {
+        let mut doc = doc();
+        doc.text_styles.get_mut("Standard").unwrap().font_file = "arial.ttf".to_string();
+        let mut mtext = MText::with_value("HHHH HHHH", Vector3::ZERO).with_height(1.0);
+        mtext.rectangle_width = width;
+        doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+        let mut options = CompileOptions::default();
+        options.font_dirs.push(path.parent().unwrap().to_path_buf());
+        let scene = compile(&doc, &options);
+        let mut rows: Vec<i64> = scene.glyphs.iter().map(|g| (g.anchor.y * 100.0).round() as i64).collect();
+        rows.dedup();
+        rows.len()
+    };
+    assert_eq!(lines(8.30), 1);
+    assert_eq!(lines(8.10), 2);
+}
+

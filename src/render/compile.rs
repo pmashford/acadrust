@@ -3237,13 +3237,26 @@ impl Compiler<'_> {
                         continue;
                     }
                     let face = self.cap_ratio(&run_of(&span.properties, String::new()).style);
-                    let ink = self.text_advance(&run_of(&span.properties, token.trim_end().to_string())) / face;
+                    let measured = run_of(&span.properties, token.trim_end().to_string());
+                    let trimmed = self.text_advance(&measured);
+                    let ink = trimmed / face;
+                    // A word stays on the line when its visible ink, started at
+                    // the pen, fits (measured in BricsCAD): the blank before its
+                    // first letter and after its last do not count. Fonts with no
+                    // glyph boxes keep the advance, with a little slack.
+                    let (fit, slack) = match self.side_bearings(&measured) {
+                        Some((before, after)) => {
+                            let before = if after_space { before } else { 0.0 };
+                            ((trimmed - before - after) / face, 0.002 * base)
+                        }
+                        None => (ink, 0.1 * base),
+                    };
                     let full = self.text_advance(&run_of(&span.properties, token.clone())) / face;
                     if after_space {
                         word = (line.runs.len(), run.len(), x, line.width);
                     }
                     after_space = token.ends_with(' ');
-                    if wrap_width > 0.0 && x + ink > wrap_width - right + 0.1 * base && word.2 > left + 1e-6 {
+                    if wrap_width > 0.0 && x + fit > wrap_width - right + slack && word.2 > left + 1e-6 {
                         if !run.is_empty() {
                             line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
                         }
@@ -3679,11 +3692,8 @@ impl Compiler<'_> {
         }
     }
 
-    fn text_advance(&mut self, text: &Text) -> f64 {
-        let height = text.height.abs();
-        if height <= 1e-12 {
-            return 0.0;
-        }
+    /// The entity's width factor times its style's.
+    fn width_factor_of(&self, text: &Text) -> f64 {
         let entity_width = if text.width_factor == 0.0 {
             1.0
         } else {
@@ -3701,7 +3711,31 @@ impl Compiler<'_> {
                 }
             })
             .unwrap_or(1.0);
-        let width_factor = entity_width * style_width;
+        entity_width * style_width
+    }
+
+    /// The blank before the first letter's ink and after the last letter's, in
+    /// the units of `text_advance`. TrueType fonts only.
+    fn side_bearings(&mut self, text: &Text) -> Option<(f64, f64)> {
+        let (first, last) = (text.value.chars().next()?, text.value.chars().last()?);
+        let scale = text.height.abs() * self.width_factor_of(text) / 1000.0;
+        let FaceFont::TrueType(font) = self.font_for(&text.style)? else {
+            return None;
+        };
+        let font = font.clone();
+        let font = self.ttf_font(&font)?;
+        let before = f64::from(font.metrics(first, 1000.0).xmin);
+        let end = font.metrics(last, 1000.0);
+        let after = f64::from(end.advance_width) - f64::from(end.xmin) - end.width as f64;
+        Some((before * scale, after * scale))
+    }
+
+    fn text_advance(&mut self, text: &Text) -> f64 {
+        let height = text.height.abs();
+        if height <= 1e-12 {
+            return 0.0;
+        }
+        let width_factor = self.width_factor_of(text);
         let fallback =
             crate::entities::text::estimated_width_in_heights(&text.value) * height * width_factor;
         let Some(face) = self.font_for(&text.style) else {
