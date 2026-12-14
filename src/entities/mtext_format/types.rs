@@ -280,9 +280,6 @@ impl StackingData {
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParagraphProperties {
-    /// The code was written `\px...;`: its indents, margins and tab stops are
-    /// in text heights, not drawing units.
-    pub in_text_heights: bool,
     /// Paragraph alignment from `q<char>`.
     pub alignment: Option<MTextParagraphAlignment>,
     /// First-line indent from `i<n>`.
@@ -304,6 +301,10 @@ pub struct ParagraphProperties {
     /// Tab stops from `t<n>` (comma-separated, each optionally prefixed by
     /// `c`/`r`/`D` for center/right/decimal alignment).
     pub tab_stops: Vec<TabStop>,
+    /// `x` in the code (`\pxi-3,l3;`): its indents, margins and tab stops
+    /// are in text heights, not drawing units. Layout keeps that for the
+    /// later paragraph codes of the same MTEXT too.
+    pub in_text_heights: bool,
 }
 
 impl ParagraphProperties {
@@ -932,6 +933,7 @@ fn para_has_props(p: &ParagraphProperties) -> bool {
         || p.spacing_after.is_some()
         || p.line_spacing.is_some()
         || !p.tab_stops.is_empty()
+        || p.in_text_heights
 }
 
 impl MTextDocument {
