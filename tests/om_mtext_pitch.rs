@@ -1,4 +1,5 @@
 //! MTEXT line positions, as BricsCAD plots them.
+#![cfg(feature = "render")]
 
 use acadrust::entities::{LineSpacingStyle, MText};
 use acadrust::render::{compile, CompileOptions};
