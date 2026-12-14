@@ -1,5 +1,5 @@
-//! Tabs and indents are in drawing units unless their own `\p` code says `x`,
-//! even when a later paragraph of the same MTEXT uses `x`.
+//! Tabs and indents are in drawing units until a `\p` code says `x`; from that
+//! code on they are in text heights, whether or not later codes repeat it.
 #![cfg(feature = "render")]
 
 use acadrust::entities::{EntityType, MText};
@@ -33,4 +33,10 @@ fn a_later_x_code_leaves_earlier_tabs_in_drawing_units() {
     assert!((first - alone).abs() < 1e-6, "first line at {first}, alone at {alone}");
     // 3 text heights of 2 is 6, one unit past the first line's 5.
     assert!((last - first - 1.0).abs() < 1e-6, "{first} then {last}");
+}
+
+#[test]
+fn a_code_after_an_x_code_is_still_in_text_heights() {
+    let (first, last) = starts(r"\pxl3;E\P\P\pl3;E");
+    assert!((last - first).abs() < 1e-6, "{first} then {last}");
 }

@@ -3171,11 +3171,14 @@ impl Compiler<'_> {
         let mut align = None;
         let mut lines: Vec<Line> = Vec::new();
         let (mut before, mut after, mut below) = (0.0, 0.0, 0.0);
+        let mut in_heights = false;
         for paragraph in &document.paragraphs {
             let props = &paragraph.properties;
             // Indents, margins and tabs written `\px...` are in text heights;
-            // without the `x` they are drawing units. Each code says for itself.
-            let unit = if props.in_text_heights { base } else { 1.0 };
+            // without the `x` they are drawing units. Once one code has said
+            // `x`, later codes without it are still in text heights (BricsCAD).
+            in_heights |= props.in_text_heights;
+            let unit = if in_heights { base } else { 1.0 };
             first = props.first_line_indent.map_or(first, |v| v * unit);
             left = props.left_margin.map_or(left, |v| v * unit);
             right = props.right_margin.map_or(right, |v| v * unit);
