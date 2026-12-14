@@ -3975,21 +3975,36 @@ impl Compiler<'_> {
         } else {
             tangent.y.atan2(tangent.x) + mark.rotation
         };
+        // The curve's points are already where they plot, so the text takes no
+        // second transform: its size is the mark's, times the block scale that
+        // the dash lengths take too.
+        let block_scale = self.block_scale.abs().max(1e-9);
+        let height = (mark.scale.abs() * block_scale).max(1e-6);
+        let mut turned = Vector3::ZERO;
         if mark.upright {
             // Upright is judged in the model, not as the view turns it.
             let in_model = angle - self.view_turn;
             if in_model.cos() < 0.0 && in_model.sin().abs() < 0.999 {
+                // Text turns about its own middle, so that it stays where it
+                // lay, as BricsCAD plots it: its corner goes to the opposite one.
+                if let Some(text) = &mark.text {
+                    let style = mark.style_name.as_ref();
+                    let mut measured = Text::new();
+                    measured.value = text.clone();
+                    measured.height = height;
+                    measured.style = style.to_string();
+                    let width = self.text_advance(&measured) / self.cap_ratio(style);
+                    let (sin, cos) = angle.sin_cos();
+                    turned = Vector3::new(cos, sin, 0.0) * width
+                        + Vector3::new(-sin, cos, 0.0) * height;
+                }
                 angle += std::f64::consts::PI;
             }
         }
         let side = Vector3::new(-tangent.y, tangent.x, 0.0);
-        let anchor = position + tangent * mark.offset_along + side * mark.offset_perp;
+        let anchor = position + tangent * mark.offset_along + side * mark.offset_perp + turned;
         let text = mark.text.clone().unwrap_or_default();
-        // The curve's points are already where they plot, so the text takes no
-        // second transform: its size is the mark's, times the block scale that
-        // the dash lengths take too.
         let glyph_transform = Transform::identity();
-        let block_scale = self.block_scale.abs().max(1e-9);
         self.draw_label_with_transforms(
             &super::text_draw::GlyphLabel {
                 text: &text,
@@ -3997,7 +4012,7 @@ impl Compiler<'_> {
                 insertion: anchor,
                 alignment: anchor,
                 use_alignment: false,
-                height: (mark.scale.abs() * block_scale).max(1e-6),
+                height,
                 rotation: angle,
                 width_factor: 1.0,
                 oblique: 0.0,
