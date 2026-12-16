@@ -817,6 +817,7 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
     style.dimlfac = 2.0;
     style.dimdec = 1;
     style.dimpost = "<> mm".to_owned();
+    style.dimzin = 0; // keep the trailing zero
 
     let parts = explode_dimension_with_style(&Dimension::Linear(dimension), Some(&style));
     let lines = line_ends(&parts);
@@ -1099,6 +1100,7 @@ fn test_document_explode_dimension_resolves_dimstyle() {
     style.dimdec = 1;
     style.dimtxt = 3.0;
     style.dimpost = "<> mm".to_string();
+    style.dimzin = 0; // keep the trailing zero
     document.dim_styles.add(style).unwrap();
 
     let mut dimension = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
@@ -1117,4 +1119,81 @@ fn test_document_explode_dimension_resolves_dimstyle() {
         .expect("dimension MTEXT");
     assert_eq!(text.value, "\\A1;20.0 mm");
     assert!((text.height - 3.0).abs() < 1e-12);
+}
+
+#[cfg(test)]
+mod dimension_figures {
+    use crate::entities::*;
+    use crate::tables::DimStyle;
+    use crate::types::Vector3;
+    use crate::xdata::{ExtendedDataRecord, XDataValue};
+
+    fn said(dim: &Dimension, style: &DimStyle) -> String {
+        let parts = super::super::explode_dimension_with_style(dim, Some(style));
+        let text = parts.into_iter().find_map(|part| match part {
+            EntityType::MText(m) => Some(m.value),
+            _ => None,
+        });
+        let text = text.unwrap_or_default();
+        text.strip_prefix("\\A1;").unwrap_or(&text).to_owned()
+    }
+
+    fn linear(length: f64, text: Option<&str>) -> Dimension {
+        let mut d = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(length, 0.0, 0.0));
+        d.base.set_text_override(text.map(str::to_owned));
+        Dimension::Linear(d)
+    }
+
+    fn style(dimzin: i16) -> DimStyle {
+        let mut style = DimStyle::standard();
+        style.dimdec = 2;
+        style.dimzin = dimzin;
+        style
+    }
+
+    #[test]
+    fn dimzin_suppresses_decimal_zeros_by_bits_4_and_8() {
+        assert_eq!(said(&linear(12.5, None), &style(0)), "12.50");
+        assert_eq!(said(&linear(12.5, None), &style(8)), "12.5");
+        assert_eq!(said(&linear(0.75, None), &style(4)), ".75");
+        assert_eq!(said(&linear(0.5, None), &style(12)), ".5");
+        assert_eq!(said(&linear(0.5, None), &style(1)), "0.50");
+        assert_eq!(said(&linear(0.5, None), &style(2)), "0.50");
+    }
+
+    #[test]
+    fn dimpost_is_an_override_a_dimension_can_carry() {
+        for (post, text, want) in [("<> m", None, "12.50 m"), ("c. <>", None, "c. 12.50"), ("m", None, "12.50m"), ("<> m", Some("<> MIN"), "12.50 m MIN")] {
+            let mut dim = linear(12.5, text);
+            let mut record = ExtendedDataRecord::new("ACAD");
+            record.add_value(XDataValue::String("DSTYLE".into()));
+            record.add_value(XDataValue::ControlString("{".into()));
+            record.add_value(XDataValue::Integer16(3));
+            record.add_value(XDataValue::String(post.into()));
+            record.add_value(XDataValue::ControlString("}".into()));
+            dim.base_mut().common.extended_data.add_record(record);
+            assert_eq!(said(&dim, &style(0)), want);
+        }
+    }
+
+    #[test]
+    fn capital_x_starts_the_line_below_the_dimension_line() {
+        assert_eq!(said(&linear(12.5, Some("<>\\XBELOW")), &style(0)), "12.50\\PBELOW");
+    }
+
+    #[test]
+    fn radius_diameter_and_angle_carry_their_signs() {
+        let radius = Dimension::Radius(DimensionRadius::new(Vector3::ZERO, Vector3::new(5.0, 0.0, 0.0)));
+        assert_eq!(said(&radius, &style(0)), "R5.00");
+        let mut prefixed = style(0);
+        prefixed.dimpost = "RAD <>".into();
+        assert_eq!(said(&radius, &prefixed), "RAD 5.00");
+        let diameter = Dimension::Diameter(DimensionDiameter::new(Vector3::new(-5.0, 0.0, 0.0), Vector3::new(5.0, 0.0, 0.0)));
+        assert_eq!(said(&diameter, &style(0)), "\u{d8}10.00");
+        let mut angle = DimensionAngular3Pt::new(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0), Vector3::new(0.0, 10.0, 0.0));
+        angle.definition_point = Vector3::new(5.0, 5.0, 0.0);
+        let mut metres = style(0);
+        metres.dimpost = "<> m".into();
+        assert_eq!(said(&Dimension::Angular3Pt(angle), &metres), "90\u{b0}");
+    }
 }

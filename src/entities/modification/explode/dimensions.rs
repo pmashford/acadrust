@@ -19,12 +19,14 @@ pub(super) fn format_dimension_value(dim: &Dimension, style: &DimStyle) -> Strin
     if style.dimdsep == 44 {
         text = text.replace('.', ",");
     }
-    let zero_flags = if is_angular {
-        style.dimazin
+    // DIMAZIN counts 1 leading, 2 trailing; DIMZIN's decimal bits are 4 and 8
+    // (its low two bits are about feet and inches).
+    let (leading, trailing) = if is_angular {
+        (style.dimazin & 1 != 0, style.dimazin & 2 != 0)
     } else {
-        style.dimzin
+        (style.dimzin & 4 != 0, style.dimzin & 8 != 0)
     };
-    if zero_flags & 1 != 0 {
+    if leading {
         if let Some(index) = text.find("0.") {
             if index == 0 {
                 text.remove(0);
@@ -40,7 +42,7 @@ pub(super) fn format_dimension_value(dim: &Dimension, style: &DimStyle) -> Strin
             }
         }
     }
-    if zero_flags & 2 != 0 {
+    if trailing {
         let separator = if style.dimdsep == 44 { ',' } else { '.' };
         if let Some(index) = text.find(separator) {
             let trimmed = text.trim_end_matches('0');
@@ -52,7 +54,21 @@ pub(super) fn format_dimension_value(dim: &Dimension, style: &DimStyle) -> Strin
             }
         }
     }
+    // DIMPOST is for lengths; an angle takes the degree sign.
+    if is_angular {
+        text.push('\u{b0}');
+        return text;
+    }
     let postfix = &style.dimpost;
+    // A prefix given in DIMPOST takes the place of the radius or diameter sign.
+    let prefixed = postfix.find("<>").is_some_and(|at| at > 0);
+    if !prefixed {
+        match dim {
+            Dimension::Radius(_) | Dimension::LargeRadial(_) => text.insert(0, 'R'),
+            Dimension::Diameter(_) => text.insert(0, '\u{d8}'),
+            _ => {}
+        }
+    }
     if postfix.is_empty() {
         return text;
     }
@@ -79,7 +95,9 @@ pub(super) fn dimension_text_value(dim: &Dimension, style: Option<&DimStyle>) ->
     let formatted = style
         .map(|style| format_dimension_value(dim, style))
         .unwrap_or_else(|| format!("{:.4}", dim.measurement()));
-    Some(override_text.replace("<>", &formatted))
+    // `\X` sends what follows below the dimension line: a second line of text
+    // centred on the line.
+    Some(override_text.replace("<>", &formatted).replacen("\\X", "\\P", 1))
 }
 
 pub(super) fn dimension_extension_points(
