@@ -1,5 +1,6 @@
 use super::*;
 use crate::tables::DimStyle;
+use crate::types::Color;
 
 /// The factor DIMSCALE puts on a style's sizes. 0 asks for the scale to be
 /// worked out, which in model space is 1.
@@ -272,6 +273,23 @@ pub(crate) fn explode_dimension_with_style(
         .with_overrides(&common.extended_data);
     let style = overridden.as_ref().or(style);
 
+    // DIMCLRE, DIMCLRD and DIMCLRT; ByBlock is the dimension's own colour.
+    let coloured = |index: fn(&DimStyle) -> i16, exact: fn(&DimStyle) -> Option<Color>| {
+        let color = style
+            .map(|style| exact(style).unwrap_or_else(|| Color::from_index(index(style))))
+            .filter(|color| *color != Color::ByBlock)?;
+        let mut own = common.clone();
+        own.color = color;
+        own.color_name = None;
+        own.color_book_handle = None;
+        Some(own)
+    };
+    let extension_colour = coloured(|s| s.dimclre, |s| s.dimclre_true_color);
+    let extension_common = extension_colour.as_ref().unwrap_or(common);
+    let line_colour = coloured(|s| s.dimclrd, |s| s.dimclrd_true_color);
+    let line_common = line_colour.as_ref().unwrap_or(common);
+    let text_colour = coloured(|s| s.dimclrt, |s| s.dimclrt_true_color);
+
     let text_value = dimension_text_value(dim, style);
     let style_scale = style.map(dimension_scale).unwrap_or(1.0);
     let arrow_size = style
@@ -332,12 +350,12 @@ pub(crate) fn explode_dimension_with_style(
                 if !style.dimse1 {
                     let (start, end) =
                         dimension_extension_points(d.first_point, first_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, common));
+                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
                 }
                 if !style.dimse2 {
                     let (start, end) =
                         dimension_extension_points(d.second_point, second_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, common));
+                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
                 }
                 if !style.dimsd1 || !style.dimsd2 {
                     for (start, end) in styled_dimension_line_segments(
@@ -347,7 +365,7 @@ pub(crate) fn explode_dimension_with_style(
                         arrow_size,
                         line_gap,
                     ) {
-                        result.push(line_entity(start, end, 0.0, base.normal, common));
+                        result.push(line_entity(start, end, 0.0, base.normal, line_common));
                     }
                 }
             } else {
@@ -392,12 +410,12 @@ pub(crate) fn explode_dimension_with_style(
                 if !style.dimse1 {
                     let (start, end) =
                         dimension_extension_points(d.first_point, first_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, common));
+                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
                 }
                 if !style.dimse2 {
                     let (start, end) =
                         dimension_extension_points(d.second_point, second_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, common));
+                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
                 }
                 if !style.dimsd1 || !style.dimsd2 {
                     for (start, end) in styled_dimension_line_segments(
@@ -407,7 +425,7 @@ pub(crate) fn explode_dimension_with_style(
                         arrow_size,
                         line_gap,
                     ) {
-                        result.push(line_entity(start, end, 0.0, base.normal, common));
+                        result.push(line_entity(start, end, 0.0, base.normal, line_common));
                     }
                 }
             } else {
@@ -563,7 +581,7 @@ pub(crate) fn explode_dimension_with_style(
                 tip,
                 toward,
                 arrow_size,
-                common,
+                line_common,
                 base.normal,
             ));
         }
@@ -571,6 +589,12 @@ pub(crate) fn explode_dimension_with_style(
     if let Some(text_value) = text_value {
         let at = text_middle_point + placement.unwrap_or(Vector3::ZERO);
         let mut text = dimension_mtext(base, text_value, style, at);
+        if let Some(own) = &text_colour {
+            let part = text.common_mut();
+            part.color = own.color;
+            part.color_name = None;
+            part.color_book_handle = None;
+        }
         if let (EntityType::MText(m), Some(rotation)) = (&mut text, text_rotation) {
             m.rotation = rotation;
         }
