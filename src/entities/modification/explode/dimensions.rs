@@ -296,7 +296,9 @@ pub(crate) fn explode_dimension_with_style(
     let placement = style
         .filter(|_| !base.text_user_positioned)
         .and_then(|style| text_beside_line(dim, style, text_value.as_deref()));
-    let line_gap = if placement.is_some() { 0.0 } else { dimension_gap };
+    let straddles = !base.text_user_positioned
+        && base.text_override().is_some_and(|t| t.contains("\\X"));
+    let line_gap = if placement.is_some() || straddles { 0.0 } else { dimension_gap };
     let text_rotation = style.and_then(|style| aligned_text_rotation(dim, style));
 
     // Dimension geometry is defined by two measured points and a point on the

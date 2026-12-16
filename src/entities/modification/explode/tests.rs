@@ -1232,6 +1232,28 @@ mod dimension_text_placement {
     }
 
     #[test]
+    fn the_line_is_unbroken_between_the_two_halves_of_an_x_split() {
+        let mut d = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(25.0, 0.0, 0.0));
+        d.definition_point = Vector3::new(25.0, 5.0, 0.0);
+        d.base.set_text_override(Some("ABOVE\\XBELOW".into()));
+        let mut style = DimStyle::standard();
+        style.dimgap = 0.5;
+        style.dimscale = 1.0;
+        let parts = super::super::explode_dimension_with_style(&Dimension::Linear(d), Some(&style));
+        let on_line: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                EntityType::Line(l) if (l.start.y - 5.0).abs() < 1e-9 && (l.end.y - 5.0).abs() < 1e-9 => Some((l.start.x, l.end.x)),
+                _ => None,
+            })
+            .collect();
+        for pair in on_line.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-9, "{on_line:?}");
+        }
+        assert!(!on_line.is_empty());
+    }
+
+    #[test]
     fn a_vertical_dimension_reads_upwards_with_its_text_on_the_left() {
         let text = text_at(Vector3::new(0.0, 20.0, 0.0), std::f64::consts::FRAC_PI_2, 1);
         assert!((text.insertion_point.x + 1.5).abs() < 1e-9, "{}", text.insertion_point.x);
