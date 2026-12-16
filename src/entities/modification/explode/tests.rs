@@ -816,6 +816,7 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
     style.dimtxt = 3.0;
     style.dimlfac = 2.0;
     style.dimdec = 1;
+    style.dimtad = 0; // text on the line, breaking it
     style.dimpost = "<> mm".to_owned();
     style.dimzin = 0; // keep the trailing zero
 
@@ -1195,5 +1196,45 @@ mod dimension_figures {
         let mut metres = style(0);
         metres.dimpost = "<> m".into();
         assert_eq!(said(&Dimension::Angular3Pt(angle), &metres), "90\u{b0}");
+    }
+}
+
+#[cfg(test)]
+mod dimension_text_placement {
+    use crate::entities::*;
+    use crate::tables::DimStyle;
+    use crate::types::Vector3;
+
+    fn text_at(to: Vector3, rotation: f64, dimtad: i16) -> MText {
+        let mut d = DimensionLinear::rotated(Vector3::ZERO, to, rotation);
+        d.definition_point = to;
+        let mut style = DimStyle::standard();
+        style.dimtad = dimtad;
+        style.dimtih = false;
+        style.dimtxt = 2.0;
+        style.dimgap = 0.5;
+        style.dimscale = 1.0;
+        super::super::explode_dimension_with_style(&Dimension::Linear(d), Some(&style))
+            .into_iter()
+            .find_map(|part| match part {
+                EntityType::MText(m) => Some(*m),
+                _ => None,
+            })
+            .expect("dimension text")
+    }
+
+    #[test]
+    fn dimtad_puts_unplaced_text_above_the_line() {
+        let above = text_at(Vector3::new(20.0, 0.0, 0.0), 0.0, 1);
+        assert!((above.insertion_point.y - 1.5).abs() < 1e-9, "{}", above.insertion_point.y);
+        let on = text_at(Vector3::new(20.0, 0.0, 0.0), 0.0, 0);
+        assert!(on.insertion_point.y.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_vertical_dimension_reads_upwards_with_its_text_on_the_left() {
+        let text = text_at(Vector3::new(0.0, 20.0, 0.0), std::f64::consts::FRAC_PI_2, 1);
+        assert!((text.insertion_point.x + 1.5).abs() < 1e-9, "{}", text.insertion_point.x);
+        assert!((text.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
     }
 }
