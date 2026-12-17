@@ -3011,7 +3011,12 @@ impl Compiler<'_> {
                 }
             },
             EntityType::Dimension(dimension) => {
-                crate::entities::modification::explode::explode_dimension_in(self.doc, dimension)
+                let doc = self.doc;
+                crate::entities::modification::explode::explode_dimension_measured(
+                    doc,
+                    dimension,
+                    &mut |mtext| self.mtext_ink_size(mtext),
+                )
             }
             EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
@@ -3839,6 +3844,44 @@ impl Compiler<'_> {
             pen += f64::from(glyph.advance_width) / 1000.0;
         }
         (ink[0] <= ink[2]).then_some(ink)
+    }
+
+    /// The width and height of the ink of `mtext`, laid out as it is drawn.
+    fn mtext_ink_size(&mut self, mtext: &crate::entities::MText) -> Option<(f64, f64)> {
+        let parts = match self.layout_paragraphs(mtext) {
+            Some(laid) => laid,
+            None => {
+                let mut parts = EntityType::MText(Box::new(mtext.clone())).explode();
+                self.layout_mtext_parts(mtext, &mut parts);
+                parts
+            }
+        };
+        let (x_axis, y_axis) = mtext_text_axes(mtext);
+        let mut all = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for part in &parts {
+            let EntityType::Text(text) = part else {
+                continue;
+            };
+            let Some(ink) = self.ink_box(text) else {
+                continue;
+            };
+            let relative = text.insertion_point - mtext.insertion_point;
+            let advance = self.text_advance(text) / self.cap_ratio(&text.style);
+            let x = relative.dot(&x_axis)
+                - match text.horizontal_alignment {
+                    TextHorizontalAlignment::Center => advance / 2.0,
+                    TextHorizontalAlignment::Right => advance,
+                    _ => 0.0,
+                };
+            let y = relative.dot(&y_axis);
+            all = [
+                all[0].min(x + ink[0]),
+                all[1].min(y + ink[1]),
+                all[2].max(x + ink[2]),
+                all[3].max(y + ink[3]),
+            ];
+        }
+        (all[0] <= all[2]).then_some((all[2] - all[0], all[3] - all[1]))
     }
 
     fn draw_mtext_background(
