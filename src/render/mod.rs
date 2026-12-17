@@ -487,3 +487,5 @@ pub fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod annotation_tests;
