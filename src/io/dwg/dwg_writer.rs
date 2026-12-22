@@ -79,6 +79,13 @@ impl DwgWriter {
         prepare_roundtrip_records(&mut prepared);
         solid_history::fold(&mut prepared);
         prepare_plot_style_name_dictionary(&mut prepared);
+        // Before R2018 a multiline attribute is stored the way AutoCAD down-saves it
+        // (one attribute per line plus an ACAD_MLATT record); the reader merges them back.
+        if (DxfVersion::AC1015..DxfVersion::AC1032).contains(&prepared.version)
+            && crate::io::dxf::multiline_attributes::has_multiline_attributes(&prepared)
+        {
+            crate::io::dxf::multiline_attributes::split(prepared.to_mut());
+        }
         // R2010+ style records own their starting table; older ones keep it
         // in the extension dictionary.
         let in_dictionary = prepared.version < DxfVersion::AC1024;

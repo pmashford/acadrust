@@ -13,7 +13,7 @@ use crate::entities::{AttributeDefinition, AttributeEntity, EntityType, MText};
 use crate::objects::{
     Dictionary, DictionaryCloningFlags, ObjectType, XRecord, XRecordEntry, XRecordValue,
 };
-use crate::types::{Handle, Vector3};
+use crate::types::{Color, Handle, Vector3};
 
 const MLATT: &str = "ACAD_MLATT";
 const ROUNDTRIP: &str = "ACAD_XREC_ROUNDTRIP";
@@ -132,6 +132,21 @@ fn add_records(
     }
     entries.push(XRecordEntry::int16(73, m.line_spacing_style as i16));
     entries.push(XRecordEntry::double(44, m.line_spacing_factor));
+    // the mask (background fill), as the embedded object of an R2018 DXF has it
+    if m.background_fill_flags != 0 {
+        entries.push(XRecordEntry::int32(90, m.background_fill_flags));
+        match m.background_color {
+            Color::Index(i) => entries.push(XRecordEntry::int16(63, i16::from(i))),
+            Color::ByBlock => entries.push(XRecordEntry::int16(63, 0)),
+            Color::Rgb { r, g, b } => {
+                entries.push(XRecordEntry::int16(63, 256));
+                entries.push(XRecordEntry::int32(421, i32::from_be_bytes([0, r, g, b])));
+            }
+            _ => entries.push(XRecordEntry::int16(63, 256)),
+        }
+        entries.push(XRecordEntry::double(45, m.background_scale));
+        entries.push(XRecordEntry::int32(441, m.background_transparency));
+    }
     // An attribute that already has an extension dictionary keeps it.
     let dictionary = existing
         .filter(|h| matches!(doc.objects.get(h), Some(ObjectType::Dictionary(_))))
@@ -437,6 +452,22 @@ fn parse(entries: &[XRecordEntry]) -> Option<Record> {
                     mtext.line_spacing_style = crate::entities::LineSpacingStyle::from(v);
                 }
             }
+            (90, XRecordValue::Int32(v)) => mtext.background_fill_flags = *v,
+            (63, _) => {
+                if let Some(v) = short {
+                    mtext.background_color = match v {
+                        0 => Color::ByBlock,
+                        1..=255 => Color::Index(v as u8),
+                        _ => Color::ByLayer,
+                    };
+                }
+            }
+            (421, XRecordValue::Int32(v)) => {
+                let [_, r, g, b] = v.to_be_bytes();
+                mtext.background_color = Color::Rgb { r, g, b };
+            }
+            (45, _) => mtext.background_scale = real.unwrap_or(mtext.background_scale),
+            (441, XRecordValue::Int32(v)) => mtext.background_transparency = *v,
             _ => {}
         }
     }
