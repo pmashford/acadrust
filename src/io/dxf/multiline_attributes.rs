@@ -228,8 +228,12 @@ fn split_attrib(doc: &mut CadDocument, a: &AttributeEntity) -> Vec<AttributeEnti
         &l,
         a.common.xdictionary_handle,
     ));
-    for line in &mut out[1..] {
-        line.common.xdictionary_handle = Some(new_dictionary(doc, line.common.handle));
+    let main = out[0].common.xdictionary_handle;
+    for (n, line) in out.iter_mut().enumerate().skip(1) {
+        line.common.xdictionary_handle = Some(
+            take_line_dictionary(doc, main, n, line.common.handle)
+                .unwrap_or_else(|| new_dictionary(doc, line.common.handle)),
+        );
     }
     out
 }
@@ -270,10 +274,71 @@ fn split_attdef(doc: &mut CadDocument, a: &AttributeDefinition) -> Vec<Attribute
         &l,
         a.common.xdictionary_handle,
     ));
-    for line in &mut out[1..] {
-        line.common.xdictionary_handle = Some(new_dictionary(doc, line.common.handle));
+    let main = out[0].common.xdictionary_handle;
+    for (n, line) in out.iter_mut().enumerate().skip(1) {
+        line.common.xdictionary_handle = Some(
+            take_line_dictionary(doc, main, n, line.common.handle)
+                .unwrap_or_else(|| new_dictionary(doc, line.common.handle)),
+        );
     }
     out
+}
+
+/// Key, in the first line's dictionary, of the dictionary line `n` (1 = the second line) had in the file.
+fn line_key(n: usize) -> String {
+    format!("{LINE_DICTIONARY}{n}")
+}
+
+const LINE_DICTIONARY: &str = "ACAD_MLATT_LINE_";
+
+/// Write side: the dictionary a later line had when the file was read (its field, for one) goes back to that line.
+fn take_line_dictionary(
+    doc: &mut CadDocument,
+    main: Option<Handle>,
+    n: usize,
+    line: Handle,
+) -> Option<Handle> {
+    let main = main?;
+    let key = line_key(n);
+    let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&main) else {
+        return None;
+    };
+    let found = d.get(&key)?;
+    d.entries.retain(|(k, _)| *k != key);
+    match doc.objects.get_mut(&found) {
+        Some(ObjectType::Dictionary(l)) => {
+            l.owner = line;
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
+/// Read side: the later lines' dictionaries that hold something (a field), moved under the first line's dictionary so a
+/// write gives each line its own back. Returns the ones to keep and the empty ones to drop.
+fn stash_line_dictionaries(
+    doc: &mut CadDocument,
+    main: Handle,
+    lines: &[Option<Handle>],
+) -> (bool, Vec<Handle>) {
+    let mut drop = Vec::new();
+    let mut kept = false;
+    for (n, dictionary) in lines.iter().enumerate() {
+        let Some(dictionary) = *dictionary else { continue };
+        let busy = matches!(doc.objects.get(&dictionary), Some(ObjectType::Dictionary(d)) if !d.entries.is_empty());
+        if !busy {
+            drop.push(dictionary);
+            continue;
+        }
+        if let Some(ObjectType::Dictionary(l)) = doc.objects.get_mut(&dictionary) {
+            l.owner = main;
+        }
+        if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&main) {
+            d.add_entry(line_key(n + 1), dictionary);
+            kept = true;
+        }
+    }
+    (kept, drop)
 }
 
 fn is_multiline(flag: bool, embedded: Option<&MText>) -> bool {
@@ -555,19 +620,9 @@ pub(crate) fn merge(doc: &mut CadDocument) {
             _ => {}
         }
     }
-    let line_dictionaries = |doc: &CadDocument, handles: &[Handle]| -> Vec<Handle> {
-        handles
-            .iter()
-            .filter_map(|h| {
-                let e = doc.get_entity(*h)?;
-                e.common().xdictionary_handle
-            })
-            .collect()
-    };
     let mut keep_dictionaries = Vec::new();
-    for (handle, (mut record, drop, keep)) in attdefs {
+    for (handle, (mut record, drop, mut keep)) in attdefs {
         drop_objects.extend(drop);
-        keep_dictionaries.extend(keep);
         // Only other ATTDEF lines of the same block, never this one or
         // whatever else a broken 340 names.
         let owner = doc.get_entity(handle).map(|e| e.common().owner_handle);
@@ -586,8 +641,25 @@ pub(crate) fn merge(doc: &mut CadDocument) {
                 .collect::<Vec<_>>()
                 .join("\\P");
         }
-        drop_objects.extend(line_dictionaries(doc, &record.others));
+        let dictionaries: Vec<Option<Handle>> = record
+            .others
+            .iter()
+            .map(|h| doc.get_entity(*h).and_then(|e| e.common().xdictionary_handle))
+            .collect();
+        let main = doc.get_entity(handle).and_then(|e| e.common().xdictionary_handle);
+        let (stashed, empty) = match main {
+            Some(main) => stash_line_dictionaries(doc, main, &dictionaries),
+            None => (false, dictionaries.iter().flatten().copied().collect()),
+        };
+        drop_objects.extend(empty);
+        if stashed {
+            if let Some(main) = main {
+                drop_objects.retain(|h| *h != main);
+                keep = Some(main);
+            }
+        }
         drop_lines.extend(&record.others);
+        keep_dictionaries.extend(keep);
         if let Some(EntityType::AttributeDefinition(a)) = doc.get_entity_mut(handle) {
             a.tag = record.tag;
             a.default_value = record.mtext.value.clone();
@@ -600,14 +672,23 @@ pub(crate) fn merge(doc: &mut CadDocument) {
             }
         }
     }
+    // dictionaries that hold something (a field), found before the inserts are borrowed
+    let busy: std::collections::HashSet<Handle> = if inserts.is_empty() {
+        Default::default()
+    } else {
+        doc.objects
+            .iter()
+            .filter(|(_, o)| matches!(o, ObjectType::Dictionary(d) if !d.entries.is_empty()))
+            .map(|(h, _)| *h)
+            .collect()
+    };
+    let mut stash: Vec<(Handle, Vec<Option<Handle>>)> = Vec::new();
     for (handle, found) in inserts {
         let Some(EntityType::Insert(insert)) = doc.get_entity_mut(handle) else {
             continue;
         };
         let mut gone = Vec::new();
-        for (n, (mut record, drop, keep)) in found {
-            drop_objects.extend(drop);
-            keep_dictionaries.extend(keep);
+        for (n, (mut record, mut drop, mut keep)) in found {
             // Only other attributes of this INSERT, never this one.
             let own = insert.attributes[n].common.handle;
             record
@@ -627,6 +708,27 @@ pub(crate) fn merge(doc: &mut CadDocument) {
                     .join("\\P");
             }
             gone.extend(record.others.iter().copied());
+            let lines: Vec<Option<Handle>> = record
+                .others
+                .iter()
+                .map(|h| {
+                    insert
+                        .attributes
+                        .iter()
+                        .find(|o| o.common.handle == *h)
+                        .and_then(|o| o.common.xdictionary_handle)
+                })
+                .collect();
+            let main = insert.attributes[n].common.xdictionary_handle;
+            if let Some(main) = main {
+                if lines.iter().flatten().any(|d| busy.contains(d)) {
+                    drop.retain(|h| *h != main);
+                    keep = Some(main);
+                }
+                stash.push((main, lines));
+            }
+            drop_objects.extend(drop);
+            keep_dictionaries.extend(keep);
             let a = &mut insert.attributes[n];
             a.tag = record.tag;
             a.value = record.mtext.value.clone();
@@ -638,16 +740,13 @@ pub(crate) fn merge(doc: &mut CadDocument) {
                 a.common.xdictionary_handle = None;
             }
         }
-        drop_objects.extend(
-            insert
-                .attributes
-                .iter()
-                .filter(|a| gone.contains(&a.common.handle))
-                .filter_map(|a| a.common.xdictionary_handle),
-        );
         insert
             .attributes
             .retain(|a| !gone.contains(&a.common.handle));
+    }
+    for (main, lines) in stash {
+        let (_, empty) = stash_line_dictionaries(doc, main, &lines);
+        drop_objects.extend(empty);
     }
     for handle in drop_lines {
         doc.remove_entity(handle);
