@@ -7,6 +7,25 @@
 
 use std::io::Cursor;
 
+/// The picture files that the drawings of one print run or one live session
+/// place, see [`CompileOptions::pictures`](super::CompileOptions::pictures).
+#[derive(Debug, Default)]
+pub struct PictureStore {
+    decodes: std::sync::atomic::AtomicUsize,
+}
+
+impl PictureStore {
+    /// How many times a picture file has been decoded.
+    pub fn decodes(&self) -> usize {
+        self.decodes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_decode(&self) {
+        self.decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RgbaImage {
     pub width: u32,

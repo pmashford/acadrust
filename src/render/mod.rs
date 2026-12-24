@@ -51,6 +51,7 @@ pub(crate) fn earcut(flat: &[f64], holes: &[usize]) -> Vec<usize> {
 }
 
 pub use compile::{glyph_run_strokes, FALLBACK_KINDS};
+pub use bitmap::PictureStore;
 pub use curves::curve_bounds;
 #[cfg(feature = "export")]
 pub(crate) use compile::kind_of as entity_kind;
@@ -227,6 +228,10 @@ pub struct CompileOptions {
     /// code inside a MTEXT, by colour index: its underline is drawn with it.
     /// Colours not listed keep the MTEXT's own lineweight.
     pub code_lineweights: std::collections::HashMap<u8, i16>,
+    /// Where the pixels of placed picture files are held. Give every compile
+    /// of one print run or live session the same store, and each file is
+    /// decoded once however often it is placed.
+    pub pictures: std::sync::Arc<PictureStore>,
 }
 
 /// [`SkippedEntity::reason`] of the entry `compile` adds when it stops at
@@ -270,6 +275,7 @@ impl Default for CompileOptions {
             linetype_mode: LinetypeMode::Cut,
             as_bricscad: false,
             code_lineweights: Default::default(),
+            pictures: Default::default(),
         }
     }
 }

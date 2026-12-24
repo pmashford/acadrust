@@ -59,6 +59,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         font_dirs: &options.font_dirs,
         font_files: &options.font_files,
         resource_dirs: &options.resource_dirs,
+        picture_store: &options.pictures,
         fonts: HashMap::new(),
         ttf_fonts: HashMap::new(),
         sheet,
@@ -277,6 +278,7 @@ struct Compiler<'a> {
     font_dirs: &'a [std::path::PathBuf],
     font_files: &'a [(String, Vec<u8>)],
     resource_dirs: &'a [std::path::PathBuf],
+    picture_store: &'a super::PictureStore,
     fonts: HashMap<String, Option<FaceFont>>,
     /// Parsed TrueType fonts, keyed by path. MText layout asks for advances
     /// repeatedly, so parsing the file per call would dominate compile time.
@@ -5626,6 +5628,7 @@ impl Compiler<'_> {
             });
             return;
         };
+        self.picture_store.count_decode();
         match super::bitmap::decode(&bytes) {
             Ok(mut decoded) => {
                 let opacity = super::bitmap::adjust(

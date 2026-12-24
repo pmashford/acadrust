@@ -6188,3 +6188,35 @@ fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
     assert_eq!(part.strokes[0].points, whole.strokes[1].points);
     assert_eq!(part.spans.iter().map(|s| s.handle).collect::<Vec<_>>(), [second]);
 }
+
+/// A 4 x 2 BMP on disk, and a drawing that places it `times` times over 8 x 4.
+fn placed_picture(name: &str, times: usize) -> (CadDocument, CompileOptions) {
+    let dir = std::env::temp_dir().join(format!("acadrust-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("swatch.bmp");
+    image::RgbImage::from_pixel(4, 2, image::Rgb([200, 100, 50]))
+        .save(&path)
+        .unwrap();
+    let mut doc = doc();
+    for index in 0..times {
+        let image = crate::entities::RasterImage::with_size(
+            path.to_str().unwrap(),
+            Vector3::new(index as f64 * 10.0, 0.0, 0.0),
+            4.0,
+            2.0,
+            8.0,
+            4.0,
+        );
+        doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    }
+    (doc, CompileOptions::default())
+}
+
+#[test]
+fn compiling_a_placed_picture_decodes_nothing() {
+    let (doc, options) = placed_picture("lazy", 3);
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.pictures.len(), 3);
+    assert_eq!((scene.pictures[0].width, scene.pictures[0].height), (4, 2));
+    assert_eq!(options.pictures.decodes(), 0);
+}
