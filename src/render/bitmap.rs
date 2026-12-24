@@ -145,17 +145,35 @@ fn decode_dib(dib: &[u8], pixel_at: Option<usize>) -> Option<RgbaImage> {
     })
 }
 
+/// Applies an image entity's brightness and contrast to the pixels, and
+/// returns the opacity its fade leaves.
 pub(crate) fn adjust(image: &mut RgbaImage, brightness: u8, contrast: u8, fade: u8) -> f32 {
-    let shift = (brightness as f32 - 50.0) / 50.0;
-    let gain = contrast as f32 / 50.0;
-    for pixel in image.pixels.chunks_exact_mut(4) {
-        for channel in &mut pixel[..3] {
-            let value = *channel as f32 / 255.0;
-            let adjusted = ((value - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
-            *channel = (adjusted * 255.0).round() as u8;
+    // At 50 and 50 every value maps to itself.
+    if brightness != 50 || contrast != 50 {
+        let table = adjusted_values(brightness, contrast);
+        for pixel in image.pixels.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel = table[usize::from(*channel)];
+            }
         }
     }
+    opacity_of(fade)
+}
+
+/// The opacity an image entity's fade leaves.
+pub(crate) fn opacity_of(fade: u8) -> f32 {
     (1.0 - (fade as f32 / 100.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+/// What each channel value becomes at a brightness and contrast.
+fn adjusted_values(brightness: u8, contrast: u8) -> [u8; 256] {
+    let shift = (brightness as f32 - 50.0) / 50.0;
+    let gain = contrast as f32 / 50.0;
+    std::array::from_fn(|value| {
+        let value = value as f32 / 255.0;
+        let adjusted = ((value - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
+        (adjusted * 255.0).round() as u8
+    })
 }
 
 #[cfg(test)]
@@ -209,6 +227,32 @@ mod tests {
         let opacity = adjust(&mut image, 50, 50, 0);
         assert_eq!(opacity, 1.0);
         assert_eq!(&image.pixels[0..3], &[128, 0, 0]);
+    }
+
+    #[test]
+    fn every_value_at_every_setting_is_what_the_formula_gives() {
+        for brightness in [0, 1, 33, 49, 50, 51, 90, 100] {
+            for contrast in [0, 1, 49, 50, 51, 75, 100] {
+                let mut image = RgbaImage {
+                    width: 256,
+                    height: 1,
+                    pixels: (0..=255u8).flat_map(|v| [v, v, v, v]).collect(),
+                };
+                adjust(&mut image, brightness, contrast, 0);
+                let shift = (brightness as f32 - 50.0) / 50.0;
+                let gain = contrast as f32 / 50.0;
+                for (value, pixel) in (0..=255u8).zip(image.pixels.chunks_exact(4)) {
+                    let was = value as f32 / 255.0;
+                    let now = ((was - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
+                    let expected = (now * 255.0).round() as u8;
+                    assert_eq!(
+                        pixel,
+                        [expected, expected, expected, value],
+                        "{value} at {brightness}/{contrast}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
