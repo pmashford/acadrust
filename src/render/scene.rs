@@ -290,7 +290,9 @@ pub struct GlyphRun {
 pub struct Picture {
     pub triangles: Vec<Vector3>,
     pub uvs: Vec<[f32; 2]>,
-    pub rgba: Vec<u8>,
+    /// The pixels, shared with every placing of the same picture and decoded
+    /// only when asked for.
+    pub image: Arc<super::PictureImage>,
     pub width: u32,
     pub height: u32,
     pub opacity: f32,

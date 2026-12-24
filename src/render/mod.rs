@@ -51,7 +51,7 @@ pub(crate) fn earcut(flat: &[f64], holes: &[usize]) -> Vec<usize> {
 }
 
 pub use compile::{glyph_run_strokes, FALLBACK_KINDS};
-pub use bitmap::PictureStore;
+pub use bitmap::{PictureImage, PictureKey, PictureStore};
 pub use curves::curve_bounds;
 #[cfg(feature = "export")]
 pub(crate) use compile::kind_of as entity_kind;

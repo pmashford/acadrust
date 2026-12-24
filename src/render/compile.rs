@@ -5620,37 +5620,25 @@ impl Compiler<'_> {
             self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
         }
         let path = self.image_file_path(image);
-        let Some(bytes) = self.read_resource(&path) else {
-            self.scene.skipped.push(SkippedEntity {
-                kind: "RasterImage".to_string(),
-                reason: format!("image file {path} was not found"),
-                source,
-            });
-            return;
-        };
-        self.picture_store.count_decode();
-        match super::bitmap::decode(&bytes) {
-            Ok(mut decoded) => {
-                let opacity = super::bitmap::adjust(
-                    &mut decoded,
-                    image.brightness,
-                    image.contrast,
-                    image.fade,
-                );
-                if !image
-                    .flags
-                    .contains(crate::entities::ImageDisplayFlags::TRANSPARENCY_ON)
-                {
-                    for pixel in decoded.pixels.chunks_exact_mut(4) {
-                        pixel[3] = 255;
-                    }
-                }
-                self.push_raster(image, &decoded, opacity, transform, source);
+        let transparency = image
+            .flags
+            .contains(crate::entities::ImageDisplayFlags::TRANSPARENCY_ON);
+        let held = self.find_resource(&path).ok_or(None).and_then(|file| {
+            self.picture_store
+                .file(&file, image.brightness, image.contrast, transparency)
+        });
+        match held {
+            Ok(held) => {
+                let opacity = super::bitmap::opacity_of(image.fade);
+                self.push_raster(image, held, opacity, transform, source);
             }
             Err(reason) => {
                 self.scene.skipped.push(SkippedEntity {
                     kind: "RasterImage".to_string(),
-                    reason: reason.to_string(),
+                    reason: reason.map_or_else(
+                        || format!("image file {path} was not found"),
+                        str::to_string,
+                    ),
                     source,
                 });
             }
@@ -5679,7 +5667,8 @@ impl Compiler<'_> {
             crate::entities::OlePresentation::Raster(bytes)
             | crate::entities::OlePresentation::Dib(bytes) => match super::bitmap::decode(&bytes) {
                 Ok(decoded) => {
-                    self.push_picture(&decoded, corners, 1.0, transform, source);
+                    let held = super::PictureImage::from_decoded(decoded);
+                    self.push_picture(held, corners, 1.0, transform, source);
                 }
                 Err(reason) => {
                     self.scene.skipped.push(SkippedEntity {
@@ -6069,7 +6058,7 @@ impl Compiler<'_> {
     fn push_raster(
         &mut self,
         image: &crate::entities::RasterImage,
-        decoded: &super::bitmap::RgbaImage,
+        held: std::sync::Arc<super::PictureImage>,
         opacity: f32,
         transform: &Transform,
         source: EntityRef,
@@ -6087,9 +6076,9 @@ impl Compiler<'_> {
         self.scene.pictures.push(super::scene::Picture {
             triangles: world(transform, triangles),
             uvs,
-            rgba: decoded.pixels.clone(),
-            width: decoded.width,
-            height: decoded.height,
+            width: held.width(),
+            height: held.height(),
+            image: held,
             opacity,
             source,
             order: 0,
@@ -6098,19 +6087,19 @@ impl Compiler<'_> {
 
     fn push_picture(
         &mut self,
-        decoded: &super::bitmap::RgbaImage,
+        held: std::sync::Arc<super::PictureImage>,
         corners: [Vector3; 4],
         opacity: f32,
         transform: &Transform,
         source: EntityRef,
     ) {
-        let (triangles, uvs) = quad_triangles(corners, decoded.width as f32, decoded.height as f32);
+        let (triangles, uvs) = quad_triangles(corners, held.width() as f32, held.height() as f32);
         self.scene.pictures.push(super::scene::Picture {
             triangles: world(transform, triangles),
             uvs,
-            rgba: decoded.pixels.clone(),
-            width: decoded.width,
-            height: decoded.height,
+            width: held.width(),
+            height: held.height(),
+            image: held,
             opacity,
             source,
             order: 0,
@@ -6147,22 +6136,27 @@ impl Compiler<'_> {
     }
 
     fn read_resource(&self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.find_resource(path)?).ok()
+    }
+
+    /// The file a drawing means by `path`: as written, or in a resource folder.
+    fn find_resource(&self, path: &str) -> Option<std::path::PathBuf> {
         if path.is_empty() {
             return None;
         }
         let direct = std::path::Path::new(path);
         if direct.is_file() {
-            return std::fs::read(direct).ok();
+            return Some(direct.to_path_buf());
         }
         for dir in self.resource_dirs {
             let candidate = dir.join(direct);
             if candidate.is_file() {
-                return std::fs::read(candidate).ok();
+                return Some(candidate);
             }
             if let Some(name) = direct.file_name() {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
-                    return std::fs::read(candidate).ok();
+                    return Some(candidate);
                 }
             }
         }

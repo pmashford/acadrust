@@ -5,24 +5,268 @@
 //! pixels are uncompressed. A file that does not decode is reported. No
 //! stand-in picture is substituted.
 
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+/// What makes two placings of a picture file the same pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PictureKey {
+    /// The file, absolute.
+    pub path: PathBuf,
+    /// Its size in bytes and time of change when the drawing was compiled, so
+    /// that a replaced file is read again.
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    /// The image entity's brightness and contrast, which are in the pixels.
+    pub brightness: u8,
+    pub contrast: u8,
+    /// Whether the file's own transparency shows.
+    pub transparency: bool,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
+    decodes: AtomicUsize,
+    held: AtomicUsize,
+}
 
 /// The picture files that the drawings of one print run or one live session
 /// place, see [`CompileOptions::pictures`](super::CompileOptions::pictures).
 #[derive(Debug, Default)]
 pub struct PictureStore {
-    decodes: std::sync::atomic::AtomicUsize,
+    counts: Arc<Counts>,
+    files: Mutex<HashMap<PictureKey, Arc<PictureImage>>>,
+}
+
+/// A lock on state that a panic cannot leave half changed.
+fn locked<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl PictureStore {
     /// How many times a picture file has been decoded.
     pub fn decodes(&self) -> usize {
-        self.decodes.load(std::sync::atomic::Ordering::Relaxed)
+        self.counts.decodes.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn count_decode(&self) {
-        self.decodes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// The bytes of decoded file pixels held now.
+    pub fn held_bytes(&self) -> usize {
+        self.counts.held.load(Ordering::Relaxed)
+    }
+
+    /// Lets go of every decoded file. Each is decoded again if asked for.
+    pub fn release(&self) {
+        let files: Vec<_> = locked(&self.files).values().cloned().collect();
+        for file in files {
+            file.release();
+        }
+    }
+
+    /// The handle on a file placed with these settings, with its size read
+    /// from its header. `Err(None)`: the file could not be read.
+    pub(crate) fn file(
+        &self,
+        path: &Path,
+        brightness: u8,
+        contrast: u8,
+        transparency: bool,
+    ) -> Result<Arc<PictureImage>, Option<&'static str>> {
+        let path = std::path::absolute(path).map_err(|_error| None)?;
+        let data = std::fs::metadata(&path).map_err(|_error| None)?;
+        let key = PictureKey {
+            path,
+            len: data.len(),
+            modified: data.modified().ok(),
+            brightness,
+            contrast,
+            transparency,
+        };
+        if let Some(held) = locked(&self.files).get(&key) {
+            // One that failed is tried afresh.
+            if !held.failed() {
+                return Ok(Arc::clone(held));
+            }
+        }
+        // The header is read without the lock.
+        let (width, height) = header_size(&key.path)?;
+        let image = Arc::new(PictureImage {
+            key: Some(key.clone()),
+            width,
+            height,
+            counts: Arc::clone(&self.counts),
+            held: Mutex::new(None),
+        });
+        let mut files = locked(&self.files);
+        // An earlier state of the file is not asked for again.
+        files.retain(|other, _| {
+            other.path != key.path || (other.len, other.modified) == (key.len, key.modified)
+        });
+        let held = files.entry(key).or_insert_with(|| Arc::clone(&image));
+        if held.failed() {
+            *held = image;
+        }
+        Ok(Arc::clone(held))
+    }
+}
+
+/// Decoded pixels, or why there are none.
+type Decoded = Result<Arc<Vec<u8>>, &'static str>;
+
+/// The pixels of one placed picture, decoded when first asked for. Every
+/// placing of a file with the same settings shares one.
+pub struct PictureImage {
+    /// `None` for a picture the drawing itself carries, decoded already.
+    key: Option<PictureKey>,
+    width: u32,
+    height: u32,
+    counts: Arc<Counts>,
+    held: Mutex<Option<Decoded>>,
+}
+
+impl PictureImage {
+    pub(crate) fn from_decoded(image: RgbaImage) -> Arc<Self> {
+        Arc::new(Self {
+            key: None,
+            width: image.width,
+            height: image.height,
+            counts: Default::default(),
+            held: Mutex::new(Some(Ok(Arc::new(image.pixels)))),
+        })
+    }
+
+    /// The file and settings, `None` for a picture the drawing carries.
+    pub fn key(&self) -> Option<&PictureKey> {
+        self.key.as_ref()
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn failed(&self) -> bool {
+        matches!(*locked(&self.held), Some(Err(_)))
+    }
+
+    /// The RGBA pixels, `width * height * 4` bytes, top row first. They are
+    /// kept until [`release`](Self::release). No lock is held while the file
+    /// is read and decoded, so two threads that ask at once may both decode.
+    pub fn pixels(&self) -> Result<Arc<Vec<u8>>, &'static str> {
+        if let Some(held) = locked(&self.held).as_ref() {
+            return held.clone();
+        }
+        let Some(key) = &self.key else {
+            return Err("bitmap pixels were not decoded");
+        };
+        let decoded = self.read(key).map(Arc::new);
+        let mut held = locked(&self.held);
+        if held.is_none() {
+            if let Ok(pixels) = &decoded {
+                self.counts.held.fetch_add(pixels.len(), Ordering::Relaxed);
+            }
+            *held = Some(decoded.clone());
+        }
+        held.clone().unwrap_or(decoded)
+    }
+
+    fn read(&self, key: &PictureKey) -> Result<Vec<u8>, &'static str> {
+        let bytes = std::fs::read(&key.path).map_err(|_error| "image file could not be read")?;
+        self.counts.decodes.fetch_add(1, Ordering::Relaxed);
+        let mut image = decode(&bytes)?;
+        if (image.width, image.height) != (self.width, self.height) {
+            return Err("image size differs from its header");
+        }
+        adjust(&mut image, key.brightness, key.contrast, 0);
+        if !key.transparency {
+            for pixel in image.pixels.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        Ok(image.pixels)
+    }
+
+    /// Lets go of a file's pixels. A failure stays known.
+    pub fn release(&self) {
+        if self.key.is_none() {
+            return;
+        }
+        let mut held = locked(&self.held);
+        if let Some(Ok(pixels)) = held.as_ref() {
+            self.counts.held.fetch_sub(pixels.len(), Ordering::Relaxed);
+            *held = None;
+        }
+    }
+}
+
+impl Drop for PictureImage {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl std::fmt::Debug for PictureImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PictureImage")
+            .field("key", &self.key)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PictureImage {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (&self.key, self.width, self.height) == (&other.key, other.width, other.height)
+                && (self.key.is_some() || self.pixels() == other.pixels())
+    }
+}
+
+/// The size a picture file's header gives, without decoding it.
+fn header_size(path: &Path) -> Result<(u32, u32), Option<&'static str>> {
+    let mut start = Vec::with_capacity(12);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(12).read_to_end(&mut start))
+        .map_err(|_error| None)?;
+    if is_container(&start) {
+        let reason = Some(undecoded(&start));
+        return image::ImageReader::open(path)
+            .map_err(|_error| None)?
+            .with_guessed_format()
+            .map_err(|_error| reason)?
+            .into_dimensions()
+            .map_err(|_error| reason);
+    }
+    // A headerless DIB: width at byte 4, height at byte 8.
+    let field = |at: usize| -> Option<i32> {
+        Some(i32::from_le_bytes(start.get(at..at + 4)?.try_into().ok()?))
+    };
+    match (field(4), field(8)) {
+        (Some(width), Some(height)) if width > 0 && height != 0 => {
+            Ok((width.unsigned_abs(), height.unsigned_abs()))
+        }
+        _ => Err(Some(undecoded(&start))),
+    }
+}
+
+/// What is said of a picture that will not decode.
+fn undecoded(bytes: &[u8]) -> &'static str {
+    match bytes {
+        value if value.starts_with(&[0xFF, 0xD8, 0xFF]) => "jpeg pixels were not decoded",
+        value if value.starts_with(b"GIF8") => "gif pixels were not decoded",
+        value if value.starts_with(&[0x89, b'P', b'N', b'G']) => "png pixels were not decoded",
+        value if value.starts_with(b"II*\0") || value.starts_with(b"MM\0*") => {
+            "tiff pixels were not decoded"
+        }
+        _ => "bitmap pixels were not decoded",
     }
 }
 
@@ -50,15 +294,7 @@ fn is_container(bytes: &[u8]) -> bool {
 }
 
 fn decode_container(bytes: &[u8]) -> Result<RgbaImage, &'static str> {
-    let reason = match bytes {
-        value if value.starts_with(&[0xFF, 0xD8, 0xFF]) => "jpeg pixels were not decoded",
-        value if value.starts_with(b"GIF8") => "gif pixels were not decoded",
-        value if value.starts_with(&[0x89, b'P', b'N', b'G']) => "png pixels were not decoded",
-        value if value.starts_with(b"II*\0") || value.starts_with(b"MM\0*") => {
-            "tiff pixels were not decoded"
-        }
-        _ => "bitmap pixels were not decoded",
-    };
+    let reason = undecoded(bytes);
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_image_error| reason)?;
