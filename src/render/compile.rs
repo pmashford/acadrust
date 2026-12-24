@@ -5667,7 +5667,11 @@ impl Compiler<'_> {
             crate::entities::OlePresentation::Raster(bytes)
             | crate::entities::OlePresentation::Dib(bytes) => match super::bitmap::decode(&bytes) {
                 Ok(decoded) => {
-                    let held = super::PictureImage::from_decoded(decoded);
+                    let held = super::PictureImage::from_rgba(
+                        decoded.width,
+                        decoded.height,
+                        decoded.pixels,
+                    );
                     self.push_picture(held, corners, 1.0, transform, source);
                 }
                 Err(reason) => {

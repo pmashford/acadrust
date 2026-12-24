@@ -129,13 +129,15 @@ pub struct PictureImage {
 }
 
 impl PictureImage {
-    pub(crate) fn from_decoded(image: RgbaImage) -> Arc<Self> {
+    /// A picture with no file behind it: `pixels` are its RGBA bytes, top row
+    /// first, and are never let go.
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             key: None,
-            width: image.width,
-            height: image.height,
+            width,
+            height,
             counts: Default::default(),
-            held: Mutex::new(Some(Ok(Arc::new(image.pixels)))),
+            held: Mutex::new(Some(Ok(Arc::new(pixels)))),
         })
     }
 
