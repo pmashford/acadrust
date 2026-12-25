@@ -3836,7 +3836,7 @@ fn a_bmp_image_keeps_its_pixel_and_its_frame() {
     let scene = compile(&doc, &options);
     assert!(scene.fallbacks.is_empty());
     assert_eq!(scene.pictures.len(), 1);
-    assert_eq!(&scene.pictures[0].rgba[0..3], &[255, 0, 0]);
+    assert_eq!(&scene.pictures[0].image.pixels().unwrap()[0..3], &[255, 0, 0]);
     assert!((scene.pictures[0].triangles[1].x - 8.0).abs() < 1e-6);
     let absent = crate::entities::RasterImage::new("missing-photo.png", Vector3::ZERO, 4.0, 4.0);
     let mut bare = CadDocument::new();
@@ -6187,4 +6187,98 @@ fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
     assert_eq!(part.strokes.len(), 1);
     assert_eq!(part.strokes[0].points, whole.strokes[1].points);
     assert_eq!(part.spans.iter().map(|s| s.handle).collect::<Vec<_>>(), [second]);
+}
+
+/// A 4 x 2 BMP on disk, and a drawing that places it `times` times over 8 x 4.
+fn placed_picture(name: &str, times: usize) -> (CadDocument, CompileOptions) {
+    let dir = std::env::temp_dir().join(format!("acadrust-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("swatch.bmp");
+    image::RgbImage::from_pixel(4, 2, image::Rgb([200, 100, 50]))
+        .save(&path)
+        .unwrap();
+    let mut doc = doc();
+    for index in 0..times {
+        let image = crate::entities::RasterImage::with_size(
+            path.to_str().unwrap(),
+            Vector3::new(index as f64 * 10.0, 0.0, 0.0),
+            4.0,
+            2.0,
+            8.0,
+            4.0,
+        );
+        doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    }
+    (doc, CompileOptions::default())
+}
+
+#[test]
+fn compiling_a_placed_picture_decodes_nothing() {
+    let (doc, options) = placed_picture("lazy", 3);
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.pictures.len(), 3);
+    assert_eq!((scene.pictures[0].width, scene.pictures[0].height), (4, 2));
+    assert_eq!(options.pictures.decodes(), 0);
+}
+
+#[test]
+fn one_file_placed_three_times_is_decoded_once_and_can_be_let_go() {
+    let (doc, options) = placed_picture("shared", 3);
+    let scene = compile(&doc, &options);
+    let again = compile(&doc, &options);
+    for picture in scene.pictures.iter().chain(&again.pictures) {
+        assert_eq!(picture.image.pixels().unwrap().len(), 4 * 2 * 4);
+    }
+    assert_eq!(options.pictures.decodes(), 1);
+    assert_eq!(options.pictures.held_bytes(), 4 * 2 * 4);
+    options.pictures.release();
+    assert_eq!(options.pictures.held_bytes(), 0);
+    assert_eq!(scene, again);
+    scene.pictures[0].image.pixels().unwrap();
+    assert_eq!(options.pictures.decodes(), 2);
+}
+
+#[test]
+fn a_replaced_picture_file_is_read_again() {
+    let (doc, options) = placed_picture("replaced", 1);
+    let was = compile(&doc, &options);
+    assert_eq!(
+        was.pictures[0].image.pixels().unwrap()[0..4],
+        [200, 100, 50, 255]
+    );
+    let key = was.pictures[0].image.key().unwrap();
+    image::RgbImage::from_pixel(8, 2, image::Rgb([1, 2, 3]))
+        .save(&key.path)
+        .unwrap();
+    let now = compile(&doc, &options);
+    assert_eq!(now.pictures[0].width, 8);
+    assert_eq!(now.pictures[0].image.pixels().unwrap()[0..4], [1, 2, 3, 255]);
+}
+
+#[test]
+fn a_picture_that_will_not_decode_says_so_when_its_pixels_are_asked_for() {
+    let (doc, options) = placed_picture("broken", 1);
+    let path = compile(&doc, &options).pictures[0]
+        .image
+        .key()
+        .unwrap()
+        .path
+        .clone();
+    // The header whole, the pixels cut off.
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..56]).unwrap();
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.pictures.len(), 1);
+    assert_eq!(
+        scene.pictures[0].image.pixels().unwrap_err(),
+        "bitmap pixels were not decoded"
+    );
+    // The header cut off too: reported by the compile.
+    std::fs::write(&path, &bytes[..10]).unwrap();
+    let scene = compile(&doc, &options);
+    assert!(scene.pictures.is_empty());
+    assert!(scene
+        .skipped
+        .iter()
+        .any(|entry| entry.reason == "bitmap pixels were not decoded"));
 }

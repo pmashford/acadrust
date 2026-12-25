@@ -752,10 +752,17 @@ impl Renderer {
         for picture in &scene.pictures {
             if picture.width == 0
                 || picture.height == 0
-                || picture.rgba.len() < picture.width as usize * picture.height as usize * 4
                 || picture.triangles.len() < 3
                 || picture.uvs.len() != picture.triangles.len()
             {
+                continue;
+            }
+            // One that will not decode is not drawn.
+            let Ok(rgba) = picture.image.pixels() else {
+                continue;
+            };
+            let size = picture.width as usize * picture.height as usize * 4;
+            if rgba.len() < size {
                 continue;
             }
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -774,18 +781,17 @@ impl Renderer {
             });
             let row = picture.width * 4;
             let padded = row.div_ceil(256) * 256;
-            let size = picture.width as usize * picture.height as usize * 4;
             let (upload, stride): (std::borrow::Cow<'_, [u8]>, u32) = if padded == row
                 && picture.opacity >= 0.999
             {
-                (std::borrow::Cow::Borrowed(&picture.rgba[..size]), row)
+                (std::borrow::Cow::Borrowed(&rgba[..size]), row)
             } else {
                 let mut upload = vec![0u8; padded as usize * picture.height as usize];
                 for y in 0..picture.height as usize {
                     let source = y * row as usize;
                     let dest = y * padded as usize;
                     let next = source + row as usize;
-                    upload[dest..dest + row as usize].copy_from_slice(&picture.rgba[source..next]);
+                    upload[dest..dest + row as usize].copy_from_slice(&rgba[source..next]);
                     if picture.opacity < 0.999 {
                         for pixel in upload[dest..dest + row as usize].chunks_exact_mut(4) {
                             pixel[3] = (pixel[3] as f32 * picture.opacity).round() as u8;
