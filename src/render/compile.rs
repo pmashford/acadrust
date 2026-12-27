@@ -586,6 +586,18 @@ enum PreparedLabel {
     TrueType(TtfRef),
 }
 
+/// The length of a leader's arrow: its own, else DIMASZ times DIMSCALE of the
+/// style in effect, else, with no style, 0.18. 0 is no arrow.
+fn leader_arrow_size(leader: &crate::entities::Leader, style: Option<&crate::tables::DimStyle>) -> f64 {
+    let own = leader.arrow_size;
+    let size = match style {
+        _ if own.is_finite() && own > 1e-9 => own,
+        Some(style) => style.dimasz.abs() * crate::entities::modification::explode::dimension_scale(style),
+        None => 0.18,
+    };
+    if size.is_finite() { size } else { 0.0 }
+}
+
 fn is_ttf_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [".ttf", ".ttc", ".otf"]
@@ -3098,10 +3110,8 @@ impl Compiler<'_> {
         let Some(style) = own else {
             return leader;
         };
-        let scale = if style.dimscale > 0.0 { style.dimscale } else { 1.0 };
-        if leader.arrow_size <= 1e-9 {
-            leader.arrow_size = style.dimasz * scale;
-        }
+        let scale = crate::entities::modification::explode::dimension_scale(&style);
+        leader.arrow_size = leader_arrow_size(&leader, Some(&style));
         let text_width = match self.doc.get_entity(leader.annotation_handle) {
             Some(EntityType::MText(text)) => text.extents_width,
             _ => 0.0,
@@ -3117,15 +3127,109 @@ impl Compiler<'_> {
         leader
     }
 
+    /// A leader as its dimension style draws it, with its own overrides: the
+    /// arrow is DIMLDRBLK, [`leader_arrow_size`] long, and the lines are in DIMCLRD and DIMLWD.
+    fn leader_parts(&self, leader: &crate::entities::Leader) -> Vec<EntityType> {
+        use crate::entities::modification::explode as ex;
+        let style = self.doc.dim_styles.get(&leader.dimension_style);
+        // BricsCAD: no hook line before the last vertex, a line on under the text.
+        let mut drawn = if self.as_bricscad {
+            self.leader_as_drawn(leader)
+        } else {
+            leader.clone()
+        };
+        let in_effect = style.map(|style| {
+            style
+                .with_overrides(&leader.common.extended_data)
+                .unwrap_or_else(|| style.clone())
+        });
+        let size = leader_arrow_size(&drawn, in_effect.as_ref());
+        // The hook line is one arrow of the leader's dimension style.
+        let hook = if self.as_bricscad {
+            size
+        } else {
+            ex::leader_hook_size(leader, style)
+        };
+        let mut arrow_block = String::new();
+        if let Some(style) = &in_effect {
+            let colour = style
+                .dimclrd_true_color
+                .unwrap_or_else(|| Color::from_index(style.dimclrd));
+            if colour != Color::ByBlock {
+                drawn.common.color = colour;
+                drawn.common.color_name = None;
+                drawn.common.color_book_handle = None;
+            }
+            let weight = crate::types::LineWeight::from_value(style.dimlwd);
+            if weight != crate::types::LineWeight::ByBlock {
+                drawn.common.line_weight = weight;
+            }
+            if let Some(record) = self
+                .doc
+                .block_records
+                .iter()
+                .find(|r| !style.dimldrblk.is_null() && r.handle == style.dimldrblk)
+            {
+                arrow_block.clone_from(&record.name);
+            }
+        }
+        let mut parts = Vec::new();
+        if let (true, &[tip, second, ..]) = (drawn.arrow_enabled && size > 0.0, &drawn.vertices[..]) {
+            // With two vertices the first segment ends where the hook line starts.
+            let next = match drawn.vertices.len() {
+                2 => drawn.hookline_start(hook).unwrap_or(second),
+                _ => second,
+            };
+            let kind = arrow_block.trim_start_matches('_').to_ascii_lowercase();
+            match kind.as_str() {
+                "" | "closedfilled" => {
+                    if let Some((solid, base)) =
+                        ex::closed_filled_arrowhead(&[tip, next], size, &drawn.common)
+                    {
+                        parts.push(solid);
+                        drawn.vertices[0] = base;
+                    }
+                }
+                "none" => {}
+                _ if (next - tip).length() >= size => {
+                    let ocs = Matrix3::arbitrary_axis(drawn.normal).transpose();
+                    let away = ocs * (tip - next);
+                    let mut insert = Insert::new(arrow_block.clone(), ocs * tip);
+                    insert.normal = drawn.normal;
+                    insert.rotation = away.y.atan2(away.x);
+                    insert.set_x_scale(size);
+                    insert.set_y_scale(size);
+                    insert.set_z_scale(size);
+                    insert.common = drawn.common.clone();
+                    insert.common.handle = Handle::NULL;
+                    parts.push(EntityType::Insert(insert));
+                    // An arrow block has its own stem back to one arrow from the
+                    // tip; a tick and the small marks have none.
+                    if !matches!(kind.as_str(), "oblique" | "archtick" | "integral" | "dotsmall" | "small") {
+                        drawn.vertices[0] = tip + (next - tip).normalize() * size;
+                    }
+                }
+                _ => {}
+            }
+        }
+        drawn.arrow_enabled = false;
+        parts.extend(ex::explode_leader_hooked(&drawn, hook));
+        parts
+    }
+
     /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
     /// with an insert for each arrowhead that is a block.
     fn multileader_parts(
         &mut self,
         entity: &EntityType,
         leader: &crate::entities::MultiLeader,
+        frame: &Frame,
     ) -> Vec<EntityType> {
         use crate::entities::modification::explode as ex;
         let mut parts = entity.flatten();
+        if leader.content_type == crate::entities::LeaderContentType::Block {
+            parts.extend(self.multileader_block(leader, frame));
+        }
         if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
             return parts;
         }
@@ -3157,6 +3261,73 @@ impl Compiler<'_> {
             parts.extend(extensions);
         }
         parts
+    }
+
+    /// The insert of a multileader's block content, placed as its context says
+    /// (an annotative scale has its own), with the attribute values the
+    /// multileader holds.
+    fn multileader_block(&self, leader: &crate::entities::MultiLeader, frame: &Frame) -> Option<EntityType> {
+        use crate::entities::Entity;
+        let context = &leader.context;
+        let set = |handle: Option<Handle>| handle.filter(|handle| !handle.is_null());
+        let handle = set(context.block_content_handle).or_else(|| set(leader.block_content_handle))?;
+        let record = self.doc.block_records.iter().find(|r| r.handle == handle)?;
+        // An insert keeps its point in its own plane.
+        let normal = context.block_content_normal;
+        let at = Matrix3::arbitrary_axis(normal).transpose() * context.block_content_location;
+        let mut insert = Insert::new(record.name.clone(), at);
+        insert.normal = normal;
+        insert.set_x_scale(context.block_content_scale.x);
+        insert.set_y_scale(context.block_content_scale.y);
+        insert.set_z_scale(context.block_content_scale.z);
+        insert.rotation = context.block_rotation;
+        insert.common = leader.common.clone();
+        insert.common.handle = Handle::NULL;
+        if context.block_content_color != Color::ByBlock {
+            insert.common.color = context.block_content_color;
+            insert.common.color_name = None;
+            insert.common.color_book_handle = None;
+        }
+        let place = Transform::from_translation(record.base_point * -1.0).then(&insert.get_transform());
+        // The attributes are drawn outside the insert, so their ByBlock is resolved
+        // here: ByLayer that comes of it is the multileader's layer, not theirs.
+        let within = Frame::from_insert(frame, &insert.common);
+        let layer = self.doc.layers.get(&within.layer);
+        for value in &leader.block_attributes {
+            let definition = value.attribute_definition_handle.and_then(|h| self.doc.get_entity(h));
+            let Some(EntityType::AttributeDefinition(definition)) = definition else {
+                continue;
+            };
+            let mut attribute =
+                crate::entities::AttributeEntity::from_definition(definition, Some(value.text.clone()));
+            attribute.common.line_weight = definition.common.line_weight;
+            attribute.common.linetype.clone_from(&definition.common.linetype);
+            // Layer 0 and ByBlock are the insert's, as for the rest of the block.
+            if attribute.common.layer == "0" {
+                attribute.common.layer.clone_from(&insert.common.layer);
+            }
+            if attribute.common.color == Color::ByBlock {
+                attribute.common.color = match (within.color, layer) {
+                    (Color::ByLayer, Some(layer)) => layer.color,
+                    (color, _) => color,
+                };
+            }
+            if attribute.common.line_weight == crate::types::LineWeight::ByBlock {
+                attribute.common.line_weight = match (within.lineweight, layer) {
+                    (crate::types::LineWeight::ByLayer, Some(layer)) => layer.line_weight,
+                    (weight, _) => weight,
+                };
+            }
+            if attribute.common.linetype.eq_ignore_ascii_case("byblock") {
+                attribute.common.linetype = match layer {
+                    Some(layer) if within.linetype == "ByLayer" => layer.line_type.clone(),
+                    _ => within.linetype.clone(),
+                };
+            }
+            attribute.apply_transform(&place);
+            insert.attributes.push(attribute);
+        }
+        Some(EntityType::Insert(insert))
     }
 
     /// "Extend leader to text": the landing runs on past its own length to the
@@ -3282,18 +3453,9 @@ impl Compiler<'_> {
                 doc.name_linetypes(&mut parts);
                 parts
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader),
+            EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader, frame),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
-            // BricsCAD: no hook line before the last vertex, a line on under the text.
-            EntityType::Leader(leader) if self.as_bricscad => {
-                EntityType::Leader(self.leader_as_drawn(leader)).explode()
-            }
-            // The hook line is one arrow of the leader's dimension style.
-            EntityType::Leader(leader) => {
-                use crate::entities::modification::explode as ex;
-                let style = self.doc.dim_styles.get(&leader.dimension_style);
-                ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, style))
-            }
+            EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
         };
         // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
@@ -5882,7 +6044,23 @@ impl Compiler<'_> {
             return;
         }
         if self.image_frame_shows() {
-            self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+            // Round the clip; inside out, round the picture and the hole.
+            let outlines = if !is_clipped(image) {
+                vec![image.corners().to_vec()]
+            } else {
+                let hole = clip_ring(&image.clip_boundary)
+                    .into_iter()
+                    .map(|pixel| pixel_place(image, pixel))
+                    .collect();
+                if image.clip_boundary.clip_mode == crate::entities::ClipMode::Inside {
+                    vec![image.corners().to_vec(), hole]
+                } else {
+                    vec![hole]
+                }
+            };
+            for outline in outlines {
+                self.draw_image_frame(&outline, entity, frame, transform, source.clone());
+            }
         }
         let path = self.image_file_path(image);
         let transparency = image
@@ -5890,7 +6068,7 @@ impl Compiler<'_> {
             .contains(crate::entities::ImageDisplayFlags::TRANSPARENCY_ON);
         let held = self.find_resource(&path).ok_or(None).and_then(|file| {
             self.picture_store
-                .file(&file, image.brightness, image.contrast, transparency)
+                .file(&file, image.brightness, image.contrast, self.as_bricscad, transparency)
         });
         match held {
             Ok(held) => {
@@ -5919,7 +6097,7 @@ impl Compiler<'_> {
         source: EntityRef,
     ) {
         let corners = ole_corners(ole.upper_left_corner, ole.lower_right_corner);
-        self.draw_image_frame(corners, entity, frame, transform, source.clone());
+        self.draw_image_frame(&corners, entity, frame, transform, source.clone());
         let Some(presentation) = ole.presentation() else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Ole2Frame".to_string(),
@@ -6322,14 +6500,14 @@ impl Compiler<'_> {
 
     fn draw_image_frame(
         &mut self,
-        corners: [Vector3; 4],
+        outline: &[Vector3],
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
         source: EntityRef,
     ) {
-        let mut points = corners.to_vec();
-        points.push(corners[0]);
+        let mut points = outline.to_vec();
+        points.extend(outline.first().copied());
         self.emit_dedicated(&world(transform, points), entity, frame, source);
     }
 
@@ -6341,12 +6519,7 @@ impl Compiler<'_> {
         transform: &Transform,
         source: EntityRef,
     ) {
-        let clipped = image.clipping_enabled
-            && image
-                .flags
-                .contains(crate::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY)
-            && image.clip_boundary.vertices.len() >= 2;
-        let (triangles, uvs) = if clipped {
+        let (triangles, uvs) = if is_clipped(image) {
             clip_triangles(image)
         } else {
             quad_triangles(image.corners(), image.size.x as f32, image.size.y as f32)
@@ -7229,9 +7402,17 @@ fn quad_triangles(
     (triangles, uvs.to_vec())
 }
 
-fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
-    let boundary = &image.clip_boundary;
-    let polygon = if boundary.vertices.len() == 2 {
+fn is_clipped(image: &crate::entities::RasterImage) -> bool {
+    image.clipping_enabled
+        && image
+            .flags
+            .contains(crate::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY)
+        && image.clip_boundary.vertices.len() >= 2
+}
+
+/// The clip boundary's corners in order, two stored ones being a rectangle's.
+fn clip_ring(boundary: &crate::entities::ClipBoundary) -> Vec<Vector2> {
+    if boundary.vertices.len() == 2 {
         let min = boundary.vertices[0];
         let max = boundary.vertices[1];
         vec![
@@ -7242,23 +7423,38 @@ fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f
         ]
     } else {
         boundary.vertices.clone()
-    };
+    }
+}
+
+/// Where a point of the clip boundary lies. It is in the picture's pixels,
+/// counted from the top left with the first pixel's middle at 0: the whole
+/// picture is -0.5 to size - 0.5.
+fn pixel_place(image: &crate::entities::RasterImage, pixel: Vector2) -> Vector3 {
+    image.insertion_point
+        + image.u_vector * (pixel.x + 0.5)
+        + image.v_vector * (image.size.y - pixel.y - 0.5)
+}
+
+fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
+    let boundary = &image.clip_boundary;
+    let polygon = clip_ring(boundary);
     let map = |point: Vector2| {
         (
-            image.insertion_point + image.u_vector * point.x + image.v_vector * point.y,
+            pixel_place(image, point),
             [
-                (point.x / image.size.x.max(1.0)) as f32,
-                1.0 - (point.y / image.size.y.max(1.0)) as f32,
+                ((point.x + 0.5) / image.size.x.max(1.0)) as f32,
+                ((point.y + 0.5) / image.size.y.max(1.0)) as f32,
             ],
         )
     };
     let inverted = boundary.clip_mode == crate::entities::ClipMode::Inside;
     let outer = if inverted {
+        let (right, bottom) = (image.size.x - 0.5, image.size.y - 0.5);
         vec![
-            Vector2::new(0.0, 0.0),
-            Vector2::new(image.size.x, 0.0),
-            Vector2::new(image.size.x, image.size.y),
-            Vector2::new(0.0, image.size.y),
+            Vector2::new(-0.5, -0.5),
+            Vector2::new(right, -0.5),
+            Vector2::new(right, bottom),
+            Vector2::new(-0.5, bottom),
         ]
     } else {
         Vec::new()

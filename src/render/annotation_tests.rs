@@ -384,6 +384,40 @@ fn a_multileader_draws_the_content_of_the_viewports_scale() {
     assert!(extent(&sheet.show_at(s2000), owner).1.x > 595.0);
 }
 
+#[test]
+fn a_multileader_draws_the_block_of_the_viewports_scale() {
+    let mut sheet = sheet();
+    let (s500, s2000) = (sheet.s500, sheet.s2000);
+    let mut record = BlockRecord::new("BALLOON");
+    record.handle = sheet.doc.allocate_handle();
+    record.block_entity_handle = sheet.doc.allocate_handle();
+    record.block_end_handle = sheet.doc.allocate_handle();
+    let block = record.handle;
+    sheet.doc.block_records.add(record).unwrap();
+    let mut line = Line::from_points(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+    line.common.owner_handle = block;
+    sheet.doc.add_entity(EntityType::Line(line)).unwrap();
+    let context = |x: f64, size: f64| {
+        let mut context = MultiLeader::new().context;
+        context.has_text_contents = false;
+        context.has_block_contents = true;
+        context.block_content_handle = Some(block);
+        context.block_content_location = Vector3::new(x, 100.0, 0.0);
+        context.block_content_scale = Vector3::new(size, size, size);
+        context
+    };
+    let mut leader = MultiLeader::new();
+    leader.content_type = crate::entities::multileader::LeaderContentType::Block;
+    leader.block_content_handle = Some(block);
+    leader.context = context(100.0, 2.0);
+    let owner = sheet.annotative(
+        EntityType::MultiLeader(Box::new(leader)),
+        vec![(s500, ObjectContextKind::MLeader(context(100.0, 2.0))), (s2000, ObjectContextKind::MLeader(context(600.0, 8.0)))],
+    );
+    assert!((extent(&sheet.show_at(s500), owner).1.x - 102.0).abs() < 1e-6);
+    assert!((extent(&sheet.show_at(s2000), owner).1.x - 608.0).abs() < 1e-6);
+}
+
 fn annotative_dim_style(doc: &mut CadDocument) {
     let mut style = DimStyle::new("ANNO");
     style.set_handle(doc.allocate_handle());
@@ -545,7 +579,8 @@ fn a_leaders_dimscale_override_does_not_size_its_arrow() {
     let owner = sheet.annotative(EntityType::Leader(leader), vec![(s500, context)]);
     let (low, high) = extent(&sheet.show_at(s500), owner);
     let height = high.y - low.y;
-    assert!(height > 0.9 && height < 1.4, "arrow 4 x 0.5: {low:?} {high:?}");
+    // An arrow 2 long is a third of that across.
+    assert!(height > 0.55 && height < 0.8, "arrow 4 x 0.5: {low:?} {high:?}");
 }
 
 #[test]

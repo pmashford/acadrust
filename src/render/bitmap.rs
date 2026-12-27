@@ -27,6 +27,9 @@ pub struct PictureKey {
     /// The image entity's brightness and contrast, which are in the pixels.
     pub brightness: u8,
     pub contrast: u8,
+    /// Whether they are applied as BricsCAD applies them
+    /// ([`CompileOptions::as_bricscad`](super::CompileOptions::as_bricscad)).
+    pub as_bricscad: bool,
     /// Whether the file's own transparency shows.
     pub transparency: bool,
 }
@@ -76,6 +79,7 @@ impl PictureStore {
         path: &Path,
         brightness: u8,
         contrast: u8,
+        as_bricscad: bool,
         transparency: bool,
     ) -> Result<Arc<PictureImage>, Option<&'static str>> {
         let path = std::path::absolute(path).map_err(|_error| None)?;
@@ -86,6 +90,7 @@ impl PictureStore {
             modified: data.modified().ok(),
             brightness,
             contrast,
+            as_bricscad,
             transparency,
         };
         if let Some(held) = locked(&self.files).get(&key) {
@@ -188,7 +193,7 @@ impl PictureImage {
         if (image.width, image.height) != (self.width, self.height) {
             return Err("image size differs from its header");
         }
-        adjust(&mut image, key.brightness, key.contrast, 0);
+        adjust(&mut image, key.brightness, key.contrast, key.as_bricscad, 0);
         if !key.transparency {
             for pixel in image.pixels.chunks_exact_mut(4) {
                 pixel[3] = 255;
@@ -416,10 +421,20 @@ fn decode_dib(dib: &[u8], pixel_at: Option<usize>) -> Option<RgbaImage> {
 
 /// Applies an image entity's brightness and contrast to the pixels, and
 /// returns the opacity its fade leaves.
-pub(crate) fn adjust(image: &mut RgbaImage, brightness: u8, contrast: u8, fade: u8) -> f32 {
+pub(crate) fn adjust(
+    image: &mut RgbaImage,
+    brightness: u8,
+    contrast: u8,
+    as_bricscad: bool,
+    fade: u8,
+) -> f32 {
     // At 50 and 50 every value maps to itself.
     if brightness != 50 || contrast != 50 {
-        let table = adjusted_values(brightness, contrast);
+        let table = if as_bricscad {
+            bricscad_values(brightness, contrast)
+        } else {
+            adjusted_values(brightness, contrast)
+        };
         for pixel in image.pixels.chunks_exact_mut(4) {
             for channel in &mut pixel[..3] {
                 *channel = table[usize::from(*channel)];
@@ -442,6 +457,36 @@ fn adjusted_values(brightness: u8, contrast: u8) -> [u8; 256] {
         let value = value as f32 / 255.0;
         let adjusted = ((value - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
         (adjusted * 255.0).round() as u8
+    })
+}
+
+/// [`adjusted_values`] as BricsCAD plots them. Brightness comes first: 2.55 a
+/// point up, 4 a point down, black at 0 and white at 100. Contrast then moves
+/// each side of mid grey by 127 x ((contrast - 50) / 50)^2, away from the
+/// middle above 50, towards it and not past it below 50, all grey at 0.
+fn bricscad_values(brightness: u8, contrast: u8) -> [u8; 256] {
+    let points = f32::from(brightness) - 50.0;
+    let step = 127.0 * ((f32::from(contrast) - 50.0) / 50.0).powi(2);
+    std::array::from_fn(|value| {
+        let value = value as f32;
+        let lit = match brightness {
+            0 => 0.0,
+            100.. => 255.0,
+            50.. => value + points * 2.55,
+            _ => value + points * 4.0,
+        }
+        .clamp(0.0, 255.0)
+        .floor();
+        let low = lit <= 127.0;
+        let adjusted = match contrast {
+            0 => 127.0,
+            50.. if low => lit - step,
+            50.. => lit + step,
+            _ if low => (lit + step).min(127.0),
+            _ => (lit - step).max(127.0),
+        };
+        // Cut off, not rounded, as the plotted greys are.
+        adjusted.clamp(0.0, 255.0) as u8
     })
 }
 
@@ -493,7 +538,7 @@ mod tests {
     #[test]
     fn neutral_brightness_and_contrast_keep_the_color() {
         let mut image = decode(&bmp_24(1, 1, &[[0, 0, 128]])).unwrap();
-        let opacity = adjust(&mut image, 50, 50, 0);
+        let opacity = adjust(&mut image, 50, 50, false, 0);
         assert_eq!(opacity, 1.0);
         assert_eq!(&image.pixels[0..3], &[128, 0, 0]);
     }
@@ -507,7 +552,7 @@ mod tests {
                     height: 1,
                     pixels: (0..=255u8).flat_map(|v| [v, v, v, v]).collect(),
                 };
-                adjust(&mut image, brightness, contrast, 0);
+                adjust(&mut image, brightness, contrast, false, 0);
                 let shift = (brightness as f32 - 50.0) / 50.0;
                 let gain = contrast as f32 / 50.0;
                 for (value, pixel) in (0..=255u8).zip(image.pixels.chunks_exact(4)) {
