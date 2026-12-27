@@ -4683,23 +4683,34 @@ impl Compiler<'_> {
             solid
         } else {
             let runs = runs_for(self.as_bricscad, polyline_length(points), &lengths);
-            runs_on_segments(points, &runs)
-                .into_iter()
-                .filter_map(|piece| match piece {
-                    SegmentPiece::Dash {
-                        start,
-                        end,
-                        step,
-                        along,
-                    } => {
-                        let &(from, to) = widths.get(step)?;
-                        let width = |t: f64| from + (to - from) * t;
-                        let (w0, w1) = (width(along.0), width(along.1));
-                        Some(wide_triangles(&[start, end], w0, w1, Vector3::UNIT_Z))
+            // A dash of one width is one chain round its corners, which
+            // mitres them; where the width changes, each step stands alone.
+            let mut dashes: Vec<(Vec<Vector3>, f64, f64)> = Vec::new();
+            for piece in runs_on_segments(points, &runs) {
+                let SegmentPiece::Dash { start, end, step, along } = piece else {
+                    continue;
+                };
+                let Some(&(from, to)) = widths.get(step) else {
+                    continue;
+                };
+                let width = |t: f64| from + (to - from) * t;
+                let (w0, w1) = (width(along.0), width(along.1));
+                let same = |a: f64, b: f64| (a - b).abs() < 1e-9;
+                match dashes.last_mut() {
+                    Some((dash, d0, d1))
+                        if same(*d0, *d1)
+                            && same(*d1, w0)
+                            && same(w0, w1)
+                            && dash.last().is_some_and(|&p| (p - start).length() < 1e-9) =>
+                    {
+                        dash.push(end)
                     }
-                    SegmentPiece::Dot(_) => None,
-                })
-                .flatten()
+                    _ => dashes.push((vec![start, end], w0, w1)),
+                }
+            }
+            dashes
+                .iter()
+                .flat_map(|(dash, w0, w1)| wide_triangles(dash, *w0, *w1, Vector3::UNIT_Z))
                 .collect()
         };
         self.emit_fill(&triangles, entity, frame, source.clone(), false);
