@@ -586,6 +586,18 @@ enum PreparedLabel {
     TrueType(TtfRef),
 }
 
+/// The length of a leader's arrow: its own, else DIMASZ times DIMSCALE of the
+/// style in effect, else, with no style, 0.18. 0 is no arrow.
+fn leader_arrow_size(leader: &crate::entities::Leader, style: Option<&crate::tables::DimStyle>) -> f64 {
+    let own = leader.arrow_size;
+    let size = match style {
+        _ if own.is_finite() && own > 1e-9 => own,
+        Some(style) => style.dimasz.abs() * crate::entities::modification::explode::dimension_scale(style),
+        None => 0.18,
+    };
+    if size.is_finite() { size } else { 0.0 }
+}
+
 fn is_ttf_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [".ttf", ".ttc", ".otf"]
@@ -3098,10 +3110,8 @@ impl Compiler<'_> {
         let Some(style) = own else {
             return leader;
         };
-        let scale = if style.dimscale > 0.0 { style.dimscale } else { 1.0 };
-        if leader.arrow_size <= 1e-9 {
-            leader.arrow_size = style.dimasz * scale;
-        }
+        let scale = crate::entities::modification::explode::dimension_scale(&style);
+        leader.arrow_size = leader_arrow_size(&leader, Some(&style));
         let text_width = match self.doc.get_entity(leader.annotation_handle) {
             Some(EntityType::MText(text)) => text.extents_width,
             _ => 0.0,
@@ -3118,8 +3128,7 @@ impl Compiler<'_> {
     }
 
     /// A leader as its dimension style draws it, with its own overrides: the
-    /// arrow is DIMLDRBLK, DIMASZ times DIMSCALE long where the leader stores no
-    /// size, and the lines are in DIMCLRD and DIMLWD.
+    /// arrow is DIMLDRBLK, [`leader_arrow_size`] long, and the lines are in DIMCLRD and DIMLWD.
     fn leader_parts(&self, leader: &crate::entities::Leader) -> Vec<EntityType> {
         use crate::entities::modification::explode as ex;
         let style = self.doc.dim_styles.get(&leader.dimension_style);
@@ -3129,19 +3138,20 @@ impl Compiler<'_> {
         } else {
             leader.clone()
         };
-        // The hook line is one arrow of the leader's dimension style.
-        let hook = if self.as_bricscad {
-            ex::leader_hook_size(&drawn, None)
-        } else {
-            ex::leader_hook_size(leader, style)
-        };
-        let style = style.map(|style| {
+        let in_effect = style.map(|style| {
             style
                 .with_overrides(&leader.common.extended_data)
                 .unwrap_or_else(|| style.clone())
         });
+        let size = leader_arrow_size(&drawn, in_effect.as_ref());
+        // The hook line is one arrow of the leader's dimension style.
+        let hook = if self.as_bricscad {
+            size
+        } else {
+            ex::leader_hook_size(leader, style)
+        };
         let mut arrow_block = String::new();
-        if let Some(style) = &style {
+        if let Some(style) = &in_effect {
             let colour = style
                 .dimclrd_true_color
                 .unwrap_or_else(|| Color::from_index(style.dimclrd));
@@ -3154,10 +3164,6 @@ impl Compiler<'_> {
             if weight != crate::types::LineWeight::ByBlock {
                 drawn.common.line_weight = weight;
             }
-            if drawn.arrow_size <= 1e-9 {
-                let scale = if style.dimscale > 0.0 { style.dimscale } else { 1.0 };
-                drawn.arrow_size = style.dimasz * scale;
-            }
             if let Some(record) = self
                 .doc
                 .block_records
@@ -3167,9 +3173,8 @@ impl Compiler<'_> {
                 arrow_block.clone_from(&record.name);
             }
         }
-        let size = if drawn.arrow_size > 1e-9 { drawn.arrow_size } else { 0.18 };
         let mut parts = Vec::new();
-        if let (true, &[tip, second, ..]) = (drawn.arrow_enabled, &drawn.vertices[..]) {
+        if let (true, &[tip, second, ..]) = (drawn.arrow_enabled && size > 0.0, &drawn.vertices[..]) {
             // With two vertices the first segment ends where the hook line starts.
             let next = match drawn.vertices.len() {
                 2 => drawn.hookline_start(hook).unwrap_or(second),
@@ -3218,11 +3223,12 @@ impl Compiler<'_> {
         &mut self,
         entity: &EntityType,
         leader: &crate::entities::MultiLeader,
+        frame: &Frame,
     ) -> Vec<EntityType> {
         use crate::entities::modification::explode as ex;
         let mut parts = entity.flatten();
         if leader.content_type == crate::entities::LeaderContentType::Block {
-            parts.extend(self.multileader_block(leader));
+            parts.extend(self.multileader_block(leader, frame));
         }
         if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
             return parts;
@@ -3260,10 +3266,11 @@ impl Compiler<'_> {
     /// The insert of a multileader's block content, placed as its context says
     /// (an annotative scale has its own), with the attribute values the
     /// multileader holds.
-    fn multileader_block(&self, leader: &crate::entities::MultiLeader) -> Option<EntityType> {
+    fn multileader_block(&self, leader: &crate::entities::MultiLeader, frame: &Frame) -> Option<EntityType> {
         use crate::entities::Entity;
         let context = &leader.context;
-        let handle = context.block_content_handle.or(leader.block_content_handle)?;
+        let set = |handle: Option<Handle>| handle.filter(|handle| !handle.is_null());
+        let handle = set(context.block_content_handle).or_else(|| set(leader.block_content_handle))?;
         let record = self.doc.block_records.iter().find(|r| r.handle == handle)?;
         // An insert keeps its point in its own plane.
         let normal = context.block_content_normal;
@@ -3282,6 +3289,10 @@ impl Compiler<'_> {
             insert.common.color_book_handle = None;
         }
         let place = Transform::from_translation(record.base_point * -1.0).then(&insert.get_transform());
+        // The attributes are drawn outside the insert, so their ByBlock is resolved
+        // here: ByLayer that comes of it is the multileader's layer, not theirs.
+        let within = Frame::from_insert(frame, &insert.common);
+        let layer = self.doc.layers.get(&within.layer);
         for value in &leader.block_attributes {
             let definition = value.attribute_definition_handle.and_then(|h| self.doc.get_entity(h));
             let Some(EntityType::AttributeDefinition(definition)) = definition else {
@@ -3289,12 +3300,29 @@ impl Compiler<'_> {
             };
             let mut attribute =
                 crate::entities::AttributeEntity::from_definition(definition, Some(value.text.clone()));
+            attribute.common.line_weight = definition.common.line_weight;
+            attribute.common.linetype.clone_from(&definition.common.linetype);
             // Layer 0 and ByBlock are the insert's, as for the rest of the block.
             if attribute.common.layer == "0" {
                 attribute.common.layer.clone_from(&insert.common.layer);
             }
             if attribute.common.color == Color::ByBlock {
-                attribute.common.color = insert.common.color;
+                attribute.common.color = match (within.color, layer) {
+                    (Color::ByLayer, Some(layer)) => layer.color,
+                    (color, _) => color,
+                };
+            }
+            if attribute.common.line_weight == crate::types::LineWeight::ByBlock {
+                attribute.common.line_weight = match (within.lineweight, layer) {
+                    (crate::types::LineWeight::ByLayer, Some(layer)) => layer.line_weight,
+                    (weight, _) => weight,
+                };
+            }
+            if attribute.common.linetype.eq_ignore_ascii_case("byblock") {
+                attribute.common.linetype = match layer {
+                    Some(layer) if within.linetype == "ByLayer" => layer.line_type.clone(),
+                    _ => within.linetype.clone(),
+                };
             }
             attribute.apply_transform(&place);
             insert.attributes.push(attribute);
@@ -3425,7 +3453,7 @@ impl Compiler<'_> {
                 doc.name_linetypes(&mut parts);
                 parts
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader),
+            EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader, frame),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
             EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
