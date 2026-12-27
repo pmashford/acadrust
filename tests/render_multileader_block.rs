@@ -4,9 +4,9 @@
 
 use acadrust::entities::multileader::{BlockAttribute, LeaderContentType};
 use acadrust::entities::{AttributeDefinition, Circle, EntityType, MultiLeader, Text};
-use acadrust::render::{compile, CompileOptions, Scene};
-use acadrust::tables::BlockRecord;
-use acadrust::types::{Color, Handle, Vector3};
+use acadrust::render::{compile, CompileOptions, DisplaySpace, Scene};
+use acadrust::tables::{BlockRecord, Layer};
+use acadrust::types::{Color, Handle, LineWeight, Vector3};
 use acadrust::CadDocument;
 
 /// A block with a circle of radius 5 in the block's colour and an attribute at
@@ -120,4 +120,46 @@ fn the_attribute_shows_its_own_value_turned_with_the_block() {
         });
         assert!(same, "\"12\" is not at its place: {:?}", stroke.points[0]);
     }
+}
+
+#[test]
+fn a_null_handle_in_the_context_leaves_the_leaders_own() {
+    let (document, mut leader) = drawing();
+    leader.context.block_content_handle = Some(Handle::NULL);
+    circle(&draw((document, leader)));
+}
+
+#[test]
+fn a_byblock_attribute_takes_the_multileaders_layer() {
+    let (mut document, mut leader) = drawing();
+    let mut own = Layer::new("LEADERS");
+    own.color = Color::Index(3);
+    own.line_weight = LineWeight::Value(70);
+    document.layers.add(own).unwrap();
+    let mut other = Layer::new("NUMBERS");
+    other.color = Color::Index(1);
+    other.line_weight = LineWeight::Value(20);
+    document.layers.add(other).unwrap();
+    let definition = leader.block_attributes[0].attribute_definition_handle.unwrap();
+    let common = document.get_entity_mut(definition).unwrap().common_mut();
+    common.layer = "NUMBERS".to_string();
+    common.color = Color::ByBlock;
+    common.line_weight = LineWeight::ByBlock;
+    leader.common.layer = "LEADERS".to_string();
+    leader.common.color = Color::ByLayer;
+    leader.common.line_weight = LineWeight::ByLayer;
+    document.header.lineweight_display = true;
+    document
+        .add_entity_to_layout(EntityType::MultiLeader(Box::new(leader)), "Layout1")
+        .unwrap();
+    let space = DisplaySpace::Layout("Layout1".to_string());
+    let scene = compile(&document, &CompileOptions { space, ..CompileOptions::default() });
+    let looks: Vec<_> = scene
+        .strokes
+        .iter()
+        .filter(|s| s.style.layer == "NUMBERS")
+        .map(|s| (s.style.rgb, s.style.lineweight_mm))
+        .collect();
+    assert!(!looks.is_empty(), "no attribute");
+    assert!(looks.iter().all(|look| *look == ([0, 255, 0], 0.7)), "{looks:?}");
 }
