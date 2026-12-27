@@ -139,7 +139,7 @@ pub(crate) fn leader_line_path(root: &LeaderRoot, line: &LeaderLine) -> Vec<Vect
 /// No arrowhead when the size is not positive or when the first segment is
 /// shorter than the arrow itself, which is also what keeps the shaft from
 /// being trimmed past its own end.
-pub(super) fn closed_filled_arrowhead(
+pub(crate) fn closed_filled_arrowhead(
     path: &[Vector3],
     size: f64,
     common: &EntityCommon,

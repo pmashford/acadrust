@@ -283,7 +283,7 @@ pub(crate) use dimensions::dimension_scale;
 pub(crate) use dimensions::explode_dimension_with_style;
 #[cfg(feature = "render-compile")]
 pub(crate) use leaders::{leader_common, leader_line_path, line_arrowhead_handle, line_arrowhead_size};
-pub(crate) use leaders::{explode_leader_hooked, leader_hook_size};
+pub(crate) use leaders::{closed_filled_arrowhead, explode_leader_hooked, leader_hook_size};
 use dimensions::*;
 #[cfg(feature = "render-compile")]
 pub(crate) use text::mtext_tab_starts;

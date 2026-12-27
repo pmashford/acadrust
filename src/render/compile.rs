@@ -3117,6 +3117,101 @@ impl Compiler<'_> {
         leader
     }
 
+    /// A leader as its dimension style draws it, with its own overrides: the
+    /// arrow is DIMLDRBLK, DIMASZ times DIMSCALE long where the leader stores no
+    /// size, and the lines are in DIMCLRD and DIMLWD.
+    fn leader_parts(&self, leader: &crate::entities::Leader) -> Vec<EntityType> {
+        use crate::entities::modification::explode as ex;
+        let style = self.doc.dim_styles.get(&leader.dimension_style);
+        // BricsCAD: no hook line before the last vertex, a line on under the text.
+        let mut drawn = if self.as_bricscad {
+            self.leader_as_drawn(leader)
+        } else {
+            leader.clone()
+        };
+        // The hook line is one arrow of the leader's dimension style.
+        let hook = if self.as_bricscad {
+            ex::leader_hook_size(&drawn, None)
+        } else {
+            ex::leader_hook_size(leader, style)
+        };
+        let style = style.map(|style| {
+            style
+                .with_overrides(&leader.common.extended_data)
+                .unwrap_or_else(|| style.clone())
+        });
+        let mut arrow_block = String::new();
+        if let Some(style) = &style {
+            let colour = style
+                .dimclrd_true_color
+                .unwrap_or_else(|| Color::from_index(style.dimclrd));
+            if colour != Color::ByBlock {
+                drawn.common.color = colour;
+                drawn.common.color_name = None;
+                drawn.common.color_book_handle = None;
+            }
+            let weight = crate::types::LineWeight::from_value(style.dimlwd);
+            if weight != crate::types::LineWeight::ByBlock {
+                drawn.common.line_weight = weight;
+            }
+            if drawn.arrow_size <= 1e-9 {
+                let scale = if style.dimscale > 0.0 { style.dimscale } else { 1.0 };
+                drawn.arrow_size = style.dimasz * scale;
+            }
+            if let Some(record) = self
+                .doc
+                .block_records
+                .iter()
+                .find(|r| !style.dimldrblk.is_null() && r.handle == style.dimldrblk)
+            {
+                arrow_block.clone_from(&record.name);
+            }
+        }
+        let size = if drawn.arrow_size > 1e-9 { drawn.arrow_size } else { 0.18 };
+        let mut parts = Vec::new();
+        if let (true, &[tip, second, ..]) = (drawn.arrow_enabled, &drawn.vertices[..]) {
+            // With two vertices the first segment ends where the hook line starts.
+            let next = match drawn.vertices.len() {
+                2 => drawn.hookline_start(hook).unwrap_or(second),
+                _ => second,
+            };
+            let kind = arrow_block.trim_start_matches('_').to_ascii_lowercase();
+            match kind.as_str() {
+                "" | "closedfilled" => {
+                    if let Some((solid, base)) =
+                        ex::closed_filled_arrowhead(&[tip, next], size, &drawn.common)
+                    {
+                        parts.push(solid);
+                        drawn.vertices[0] = base;
+                    }
+                }
+                "none" => {}
+                _ if (next - tip).length() >= size => {
+                    let ocs = Matrix3::arbitrary_axis(drawn.normal).transpose();
+                    let away = ocs * (tip - next);
+                    let mut insert = Insert::new(arrow_block.clone(), ocs * tip);
+                    insert.normal = drawn.normal;
+                    insert.rotation = away.y.atan2(away.x);
+                    insert.set_x_scale(size);
+                    insert.set_y_scale(size);
+                    insert.set_z_scale(size);
+                    insert.common = drawn.common.clone();
+                    insert.common.handle = Handle::NULL;
+                    parts.push(EntityType::Insert(insert));
+                    // An arrow block has its own stem back to one arrow from the
+                    // tip; a tick and the small marks have none.
+                    if !matches!(kind.as_str(), "oblique" | "archtick" | "integral" | "dotsmall" | "small") {
+                        drawn.vertices[0] = tip + (next - tip).normalize() * size;
+                    }
+                }
+                _ => {}
+            }
+        }
+        drawn.arrow_enabled = false;
+        parts.extend(ex::explode_leader_hooked(&drawn, hook));
+        parts
+    }
+
     /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
     /// with an insert for each arrowhead that is a block.
     fn multileader_parts(
@@ -3332,16 +3427,7 @@ impl Compiler<'_> {
             }
             EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
-            // BricsCAD: no hook line before the last vertex, a line on under the text.
-            EntityType::Leader(leader) if self.as_bricscad => {
-                EntityType::Leader(self.leader_as_drawn(leader)).explode()
-            }
-            // The hook line is one arrow of the leader's dimension style.
-            EntityType::Leader(leader) => {
-                use crate::entities::modification::explode as ex;
-                let style = self.doc.dim_styles.get(&leader.dimension_style);
-                ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, style))
-            }
+            EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
         };
         // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
