@@ -5882,7 +5882,23 @@ impl Compiler<'_> {
             return;
         }
         if self.image_frame_shows() {
-            self.draw_image_frame(image.corners(), entity, frame, transform, source.clone());
+            // Round the clip; inside out, round the picture and the hole.
+            let outlines = if !is_clipped(image) {
+                vec![image.corners().to_vec()]
+            } else {
+                let hole = clip_ring(&image.clip_boundary)
+                    .into_iter()
+                    .map(|pixel| pixel_place(image, pixel))
+                    .collect();
+                if image.clip_boundary.clip_mode == crate::entities::ClipMode::Inside {
+                    vec![image.corners().to_vec(), hole]
+                } else {
+                    vec![hole]
+                }
+            };
+            for outline in outlines {
+                self.draw_image_frame(&outline, entity, frame, transform, source.clone());
+            }
         }
         let path = self.image_file_path(image);
         let transparency = image
@@ -5919,7 +5935,7 @@ impl Compiler<'_> {
         source: EntityRef,
     ) {
         let corners = ole_corners(ole.upper_left_corner, ole.lower_right_corner);
-        self.draw_image_frame(corners, entity, frame, transform, source.clone());
+        self.draw_image_frame(&corners, entity, frame, transform, source.clone());
         let Some(presentation) = ole.presentation() else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Ole2Frame".to_string(),
@@ -6322,14 +6338,14 @@ impl Compiler<'_> {
 
     fn draw_image_frame(
         &mut self,
-        corners: [Vector3; 4],
+        outline: &[Vector3],
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
         source: EntityRef,
     ) {
-        let mut points = corners.to_vec();
-        points.push(corners[0]);
+        let mut points = outline.to_vec();
+        points.extend(outline.first().copied());
         self.emit_dedicated(&world(transform, points), entity, frame, source);
     }
 
@@ -6341,12 +6357,7 @@ impl Compiler<'_> {
         transform: &Transform,
         source: EntityRef,
     ) {
-        let clipped = image.clipping_enabled
-            && image
-                .flags
-                .contains(crate::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY)
-            && image.clip_boundary.vertices.len() >= 2;
-        let (triangles, uvs) = if clipped {
+        let (triangles, uvs) = if is_clipped(image) {
             clip_triangles(image)
         } else {
             quad_triangles(image.corners(), image.size.x as f32, image.size.y as f32)
@@ -7229,11 +7240,17 @@ fn quad_triangles(
     (triangles, uvs.to_vec())
 }
 
-/// The clip boundary is in the picture's pixels, counted from its top left with
-/// the first pixel's middle at 0: the whole picture is -0.5 to size - 0.5.
-fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
-    let boundary = &image.clip_boundary;
-    let polygon = if boundary.vertices.len() == 2 {
+fn is_clipped(image: &crate::entities::RasterImage) -> bool {
+    image.clipping_enabled
+        && image
+            .flags
+            .contains(crate::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY)
+        && image.clip_boundary.vertices.len() >= 2
+}
+
+/// The clip boundary's corners in order, two stored ones being a rectangle's.
+fn clip_ring(boundary: &crate::entities::ClipBoundary) -> Vec<Vector2> {
+    if boundary.vertices.len() == 2 {
         let min = boundary.vertices[0];
         let max = boundary.vertices[1];
         vec![
@@ -7244,14 +7261,27 @@ fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f
         ]
     } else {
         boundary.vertices.clone()
-    };
+    }
+}
+
+/// Where a point of the clip boundary lies. It is in the picture's pixels,
+/// counted from the top left with the first pixel's middle at 0: the whole
+/// picture is -0.5 to size - 0.5.
+fn pixel_place(image: &crate::entities::RasterImage, pixel: Vector2) -> Vector3 {
+    image.insertion_point
+        + image.u_vector * (pixel.x + 0.5)
+        + image.v_vector * (image.size.y - pixel.y - 0.5)
+}
+
+fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
+    let boundary = &image.clip_boundary;
+    let polygon = clip_ring(boundary);
     let map = |point: Vector2| {
-        let (across, down) = (point.x + 0.5, point.y + 0.5);
         (
-            image.insertion_point + image.u_vector * across + image.v_vector * (image.size.y - down),
+            pixel_place(image, point),
             [
-                (across / image.size.x.max(1.0)) as f32,
-                (down / image.size.y.max(1.0)) as f32,
+                ((point.x + 0.5) / image.size.x.max(1.0)) as f32,
+                ((point.y + 0.5) / image.size.y.max(1.0)) as f32,
             ],
         )
     };
