@@ -3126,6 +3126,9 @@ impl Compiler<'_> {
     ) -> Vec<EntityType> {
         use crate::entities::modification::explode as ex;
         let mut parts = entity.flatten();
+        if leader.content_type == crate::entities::LeaderContentType::Block {
+            parts.extend(self.multileader_block(leader));
+        }
         if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
             return parts;
         }
@@ -3157,6 +3160,51 @@ impl Compiler<'_> {
             parts.extend(extensions);
         }
         parts
+    }
+
+    /// The insert of a multileader's block content, placed as its context says
+    /// (an annotative scale has its own), with the attribute values the
+    /// multileader holds.
+    fn multileader_block(&self, leader: &crate::entities::MultiLeader) -> Option<EntityType> {
+        use crate::entities::Entity;
+        let context = &leader.context;
+        let handle = context.block_content_handle.or(leader.block_content_handle)?;
+        let record = self.doc.block_records.iter().find(|r| r.handle == handle)?;
+        // An insert keeps its point in its own plane.
+        let normal = context.block_content_normal;
+        let at = Matrix3::arbitrary_axis(normal).transpose() * context.block_content_location;
+        let mut insert = Insert::new(record.name.clone(), at);
+        insert.normal = normal;
+        insert.set_x_scale(context.block_content_scale.x);
+        insert.set_y_scale(context.block_content_scale.y);
+        insert.set_z_scale(context.block_content_scale.z);
+        insert.rotation = context.block_rotation;
+        insert.common = leader.common.clone();
+        insert.common.handle = Handle::NULL;
+        if context.block_content_color != Color::ByBlock {
+            insert.common.color = context.block_content_color;
+            insert.common.color_name = None;
+            insert.common.color_book_handle = None;
+        }
+        let place = Transform::from_translation(record.base_point * -1.0).then(&insert.get_transform());
+        for value in &leader.block_attributes {
+            let definition = value.attribute_definition_handle.and_then(|h| self.doc.get_entity(h));
+            let Some(EntityType::AttributeDefinition(definition)) = definition else {
+                continue;
+            };
+            let mut attribute =
+                crate::entities::AttributeEntity::from_definition(definition, Some(value.text.clone()));
+            // Layer 0 and ByBlock are the insert's, as for the rest of the block.
+            if attribute.common.layer == "0" {
+                attribute.common.layer.clone_from(&insert.common.layer);
+            }
+            if attribute.common.color == Color::ByBlock {
+                attribute.common.color = insert.common.color;
+            }
+            attribute.apply_transform(&place);
+            insert.attributes.push(attribute);
+        }
+        Some(EntityType::Insert(insert))
     }
 
     /// "Extend leader to text": the landing runs on past its own length to the
