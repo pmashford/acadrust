@@ -926,6 +926,7 @@ fn report_json_lists_skipped_and_fallback_entities() {
         insert_path: vec![Handle::new(0x2A)].into(),
     };
     let scene = Scene {
+        spans: Vec::new(),
         strokes: Vec::new(),
         fills: Vec::new(),
         glyphs: Vec::new(),
@@ -1002,6 +1003,7 @@ fn tiny_triangles_are_written_without_panicking() {
         order: 0,
     };
     let scene = Scene {
+        spans: Vec::new(),
         strokes: Vec::new(),
         fills: vec![fill],
         glyphs: Vec::new(),
@@ -1066,6 +1068,7 @@ fn solid_fill(triangles: Vec<Vector3>) -> acadrust::render::Fill {
 fn scene_of(fills: Vec<acadrust::render::Fill>) -> acadrust::render::Scene {
     use acadrust::render::{ResolvedVisualStyle, Scene};
     Scene {
+        spans: Vec::new(),
         strokes: Vec::new(),
         fills,
         glyphs: Vec::new(),

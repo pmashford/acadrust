@@ -88,11 +88,15 @@ fn layout(dxf_name: &str) -> &'static [&'static str] {
     // AcDbIndex: the time the index was last updated (Julian day, milliseconds).
     const SPATIAL_INDEX: &[&str] = &["updated_julian_day", "updated_milliseconds"];
     const VERSION: &[&str] = &["version"];
+    // The bytes of the stream follow the count.
+    const BYTE_STREAM: &[&str] = &["class_version", "byte_count"];
     match dxf_name {
         "VehicleTrackingPath" | "VehicleTrackingParkingRow" => VEHICLE_TRACKING_ARCHIVE,
         "VehicleTrackingJunction" => JUNCTION,
         "VehicleTrackingSettings" => SETTINGS,
         "SPATIAL_INDEX" => SPATIAL_INDEX,
+        "ACDBIDWSTREAM" => BYTE_STREAM,
+        "ACDBIDWVERSION" => VERSION,
         name if name.starts_with("DM") || name == "MAPRESOURCEMANAGEROBJECT" => VERSION,
         _ => &[],
     }
@@ -174,7 +178,7 @@ const TOKENS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 /// tests hold the search to. 0: BL 0 / 1: BL 1..255 / 2: BD 1.0 / 3: BL other /
 /// 4: BD other / 5: bit.
 #[cfg(test)]
-fn token(bits: &Bits, pos: usize, kind: u8) -> Option<(usize, FilerValue, f32)> {
+fn token(bits: &Bits<'_>, pos: usize, kind: u8) -> Option<(usize, FilerValue, f32)> {
     let mut c = Bits::new(bits.data, pos, bits.end);
     match kind {
         0 => (c.bits(2)? == 2).then_some((2, FilerValue::Long(0), 0.3)),
@@ -406,7 +410,7 @@ impl<'a> Search<'a> {
 /// stream, and the token that ends it in four bits. A multi-megabyte stream
 /// then costs half a byte per bit, where two full entries per bit made
 /// reading a large record's fields take half a minute in the application.
-fn tokenize(bits: &Bits) -> Vec<FilerValue> {
+fn tokenize(bits: &Bits<'_>) -> Vec<FilerValue> {
     let mut search = Search::new(bits.data, bits.pos, bits.left());
     search.advance();
     let mut out = Vec::new();
@@ -682,7 +686,7 @@ record_access!(
     dwg_source_version
 );
 record_access!(
-    crate::classes::arch::ArchEntityData,
+    crate::classes::ToolsetEntity,
     true,
     dxf_name,
     raw_dwg_data,
@@ -690,7 +694,7 @@ record_access!(
     dwg_source_version
 );
 record_access!(
-    crate::classes::arch::ArchObject,
+    crate::classes::ToolsetObject,
     false,
     dxf_name,
     raw_dwg_data,
@@ -700,10 +704,9 @@ record_access!(
 
 impl crate::objects::ObjectType {
     /// The class body's typed fields for an object the codec keeps as a raw
-    /// DWG record (an unknown class or an Arch object).
+    /// DWG record (an unknown class or a toolset object).
     pub fn filer_record(&self) -> Option<FilerRecord> {
         match self {
-            Self::Arch(object) => object.filer_record(),
             Self::Unknown {
                 type_name,
                 raw_dwg_data,
@@ -717,14 +720,13 @@ impl crate::objects::ObjectType {
                 (*raw_dwg_version)?,
                 false,
             ),
-            _ => None,
+            other => other.toolset_record()?.1.filer_record(),
         }
     }
 
     /// Write `record` as the class body of the object's raw DWG record.
     pub fn set_filer_record(&mut self, record: &FilerRecord) -> bool {
         match self {
-            Self::Arch(object) => object.set_filer_record(record),
             Self::Unknown {
                 raw_dwg_data,
                 raw_dwg_handle_bits,
@@ -743,7 +745,9 @@ impl crate::objects::ObjectType {
                 *raw_dwg_handle_bits = bits;
                 true
             }
-            _ => false,
+            other => other
+                .toolset_record_mut()
+                .is_some_and(|(_, object)| object.set_filer_record(record)),
         }
     }
 }
@@ -754,7 +758,7 @@ mod tests {
 
     /// The search as a table over every stream bit: the tokenization the
     /// streaming one in `tokenize` must reproduce exactly.
-    fn tokenize_by_table(bits: &Bits) -> Vec<FilerValue> {
+    fn tokenize_by_table(bits: &Bits<'_>) -> Vec<FilerValue> {
         let (start, n) = (bits.pos, bits.left());
         let mut cost = vec![f32::INFINITY; n + 1];
         let mut back = vec![(0u32, 0u8); n + 1];
@@ -845,7 +849,7 @@ mod tests {
         for seed in 1..=400 {
             let mut data = random_bytes(seed, (seed % 97) as usize + (seed % 7) as usize * 257);
             let chosen = (seed % 9 == 0).then(|| random_bytes(seed ^ 0x51, 23));
-            for other in chosen {
+            if let Some(other) = chosen {
                 data.extend_from_slice(&other);
             }
             for offset in [0, 1, 5, 7] {

@@ -1,5 +1,4 @@
 use super::*;
-use crate::types::Vector2;
 
 #[test]
 fn test_atomic_entities_return_empty() {
@@ -151,7 +150,7 @@ fn test_explode_polyline2d_sits_at_its_elevation() {
 fn test_explode_hatch_clockwise_elliptic_edge_uses_geometric_parameters() {
     let mut path = BoundaryPath::new();
     path.edges.push(BoundaryEdge::EllipticArc(
-        crate::entities::hatch::EllipticArcEdge {
+        EllipticArcEdge {
             center: Vector2::ZERO,
             major_axis_endpoint: Vector2::new(4.0, 0.0),
             minor_axis_ratio: 0.5,
@@ -561,7 +560,7 @@ fn test_explode_mtext_paragraphs_and_formatting() {
     // second line one line spacing (5/3 of the height) lower
     let y = |i: usize| match &parts[i] {
         EntityType::Text(t) => t.insertion_point.y,
-        _ => unreachable!(),
+        _ => panic!("every part is a text"),
     };
     assert!((y(0) - y(1) - 2.0 * 5.0 / 3.0).abs() < 1e-9);
 }
@@ -723,7 +722,7 @@ fn test_explode_dimension() {
 
 #[test]
 fn test_explode_region_preserves_acis_analytic_edges() {
-    let sat = crate::entities::acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
+    let sat = acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
     let region = Region::from_sat(&sat.to_sat_string());
     let parts = EntityType::Region(region).explode();
     let circles: Vec<_> = parts
@@ -807,7 +806,7 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
     dimension.base.text_middle_point = Vector3::new(5.0, 5.0, 0.0);
     dimension.base.style_name = "CUSTOM".to_owned();
 
-    let mut style = crate::tables::DimStyle::new("CUSTOM");
+    let mut style = DimStyle::new("CUSTOM");
     style.dimscale = 1.0;
     style.dimasz = 1.0;
     style.dimexo = 1.0;
@@ -842,8 +841,10 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
 
     let arrows = solids(&parts);
     assert_eq!(arrows.len(), 2);
-    let arrow_base = (arrows[0].second_corner + arrows[0].third_corner) * 0.5;
-    assert!((arrows[0].first_corner.distance(&arrow_base) - 1.0).abs() < 1e-12);
+    // The base corners first, the tip third and fourth, as ACAD lists them.
+    let arrow_base = (arrows[0].first_corner + arrows[0].second_corner) * 0.5;
+    assert_eq!(arrows[0].third_corner, arrows[0].fourth_corner);
+    assert!((arrows[0].third_corner.distance(&arrow_base) - 1.0).abs() < 1e-12);
     let text = parts
         .iter()
         .find_map(|part| match part {
@@ -862,7 +863,7 @@ fn test_explode_dimension_dimstyle_suppression_and_text_blank() {
     dimension.definition_point = Vector3::new(0.0, 5.0, 0.0);
     dimension.base.text_middle_point = Vector3::new(5.0, 5.0, 0.0);
     dimension.base.set_text_override(Some(" ".to_owned()));
-    let mut style = crate::tables::DimStyle::new("CUSTOM");
+    let mut style = DimStyle::new("CUSTOM");
     style.dimse1 = true;
     style.dimse2 = true;
     style.dimsd1 = true;
@@ -878,7 +879,7 @@ fn test_explode_dimension_dimstyle_suppression_and_text_blank() {
 #[test]
 fn test_document_explode_dimension_resolves_named_dimstyle() {
     let mut document = crate::document::CadDocument::new();
-    let mut style = crate::tables::DimStyle::new("DOC_STYLE");
+    let mut style = DimStyle::new("DOC_STYLE");
     style.dimtxt = 4.0;
     style.dimdec = 0;
     style.dimlfac = 3.0;
@@ -960,7 +961,7 @@ fn test_explode_polyface_low_vertex_faces() {
 
 #[test]
 fn test_explode_box_solid_into_planar_regions() {
-    let sat = crate::entities::acis::primitives::build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0);
+    let sat = acis::primitives::build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0);
     let solid = Solid3D::from_sat(&sat.to_sat_string());
     let parts = EntityType::Solid3D(solid).explode();
     assert_eq!(parts.len(), 6);
@@ -971,7 +972,7 @@ fn test_explode_box_solid_into_planar_regions() {
 
 #[test]
 fn test_explode_curved_cylinder_into_surface_and_planar_regions() {
-    let sat = crate::entities::acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
+    let sat = acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
     let solid = Solid3D::from_sat(&sat.to_sat_string());
     let parts = EntityType::Solid3D(solid).explode();
     assert_eq!(
@@ -1096,7 +1097,7 @@ fn test_document_explode_dimension_resolves_dimstyle() {
     use crate::document::CadDocument;
 
     let mut document = CadDocument::new();
-    let mut style = crate::tables::DimStyle::new("CUSTOM");
+    let mut style = DimStyle::new("CUSTOM");
     style.dimlfac = 2.0;
     style.dimdec = 1;
     style.dimtxt = 3.0;
@@ -1120,143 +1121,4 @@ fn test_document_explode_dimension_resolves_dimstyle() {
         .expect("dimension MTEXT");
     assert_eq!(text.value, "\\A1;20.0 mm");
     assert!((text.height - 3.0).abs() < 1e-12);
-}
-
-#[cfg(test)]
-mod dimension_figures {
-    use crate::entities::*;
-    use crate::tables::DimStyle;
-    use crate::types::Vector3;
-    use crate::xdata::{ExtendedDataRecord, XDataValue};
-
-    fn said(dim: &Dimension, style: &DimStyle) -> String {
-        let parts = super::super::explode_dimension_with_style(dim, Some(style));
-        let text = parts.into_iter().find_map(|part| match part {
-            EntityType::MText(m) => Some(m.value),
-            _ => None,
-        });
-        let text = text.unwrap_or_default();
-        text.strip_prefix("\\A1;").unwrap_or(&text).to_owned()
-    }
-
-    fn linear(length: f64, text: Option<&str>) -> Dimension {
-        let mut d = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(length, 0.0, 0.0));
-        d.base.set_text_override(text.map(str::to_owned));
-        Dimension::Linear(d)
-    }
-
-    fn style(dimzin: i16) -> DimStyle {
-        let mut style = DimStyle::standard();
-        style.dimdec = 2;
-        style.dimzin = dimzin;
-        style
-    }
-
-    #[test]
-    fn dimzin_suppresses_decimal_zeros_by_bits_4_and_8() {
-        assert_eq!(said(&linear(12.5, None), &style(0)), "12.50");
-        assert_eq!(said(&linear(12.5, None), &style(8)), "12.5");
-        assert_eq!(said(&linear(0.75, None), &style(4)), ".75");
-        assert_eq!(said(&linear(0.5, None), &style(12)), ".5");
-        assert_eq!(said(&linear(0.5, None), &style(1)), "0.50");
-        assert_eq!(said(&linear(0.5, None), &style(2)), "0.50");
-    }
-
-    #[test]
-    fn dimpost_is_an_override_a_dimension_can_carry() {
-        for (post, text, want) in [("<> m", None, "12.50 m"), ("c. <>", None, "c. 12.50"), ("m", None, "12.50m"), ("<> m", Some("<> MIN"), "12.50 m MIN")] {
-            let mut dim = linear(12.5, text);
-            let mut record = ExtendedDataRecord::new("ACAD");
-            record.add_value(XDataValue::String("DSTYLE".into()));
-            record.add_value(XDataValue::ControlString("{".into()));
-            record.add_value(XDataValue::Integer16(3));
-            record.add_value(XDataValue::String(post.into()));
-            record.add_value(XDataValue::ControlString("}".into()));
-            dim.base_mut().common.extended_data.add_record(record);
-            assert_eq!(said(&dim, &style(0)), want);
-        }
-    }
-
-    #[test]
-    fn capital_x_starts_the_line_below_the_dimension_line() {
-        assert_eq!(said(&linear(12.5, Some("<>\\XBELOW")), &style(0)), "12.50\\PBELOW");
-    }
-
-    #[test]
-    fn radius_diameter_and_angle_carry_their_signs() {
-        let radius = Dimension::Radius(DimensionRadius::new(Vector3::ZERO, Vector3::new(5.0, 0.0, 0.0)));
-        assert_eq!(said(&radius, &style(0)), "R5.00");
-        let mut prefixed = style(0);
-        prefixed.dimpost = "RAD <>".into();
-        assert_eq!(said(&radius, &prefixed), "RAD 5.00");
-        let diameter = Dimension::Diameter(DimensionDiameter::new(Vector3::new(-5.0, 0.0, 0.0), Vector3::new(5.0, 0.0, 0.0)));
-        assert_eq!(said(&diameter, &style(0)), "\u{d8}10.00");
-        let mut angle = DimensionAngular3Pt::new(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0), Vector3::new(0.0, 10.0, 0.0));
-        angle.definition_point = Vector3::new(5.0, 5.0, 0.0);
-        let mut metres = style(0);
-        metres.dimpost = "<> m".into();
-        assert_eq!(said(&Dimension::Angular3Pt(angle), &metres), "90\u{b0}");
-    }
-}
-
-#[cfg(test)]
-mod dimension_text_placement {
-    use crate::entities::*;
-    use crate::tables::DimStyle;
-    use crate::types::Vector3;
-
-    fn text_at(to: Vector3, rotation: f64, dimtad: i16) -> MText {
-        let mut d = DimensionLinear::rotated(Vector3::ZERO, to, rotation);
-        d.definition_point = to;
-        let mut style = DimStyle::standard();
-        style.dimtad = dimtad;
-        style.dimtih = false;
-        style.dimtxt = 2.0;
-        style.dimgap = 0.5;
-        style.dimscale = 1.0;
-        super::super::explode_dimension_with_style(&Dimension::Linear(d), Some(&style))
-            .into_iter()
-            .find_map(|part| match part {
-                EntityType::MText(m) => Some(*m),
-                _ => None,
-            })
-            .expect("dimension text")
-    }
-
-    #[test]
-    fn dimtad_puts_unplaced_text_above_the_line() {
-        let above = text_at(Vector3::new(20.0, 0.0, 0.0), 0.0, 1);
-        assert!((above.insertion_point.y - 1.5).abs() < 1e-9, "{}", above.insertion_point.y);
-        let on = text_at(Vector3::new(20.0, 0.0, 0.0), 0.0, 0);
-        assert!(on.insertion_point.y.abs() < 1e-9);
-    }
-
-    #[test]
-    fn the_line_is_unbroken_between_the_two_halves_of_an_x_split() {
-        let mut d = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(25.0, 0.0, 0.0));
-        d.definition_point = Vector3::new(25.0, 5.0, 0.0);
-        d.base.set_text_override(Some("ABOVE\\XBELOW".into()));
-        let mut style = DimStyle::standard();
-        style.dimgap = 0.5;
-        style.dimscale = 1.0;
-        let parts = super::super::explode_dimension_with_style(&Dimension::Linear(d), Some(&style));
-        let on_line: Vec<_> = parts
-            .iter()
-            .filter_map(|part| match part {
-                EntityType::Line(l) if (l.start.y - 5.0).abs() < 1e-9 && (l.end.y - 5.0).abs() < 1e-9 => Some((l.start.x, l.end.x)),
-                _ => None,
-            })
-            .collect();
-        for pair in on_line.windows(2) {
-            assert!((pair[0].1 - pair[1].0).abs() < 1e-9, "{on_line:?}");
-        }
-        assert!(!on_line.is_empty());
-    }
-
-    #[test]
-    fn a_vertical_dimension_reads_upwards_with_its_text_on_the_left() {
-        let text = text_at(Vector3::new(0.0, 20.0, 0.0), std::f64::consts::FRAC_PI_2, 1);
-        assert!((text.insertion_point.x + 1.5).abs() < 1e-9, "{}", text.insertion_point.x);
-        assert!((text.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
-    }
 }

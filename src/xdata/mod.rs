@@ -39,6 +39,24 @@ pub enum XDataValue {
     Integer32(i32),
 }
 
+/// An object whose record changed with a later version says in an older file
+/// that it is in the older form, by a label and its value in its ACAD data:
+/// without them AutoCAD refuses the drawing. They update the pair already
+/// there, or go in as one unit ahead of the object's own values. In the newer
+/// form the pair is taken out, as AutoCAD does.
+pub(crate) fn mark_object_version(values: &mut Vec<XDataValue>, older: bool) {
+    let label = XDataValue::String("AcDbSavedByObjectVersion".to_string());
+    let pair = values.windows(2).position(|pair| {
+        pair[0] == label && matches!(pair[1], XDataValue::Integer16(_))
+    });
+    match (pair, older) {
+        (Some(index), true) => values[index + 1] = XDataValue::Integer16(0),
+        (Some(index), false) => drop(values.drain(index..index + 2)),
+        (None, true) => drop(values.splice(0..0, [label, XDataValue::Integer16(0)])),
+        (None, false) => {}
+    }
+}
+
 /// Extended data record for a single application
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -87,6 +105,13 @@ pub struct ExtendedData {
     pub raw_dwg_eed: Vec<(u64, Vec<u8>)>,
 }
 
+/// Registered application names are case-insensitive, as APPID table names are: a
+/// drawing that passed through R14 spells `AcDbBlockRepETag` as `ACDBBLOCKREPETAG`.
+fn same_application(a: &str, b: &str) -> bool {
+    use crate::tables::upper_case;
+    a == b || a.chars().map(upper_case).eq(b.chars().map(upper_case))
+}
+
 impl ExtendedData {
     /// Create a new extended data collection
     pub fn new() -> Self {
@@ -114,7 +139,9 @@ impl ExtendedData {
         if let Some(existing) = self
             .records
             .iter_mut()
-            .find(|existing| existing.application_name == record.application_name)
+            .find(|existing| {
+                same_application(&existing.application_name, &record.application_name)
+            })
         {
             *existing = record;
         } else {
@@ -187,7 +214,7 @@ impl ExtendedData {
         let index = self
             .records
             .iter()
-            .position(|record| record.application_name == application_name)?;
+            .position(|record| same_application(&record.application_name, application_name))?;
         Some(self.records.remove(index))
     }
 
@@ -204,7 +231,7 @@ impl ExtendedData {
     pub fn get_record(&self, application_name: &str) -> Option<&ExtendedDataRecord> {
         self.records
             .iter()
-            .find(|r| r.application_name == application_name)
+            .find(|r| same_application(&r.application_name, application_name))
     }
 
     /// Get the number of records
@@ -402,5 +429,19 @@ mod tests {
         added.add_record(ExtendedDataRecord::new("APP3"));
         assert_eq!(added.len(), 3);
         assert!(added.records.capacity() >= 3);
+    }
+
+    #[test]
+    fn records_are_found_whatever_the_case_of_their_application_name() {
+        let mut data = ExtendedData::new();
+        let mut record = ExtendedDataRecord::new("ACDBBLOCKREPETAG");
+        record.add_value(XDataValue::Integer16(1));
+        data.add_record(record);
+
+        assert!(data.get_record("AcDbBlockRepETag").is_some());
+        data.upsert_record(ExtendedDataRecord::new("AcDbBlockRepETag"));
+        assert_eq!(data.len(), 1);
+        assert!(data.remove_record("acdbblockrepetag").is_some());
+        assert!(data.is_empty());
     }
 }

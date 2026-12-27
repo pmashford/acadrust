@@ -195,10 +195,14 @@ impl Insert {
     // ── Queries ─────────────────────────────────────────────────
 
     /// True when the insert has attribute entities attached.
-    ///
-    /// Corresponds to DXF group code 66.
     pub fn has_attributes(&self) -> bool {
         !self.attributes.is_empty()
+    }
+
+    /// DXF group 66 and the DWG sequence flag also cover an explicitly
+    /// terminated sequence whose last attribute has been removed.
+    pub(crate) fn has_attribute_sequence(&self) -> bool {
+        self.has_attributes() || self.seqend_handle.is_some_and(|h| !h.is_null())
     }
 
     /// Check if this is an array insert (MINSERT)
@@ -449,6 +453,13 @@ impl Insert {
             EntityType::Surface(surface) => surface.history_handle = None,
             // A heavy polyline's VERTEX and SEQEND records belong to the source;
             // the copy's are allocated when written.
+            EntityType::PolygonMesh(mesh) => {
+                for vertex in &mut mesh.vertices {
+                    vertex.common.handle = Handle::NULL;
+                    vertex.common.owner_handle = Handle::NULL;
+                }
+                mesh.seqend_handle = None;
+            }
             EntityType::Polyline2D(polyline) => {
                 for vertex in &mut polyline.vertices {
                     vertex.handle = Handle::NULL;
@@ -456,6 +467,7 @@ impl Insert {
                 polyline.seqend_handle = None;
             }
             EntityType::Polyline3D(polyline) => {
+                polyline.seqend_handle = None;
                 for vertex in &mut polyline.vertices {
                     vertex.handle = Handle::NULL;
                 }
@@ -741,7 +753,6 @@ impl Insert {
             || br.flags.is_xref
             || br.flags.is_xref_overlay
             || br.flags.is_external
-            || !br.xref_path.is_empty()
         {
             return None;
         }
@@ -789,11 +800,11 @@ impl Insert {
 }
 
 impl Entity for Insert {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 
@@ -994,7 +1005,7 @@ mod tests {
         let mut insert = Insert::new("TestBlock", Vector3::ZERO);
         insert
             .attributes
-            .push(crate::entities::AttributeEntity::new(
+            .push(AttributeEntity::new(
                 "TAG".into(),
                 "instance value".into(),
             ));
@@ -1051,7 +1062,7 @@ mod tests {
             assert_eq!(actual.default_value, "Default");
         }
         let EntityType::AttributeDefinition(unchanged) = &input[0] else {
-            unreachable!()
+            panic!("expected EntityType::AttributeDefinition")
         };
         assert_eq!(unchanged.insertion_point, definition.insertion_point);
         assert_eq!(unchanged.height, definition.height);
@@ -1106,6 +1117,15 @@ mod tests {
             actual.insertion_point,
             Vector3::new(184.0, 44.0, 0.0)
         ));
+        // A local block may carry a path (its own name, in drawings other
+        // programs wrote). Only the flags make it an external reference.
+        document.block_records.get_mut("B").unwrap().xref_path = "B".into();
+        assert_eq!(insert.explode_from_document(&document).len(), 1);
+        assert_eq!(document.explode_insert_with_context(&insert).len(), 1);
+        document.block_records.get_mut("B").unwrap().flags.is_xref = true;
+        assert!(insert.explode_from_document(&document).is_empty());
+        assert!(document.explode_insert_with_context(&insert).is_empty());
+        document.block_records.get_mut("B").unwrap().flags.is_xref = false;
         document.block_records.get_mut("B").unwrap().explodable = false;
         assert!(insert.explode_from_document(&document).is_empty());
         assert!(Insert::new("missing", Vector3::ZERO)

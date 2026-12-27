@@ -12,10 +12,19 @@ use crate::objects::{
     DetailViewStyle as ClassDetailViewStyle, SectionViewStyle as ClassSectionViewStyle,
 };
 use crate::tables::layer::LAYER_DESCRIPTION_APP;
-use crate::tables::linetype::LineTypeElement;
 use crate::tables::*;
 use crate::types::*;
 use crate::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
+
+/// A SPATIAL_FILTER record as DXF has it: the filter, and what its own type
+/// has no field for.
+struct SpatialFilterRecord {
+    filter: SpatialFilter,
+    /// The `{ACAD_REACTORS` group.
+    reactors: Vec<Handle>,
+    /// The `{ACAD_XDICTIONARY` group.
+    xdictionary: Option<Handle>,
+}
 
 /// Build a [`Matrix4`] from the 12 group-40 doubles of a `SPATIAL_FILTER`
 /// transform. The implied bottom row is `[0, 0, 0, 1]`.
@@ -45,15 +54,14 @@ fn parse_dxf_handle(value: &str) -> Handle {
         .unwrap_or(Handle::NULL)
 }
 
-/// Split a proxy binary into (data, string stream). A non-empty R2007+ string
-/// stream (96/162) is stored after the main data; empty in every drawing seen.
+/// Recover the trailing string stream from older acadrust output.
 fn split_proxy_text_data(binary: &[u8], text_data_bits: u32) -> (&[u8], &[u8]) {
     let text_len = (text_data_bits as usize).div_ceil(8).min(binary.len());
     binary.split_at(binary.len() - text_len)
 }
 
 /// The (data, string stream) of a binary proxy: the string stream's own
-/// `311` chunks when the record has them (AutoCAD from R2010), otherwise
+/// `311` chunks when the record has them (R2007 and later), otherwise
 /// the tail of the data, where earlier acadrust versions wrote it.
 fn proxy_streams<'b>(
     data: &'b [u8],
@@ -452,6 +460,8 @@ fn is_dynamic_block_object_name(name: &str) -> bool {
             | "ACSH_REVOLVE_CLASS"
             | "ACSH_SPHERE_CLASS"
             | "ACSH_SWEEP_CLASS"
+            | "ACSH_SUBENT_COLOR_CLASS"
+            | "ACSH_SUBENT_MATERIAL_CLASS"
             | "ACSH_TORUS_CLASS"
             | "ACSH_WEDGE_CLASS"
             | "ACDB_BLOCKREPRESENTATION_DATA"
@@ -505,6 +515,7 @@ fn is_class_object_name(name: &str) -> bool {
         name,
         "SPATIAL_INDEX"
             | "LAYERFILTER"
+            | "VLO-VL"
             | "PARTIAL_VIEWING_INDEX"
             | "VBA_PROJECT"
             | "SECTION_MANAGER"
@@ -749,17 +760,12 @@ impl ClassDxfFields {
 fn class_dxf_render_settings(
     fields: &mut ClassDxfFields,
     has_predefined_in_base: bool,
-    version: DxfVersion,
 ) -> RenderSettings {
     let section = "AcDbRenderSettings";
-    // Same class-version normalisation as the DWG reader.
+    // Same class-version handling as the DWG reader: stored as is.
     let stored_version = fields.i32(section, 90);
     RenderSettings {
-        class_version: if has_predefined_in_base && version >= DxfVersion::AC1027 {
-            stored_version - 1
-        } else {
-            stored_version
-        },
+        class_version: stored_version,
         name: fields.string(section, 1),
         fog_enabled: fields.bool(section, 290),
         fog_background_enabled: fields.bool(section, 290),
@@ -797,7 +803,7 @@ fn class_dxf_point_cloud_ramps(
         let mut colors = Vec::new();
         for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
             let color = fields.i32(section, 91);
-            colors.push(crate::objects::PointCloudRampColor {
+            colors.push(PointCloudRampColor {
                 color,
                 visible: fields.bool(section, 290),
             });
@@ -812,7 +818,7 @@ fn class_dxf_point_cloud_ramps(
     result
 }
 
-fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> crate::objects::HatchScaleContext {
+fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> HatchScaleContext {
     let section = "AcDbHatchObjectContextData";
     let mut pattern_lines = Vec::new();
     for _ in 0..fields.i32(section, 78).max(0).min(10_000) {
@@ -823,7 +829,7 @@ fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> crate::objects:
         for _ in 0..fields.i32(section, 79).max(0).min(10_000) {
             dash_lengths.push(fields.f64(section, 49));
         }
-        pattern_lines.push(crate::entities::HatchPatternLine {
+        pattern_lines.push(HatchPatternLine {
             angle,
             base_point,
             offset,
@@ -836,14 +842,14 @@ fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> crate::objects:
     for _ in 0..fields.i32(section, 90).max(0).min(100_000) {
         let loop_type = fields.i32(section, 90);
         let supports_context = fields.bool(section, 290);
-        loops.push(crate::objects::HatchLoopContext {
+        loops.push(HatchLoopContext {
             loop_type,
             supports_context,
             boundary: (!supports_context)
                 .then(|| class_dxf_hatch_context_boundary(fields, loop_type)),
         });
     }
-    crate::objects::HatchScaleContext {
+    HatchScaleContext {
         pattern_lines,
         pattern_scale,
         pattern_base,
@@ -854,7 +860,7 @@ fn class_dxf_hatch_scale_context(fields: &mut ClassDxfFields) -> crate::objects:
 fn class_dxf_hatch_context_boundary(
     fields: &mut ClassDxfFields,
     loop_type: i32,
-) -> crate::entities::BoundaryPath {
+) -> BoundaryPath {
     use crate::entities::hatch::*;
 
     let section = "AcDbHatchObjectContextData";
@@ -870,7 +876,7 @@ fn class_dxf_hatch_context_boundary(
             } else {
                 0.0
             };
-            vertices.push(crate::types::Vector3::new(point.x, point.y, bulge));
+            vertices.push(Vector3::new(point.x, point.y, bulge));
         }
         path.add_edge(BoundaryEdge::Polyline(PolylineEdge {
             vertices,
@@ -921,7 +927,7 @@ fn class_dxf_hatch_context_boundary(
                 let control_points = (0..control_count)
                     .map(|_| {
                         let point = fields.point2(section, 10);
-                        crate::types::Vector3::new(
+                        Vector3::new(
                             point.x,
                             point.y,
                             if rational {
@@ -973,6 +979,8 @@ fn dynamic_block_cpp_name(name: &str) -> &'static str {
         "ACSH_REVOLVE_CLASS" => "AcDbShRevolve",
         "ACSH_SPHERE_CLASS" => "AcDbShSphere",
         "ACSH_SWEEP_CLASS" => "AcDbShSweep",
+        "ACSH_SUBENT_COLOR_CLASS" => "AcDbShSubentColor",
+        "ACSH_SUBENT_MATERIAL_CLASS" => "AcDbShSubentMaterial",
         "ACSH_TORUS_CLASS" => "AcDbShTorus",
         "ACSH_WEDGE_CLASS" => "AcDbShWedge",
         "ACDB_BLOCKREPRESENTATION_DATA" => "AcDbBlockRepresentationData",
@@ -1369,6 +1377,16 @@ fn dynamic_dxf_value_set(
     }
 }
 
+/// The value set of a constraint parameter. Older output of this crate has it
+/// in groups 128 to 131, which are read as well.
+fn dynamic_dxf_constraint_value_set(
+    fields: &DynamicDxfFields,
+    section: &str,
+) -> BlockParameterValueSet {
+    let older = !fields.values(section, 128).is_empty();
+    dynamic_dxf_value_set(fields, section, 96, if older { 128 } else { 141 }, 307)
+}
+
 fn dynamic_dxf_constraint(fields: &DynamicDxfFields) -> BlockConstraintParameter {
     BlockConstraintParameter {
         parameter: dynamic_dxf_two_point(fields),
@@ -1383,7 +1401,7 @@ fn dynamic_dxf_linear_constraint(fields: &DynamicDxfFields) -> BlockLinearConstr
         expression_name: fields.text(section, 305),
         expression_description: fields.text(section, 306),
         value: fields.f64(section, 140),
-        value_set: dynamic_dxf_value_set(fields, section, 96, 128, 307),
+        value_set: dynamic_dxf_constraint_value_set(fields, section),
     }
 }
 
@@ -1416,11 +1434,27 @@ fn dynamic_dxf_history_base(fields: &DynamicDxfFields) -> SolidHistoryNodeBase {
         eval: dynamic_dxf_eval(fields),
         major: fields.i32(section, 90),
         minor: fields.i32(section, 91),
-        transform: crate::entities::surface::transpose_matrix(transform),
+        transform: surface::transpose_matrix(transform),
         color,
         step_id: fields.i32(section, 92),
         material: fields.handle(section, 347),
     }
+}
+
+/// Append a group 1 (new line) or 3 (continuation) of encrypted SAT text.
+fn push_sat_group(sat: &mut String, code: i32, value: &str) {
+    if code == 1 && !sat.is_empty() {
+        sat.push('\n');
+    }
+    sat.push_str(value);
+}
+
+/// A history profile written as a modeler body (SAT text), if there is any.
+fn sat_history_profile(type_code: i32, sat: &str) -> Option<EmbeddedEntity> {
+    (!sat.is_empty()).then(|| EmbeddedEntity::Body {
+        type_code,
+        acis_data: AcisData::from_sat(&AcisData::decode_sat_binary(sat)),
+    })
 }
 
 fn dynamic_dxf_history_sweep(
@@ -1445,7 +1479,7 @@ fn dynamic_dxf_history_sweep(
     // Group 90 is reused for the operation version and both embedded body
     // sizes. Keep the profile/path boundaries explicit, including absent
     // entities, and accept the padded integer text emitted by DXF writers.
-    // A polyline the modeler keeps as a wire body writes its SAT version
+    // A polyline or region the modeler keeps as a body writes its SAT version
     // (group 70) and encrypted SAT text (groups 1/3) instead, as in surface
     // records; group 70 after group 290 is the alignment option.
     let mut bodies = [(0, 0usize, Vec::new()), (0, 0usize, Vec::new())];
@@ -1465,10 +1499,7 @@ fn dynamic_dxf_history_sweep(
             70 if options_started => align_option = value.trim().parse().unwrap_or(0),
             1 | 3 => {
                 if let Some(index) = current_body {
-                    if *code == 1 && !sats[index].is_empty() {
-                        sats[index].push('\n');
-                    }
-                    sats[index].push_str(value);
+                    push_sat_group(&mut sats[index], *code, value);
                 }
             }
             90 => {
@@ -1490,11 +1521,9 @@ fn dynamic_dxf_history_sweep(
         .unwrap_or(crate::io::dwg::DwgVersion::AC24);
     let [sweep_entity, path_entity] = [0, 1].map(|index| {
         let (type_code, bits, bytes) = std::mem::take(&mut bodies[index]);
-        if crate::io::dwg::embedded_entity::is_body_profile(type_code) {
-            return (!sats[index].is_empty()).then(|| crate::entities::EmbeddedEntity::Body {
-                type_code,
-                acis_data: AcisData::from_sat(&AcisData::decode_sat_binary(&sats[index])),
-            });
+        let body = sat_history_profile(type_code, &sats[index]);
+        if body.is_some() || crate::io::dwg::embedded_entity::is_body_profile(type_code) {
+            return body;
         }
         crate::io::dwg::embedded_entity::decode_embedded_entity(
             type_code,
@@ -1517,8 +1546,8 @@ fn dynamic_dxf_history_sweep(
         twist_angle: fields.f64(section, 45),
         scale_factor: fields.f64(section, 48),
         align_angle: fields.f64(section, 49),
-        sweep_entity_transform: crate::entities::surface::transpose_matrix(sweep_entity_transform),
-        path_entity_transform: crate::entities::surface::transpose_matrix(path_entity_transform),
+        sweep_entity_transform: surface::transpose_matrix(sweep_entity_transform),
+        path_entity_transform: surface::transpose_matrix(path_entity_transform),
         align_option: align_option.clamp(0, 255) as u8,
         miter_option: fields.i16(section, 71).clamp(0, 255) as u8,
         has_align_start: fields.bool(section, 290),
@@ -1700,6 +1729,7 @@ impl<'a> SectionReader<'a> {
                         "$SNAPUNIT" => state.snap_spacing = Vector2::new(point.x, point.y),
                         "$GRIDUNIT" => state.grid_spacing = Vector2::new(point.x, point.y),
                         "$AXISUNIT" => state.axis_spacing = Vector2::new(point.x, point.y),
+                        #[expect(clippy::unreachable, reason = "the outer arm matched only these names")]
                         _ => unreachable!(),
                     }
                 }
@@ -1723,6 +1753,7 @@ impl<'a> SectionReader<'a> {
                                 state.unit_mode = value;
                                 hdr.unit_mode = value;
                             }
+                            #[expect(clippy::unreachable, reason = "the outer arm matched only these names")]
                             _ => unreachable!(),
                         }
                     }
@@ -1736,6 +1767,7 @@ impl<'a> SectionReader<'a> {
                             "$SNAPANG" => state.snap_angle = value.to_radians(),
                             "$FRONTZ" => state.front_clip = value,
                             "$BACKZ" => state.back_clip = value,
+                            #[expect(clippy::unreachable, reason = "the outer arm matched only these names")]
                             _ => unreachable!(),
                         }
                     }
@@ -3661,9 +3693,6 @@ impl<'a> SectionReader<'a> {
 
     /// Read a single BLOCK...ENDBLK definition
     fn read_block(&mut self, document: &mut CadDocument) -> Result<bool> {
-        use crate::entities::Block;
-        use crate::types::Vector3;
-
         let mut block_name = String::new();
         let mut alternate_block_name = String::new();
         let mut base_point = Vector3::new(0.0, 0.0, 0.0);
@@ -3673,6 +3702,7 @@ impl<'a> SectionReader<'a> {
         // BLOCK entity code 70 = the authoritative block-type flags
         // (1=anonymous, 2=has-attributes, 4=xref, 8=xref-overlay).
         let mut block_flags: i16 = 0;
+        let mut xref_unloaded = false;
 
         let mut point_reader = PointReader::new();
 
@@ -3715,6 +3745,9 @@ impl<'a> SectionReader<'a> {
                         block_flags = v;
                     }
                 }
+                // Bit 0 of BLOCK group 71 marks an unloaded xref. Group
+                // 70 may follow it, so check the block type at ENDBLK.
+                71 => xref_unloaded = pair.as_i16().is_some_and(|v| v & 1 != 0),
                 _ => {}
             }
         }
@@ -3802,8 +3835,11 @@ impl<'a> SectionReader<'a> {
                             // code 70 (the BLOCK_RECORD's code 70 is units).
                             block_record.flags.anonymous = (block_flags & 1) != 0;
                             block_record.flags.has_attributes = (block_flags & 2) != 0;
-                            block_record.flags.is_xref = (block_flags & 4) != 0;
+                            // Older files may set only bit 8 for an overlay.
+                            block_record.flags.is_xref = (block_flags & (4 | 8)) != 0;
                             block_record.flags.is_xref_overlay = (block_flags & 8) != 0;
+                            block_record.flags.is_xref_unloaded =
+                                block_record.flags.is_xref && xref_unloaded;
                             // The BLOCKS section is authoritative for marker
                             // identities. Keep missing source handles null so
                             // the post-read pass can assign fresh handles after
@@ -4067,7 +4103,8 @@ impl<'a> SectionReader<'a> {
                         self.skip_entity()?;
                     }
                     _ => {
-                        block_entities.push(self.read_custom_entity(&pair.value_string)?);
+                        let class = dxf_toolset_class(&document.classes, &pair.value_string);
+                        block_entities.push(self.read_custom_entity(&pair.value_string, class)?);
                     }
                 }
             }
@@ -4078,8 +4115,6 @@ impl<'a> SectionReader<'a> {
 
     /// Read ENDBLK entity
     fn read_block_end(&mut self) -> Result<BlockEnd> {
-        use crate::entities::BlockEnd;
-
         let mut block_end = BlockEnd::new();
         let mut layer = String::from("0");
         let mut handle = Handle::NULL;
@@ -4392,7 +4427,8 @@ impl<'a> SectionReader<'a> {
                             self.skip_entity()?;
                         }
                         _ => {
-                            if !crate::classes::arch::is_architecture_name(&entity_type) {
+                            let class = dxf_toolset_class(&document.classes, &entity_type);
+                            if class.is_none() {
                                 document.notifications.notify(
                                     crate::notification::NotificationType::NotImplemented,
                                     format!(
@@ -4401,7 +4437,7 @@ impl<'a> SectionReader<'a> {
                                     ),
                                 );
                             }
-                            document.push_entity(self.read_custom_entity(&entity_type)?);
+                            document.push_entity(self.read_custom_entity(&entity_type, class)?);
                         }
                     }
                     Ok(())
@@ -4563,6 +4599,37 @@ impl<'a> SectionReader<'a> {
                     }),
                 ))
             }
+            "ACSH_SUBENT_COLOR_CLASS" => {
+                let section = "AcDbShSubentColor";
+                let color = match true_color_bits(&fields.text(section, 421)) {
+                    Some(bits) => Color::from_true_color_value(bits),
+                    None => Color::from_index(fields.i16(section, 63)),
+                };
+                DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::SubentColor(Box::new(
+                    SolidHistorySubentColor {
+                        base: dynamic_dxf_history_base(&fields),
+                        operation_major: fields.i32(section, 90),
+                        operation_minor: fields.i32(section, 91),
+                        ordinal: fields.i32(section, 92),
+                        operand: fields.i32(section, 93),
+                        enabled: fields.i32(section, 290) != 0,
+                        color,
+                    },
+                )))
+            }
+            "ACSH_SUBENT_MATERIAL_CLASS" => {
+                let section = "AcDbShSubentMaterial";
+                DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::SubentMaterial(
+                    Box::new(SolidHistorySubentMaterial {
+                        base: dynamic_dxf_history_base(&fields),
+                        operation_major: fields.i32(section, 90),
+                        operation_minor: fields.i32(section, 91),
+                        ordinal: fields.i32(section, 92),
+                        operand: fields.i32(section, 93),
+                        material: fields.handle(section, 347),
+                    }),
+                ))
+            }
             "ACSH_BOOLEAN_CLASS" => {
                 let section = "AcDbShBoolean";
                 DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Boolean(
@@ -4669,12 +4736,14 @@ impl<'a> SectionReader<'a> {
                 // Each body is its type (93 section, 96 guide, 98 path), its
                 // bit size (94/97/99) and its own 310 chunks. The chunks may
                 // carry a trailing byte beyond the bit size, so bodies cannot
-                // be cut out of the concatenated binary data.
-                let mut bodies: Vec<(i32, i32, usize, Vec<u8>)> = Vec::new();
+                // be cut out of the concatenated binary data. A modeler body
+                // has its SAT version (70) and text (1/3) instead.
+                let mut bodies: Vec<(i32, i32, usize, Vec<u8>, String)> = Vec::new();
                 for (code, value) in fields.sections.get(section).into_iter().flatten() {
                     match *code {
                         93 | 96 | 98 => {
-                            bodies.push((*code, value.trim().parse().unwrap_or(0), 0, Vec::new()))
+                            let type_code = value.trim().parse().unwrap_or(0);
+                            bodies.push((*code, type_code, 0, Vec::new(), String::new()))
                         }
                         94 | 97 | 99 => {
                             if let Some(body) = bodies.last_mut() {
@@ -4686,20 +4755,27 @@ impl<'a> SectionReader<'a> {
                                 append_hex_bytes(&mut body.3, value);
                             }
                         }
+                        1 | 3 => {
+                            if let Some(body) = bodies.last_mut() {
+                                push_sat_group(&mut body.4, *code, value);
+                            }
+                        }
                         _ => {}
                     }
                 }
                 let mut cross_sections = Vec::new();
                 let mut guides = Vec::new();
                 let mut path_entity = None;
-                for (kind, type_code, bit_length, bytes) in bodies {
-                    let entity = crate::io::dwg::embedded_entity::decode_embedded_entity(
-                        type_code,
-                        bit_length,
-                        bytes,
-                        dwg_version,
-                        dxf_version,
-                    );
+                for (kind, type_code, bit_length, bytes, sat) in bodies {
+                    let entity = sat_history_profile(type_code, &sat).or_else(|| {
+                        crate::io::dwg::embedded_entity::decode_embedded_entity(
+                            type_code,
+                            bit_length,
+                            bytes,
+                            dwg_version,
+                            dxf_version,
+                        )
+                    });
                     match kind {
                         93 => cross_sections.extend(entity),
                         96 => guides.extend(entity),
@@ -4721,7 +4797,7 @@ impl<'a> SectionReader<'a> {
                     options: if fields.values(section, 41).is_empty() {
                         Default::default()
                     } else {
-                        crate::objects::SolidHistoryLoftOptions {
+                        SolidHistoryLoftOptions {
                             surface_option: fields.i32(section, 70),
                             start_draft_angle: fields.f64(section, 41),
                             end_draft_angle: fields.f64(section, 42),
@@ -4749,13 +4825,21 @@ impl<'a> SectionReader<'a> {
                 }
                 let dwg_version = crate::io::dwg::DwgVersion::from_dxf_version(dxf_version)
                     .unwrap_or(crate::io::dwg::DwgVersion::AC24);
-                let sweep_entity = crate::io::dwg::embedded_entity::decode_embedded_entity(
-                    entity_type,
-                    bit_length,
-                    binary,
-                    dwg_version,
-                    dxf_version,
-                );
+                let mut sat = String::new();
+                for (code, value) in fields.sections.get(section).into_iter().flatten() {
+                    if matches!(*code, 1 | 3) {
+                        push_sat_group(&mut sat, *code, value);
+                    }
+                }
+                let sweep_entity = sat_history_profile(entity_type, &sat).or_else(|| {
+                    crate::io::dwg::embedded_entity::decode_embedded_entity(
+                        entity_type,
+                        bit_length,
+                        binary,
+                        dwg_version,
+                        dxf_version,
+                    )
+                });
                 DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Revolve(
                     Box::new(SolidHistoryRevolve {
                         base: dynamic_dxf_history_base(&fields),
@@ -4856,12 +4940,19 @@ impl<'a> SectionReader<'a> {
                     value_set: dynamic_dxf_value_set(&fields, section, 96, 141, 307),
                 }))
             }
-            "BLOCKLOOKUPPARAMETER" => DynamicBlockData::LookupParameter(Box::new(BlockLookupParameter {
-                parameter: dynamic_dxf_one_point(&fields),
-                index: fields.i32("AcDbBlockLookupParameter", 94),
-                lookup_name: fields.text("AcDbBlockLookupParameter", 303),
-                lookup_description: fields.text("AcDbBlockLookupParameter", 304),
-            })),
+            "BLOCKLOOKUPPARAMETER" => {
+                // AutoCAD's marker, or the one of files written here before.
+                let section = ["AcDbBlockLookUpParameter", "AcDbBlockLookupParameter"]
+                    .into_iter()
+                    .find(|name| fields.sections.contains_key(*name))
+                    .unwrap_or_default();
+                DynamicBlockData::LookupParameter(Box::new(BlockLookupParameter {
+                    parameter: dynamic_dxf_one_point(&fields),
+                    index: fields.i32(section, 94),
+                    lookup_name: fields.text(section, 303),
+                    lookup_description: fields.text(section, 304),
+                }))
+            }
             "BLOCKPOINTPARAMETER" => DynamicBlockData::PointParameter(Box::new(BlockPointParameter {
                 parameter: dynamic_dxf_one_point(&fields),
                 position_name: fields.text("AcDbBlockPointParameter", 303),
@@ -4937,7 +5028,7 @@ impl<'a> SectionReader<'a> {
                     expression_description: fields.text(section, 306),
                     angle: fields.f64(section, 140),
                     orientation_on_both_grips: fields.bool(section, 280),
-                    value_set: dynamic_dxf_value_set(&fields, section, 96, 128, 307),
+                    value_set: dynamic_dxf_constraint_value_set(&fields, section),
                 }))
             }
             "BLOCKDIAMETRICCONSTRAINTPARAMETER" | "BLOCKRADIALCONSTRAINTPARAMETER" => {
@@ -4951,7 +5042,7 @@ impl<'a> SectionReader<'a> {
                     expression_name: fields.text(section, 305),
                     expression_description: fields.text(section, 306),
                     distance: fields.f64(section, 140),
-                    value_set: dynamic_dxf_value_set(&fields, section, 96, 128, 307),
+                    value_set: dynamic_dxf_constraint_value_set(&fields, section),
                 };
                 if dxf_name == "BLOCKDIAMETRICCONSTRAINTPARAMETER" {
                     DynamicBlockData::DiametricConstraintParameter(Box::new(value))
@@ -5412,7 +5503,7 @@ impl<'a> SectionReader<'a> {
         let mut group = String::new();
         let mut owner_seen = false;
         let is_mleader = dxf_name.eq_ignore_ascii_case("ACDB_MLEADEROBJECTCONTEXTDATA_CLASS");
-        let mut mleader_context = crate::entities::multileader::MultiLeaderAnnotContext::new();
+        let mut mleader_context = MultiLeaderAnnotContext::new();
         // A multileader context's fields follow its scale handle (340)
         // directly; older output of this library put them after an
         // AcDbMLeaderObjectContextData marker, inside CONTEXT_DATA{ }.
@@ -5679,7 +5770,7 @@ impl<'a> SectionReader<'a> {
                                 heights,
                             }
                         });
-                        crate::objects::EmbeddedMTextContext {
+                        EmbeddedMTextContext {
                             owner_handle: Handle::NULL,
                             reactors: Vec::new(),
                             xdictionary_handle: None,
@@ -5747,7 +5838,7 @@ impl<'a> SectionReader<'a> {
             "ACDB_HATCHVIEWCONTEXTDATA_CLASS" => {
                 let hatch = class_dxf_hatch_scale_context(&mut fields);
                 let section = "AcDbHatchViewContextData";
-                ObjectContextKind::HatchView(crate::objects::HatchViewContext {
+                ObjectContextKind::HatchView(HatchViewContext {
                     hatch,
                     view: fields.handle(section, 330),
                     view_normal: fields.point3(section, 10),
@@ -5876,6 +5967,26 @@ impl<'a> SectionReader<'a> {
                     min_corner,
                     max_corner,
                     indexed_objects,
+                })
+            }
+            "VLO-VL" => {
+                let section = "vlo_VL";
+                let flags = fields.i32(section, 90);
+                // The last value comes first.
+                let values = fields
+                    .ordered
+                    .iter()
+                    .rev()
+                    .filter_map(|(code, value)| match code {
+                        40 => value.trim().parse().ok().map(VisualLispValue::Real),
+                        340 => Some(VisualLispValue::Object(parse_dxf_handle(value))),
+                        _ => None,
+                    })
+                    .collect();
+                ClassObjectData::VisualLispData(VisualLispData {
+                    flags,
+                    values,
+                    text: fields.string(section, 300),
                 })
             }
             "LAYERFILTER" => {
@@ -6012,10 +6123,9 @@ impl<'a> SectionReader<'a> {
             "RENDERSETTINGS" => ClassObjectData::RenderSettings(class_dxf_render_settings(
                 &mut fields,
                 version >= DxfVersion::AC1027,
-                version,
             )),
             "MENTALRAYRENDERSETTINGS" => {
-                let base = class_dxf_render_settings(&mut fields, false, version);
+                let base = class_dxf_render_settings(&mut fields, false);
                 let section = "AcDbMentalRayRenderSettings";
                 ClassObjectData::MentalRayRenderSettings(Box::new(MentalRayRenderSettings {
                     base,
@@ -6077,7 +6187,7 @@ impl<'a> SectionReader<'a> {
             }
             "RAPIDRTRENDERSETTINGS" => {
                 let section = "AcDbRapidRTRenderSettings";
-                let mut base = class_dxf_render_settings(&mut fields, false, version);
+                let mut base = class_dxf_render_settings(&mut fields, false);
                 let version = fields.i32(section, 90);
                 let render_target = fields.i32(section, 70);
                 let render_level = fields.i32(section, 90);
@@ -6417,6 +6527,7 @@ impl<'a> SectionReader<'a> {
                             DataTableCellType::Point => value.point = fields.point3(section, 10),
                             kind => match kind.dxf_handle_code() {
                                 Some(code) => value.handle = fields.handle(section, code),
+                                #[expect(clippy::unreachable, reason = "the cell types without a handle are matched above")]
                                 None => unreachable!("cell type checked above"),
                             },
                         }
@@ -6964,7 +7075,6 @@ impl<'a> SectionReader<'a> {
                             }
                         }
                         "PDFDEFINITION" | "DWFDEFINITION" | "DGNDEFINITION" => {
-                            use crate::entities::underlay::UnderlayType;
                             let utype = match pair.value_string.as_str() {
                                 "DWFDEFINITION" => UnderlayType::Dwf,
                                 "DGNDEFINITION" => UnderlayType::Dgn,
@@ -7078,7 +7188,23 @@ impl<'a> SectionReader<'a> {
                         // ACAD emits the record name with an underscore; accept
                         // both spellings so the INSERT xclip chain resolves.
                         "SPATIAL_FILTER" | "SPATIALFILTER" => {
-                            if let Some(obj) = self.read_spatial_filter()? {
+                            if let Some(SpatialFilterRecord {
+                                filter: obj,
+                                reactors,
+                                xdictionary,
+                            }) = self.read_spatial_filter()?
+                            {
+                                // The filter's own type has neither list:
+                                // they go where the DWG reader keeps them,
+                                // and both writers take them from there.
+                                if !obj.handle.is_null() {
+                                    if !reactors.is_empty() {
+                                        document.reactors_by_handle.insert(obj.handle, reactors);
+                                    }
+                                    if let Some(xdictionary) = xdictionary {
+                                        document.xdic_by_handle.insert(obj.handle, xdictionary);
+                                    }
+                                }
                                 document
                                     .objects
                                     .insert(obj.handle, ObjectType::SpatialFilter(Box::new(obj)));
@@ -7201,11 +7327,14 @@ impl<'a> SectionReader<'a> {
                                 .objects
                                 .insert(object.handle, ObjectType::Associative(object));
                         }
-                        name if is_class_object_name(name) => {
+                        name if is_class_object_name(name)
+                            && (name != "VLO-VL" || self.visual_lisp_data_is_known()?) =>
+                        {
                             let object = self.read_class_object_dxf(name, document.version)?;
                             if let ClassObjectData::SectionViewStyle(style) = &object.data {
+                                use crate::entities::SectionViewStyle;
                                 document.section_view_style =
-                                    Some(crate::entities::SectionViewStyle {
+                                    Some(SectionViewStyle {
                                         show_arrows: style.flags & 0x02 != 0,
                                         show_plane_line: style.flags & 0x08 != 0,
                                         show_end_lines: style.flags & 0x20 != 0,
@@ -7237,7 +7366,7 @@ impl<'a> SectionReader<'a> {
                             let object = self.read_proxy_object_dxf()?;
                             let handle = object.handle;
                             let object_type = if let Some(envelope) =
-                                crate::objects::semantic_property::decode_registered_class_envelope(
+                                semantic_property::decode_registered_class_envelope(
                                     &object.payload,
                                 ) {
                                 ObjectType::RegisteredClass(Box::new(RegisteredClassObject {
@@ -7267,7 +7396,8 @@ impl<'a> SectionReader<'a> {
                         }
                         _ => {
                             let type_name = pair.value_string.clone();
-                            if !crate::classes::arch::is_architecture_name(&type_name) {
+                            let class = dxf_toolset_class(&document.classes, &type_name);
+                            if class.is_none() {
                                 document.notifications.notify(
                                     crate::notification::NotificationType::NotImplemented,
                                     format!("Object not supported, read as Unknown: {type_name}"),
@@ -7279,21 +7409,26 @@ impl<'a> SectionReader<'a> {
                             } else {
                                 Some(raw_codes)
                             };
-                            let object = if crate::classes::arch::is_architecture_name(&type_name) {
+                            let unknown = |type_name, raw_dxf_codes| ObjectType::Unknown {
+                                type_name,
+                                handle,
+                                owner,
+                                raw_dxf_codes,
+                                raw_dwg_data: None,
+                                raw_dwg_handle_bits: 0,
+                                raw_dwg_version: None,
+                            };
+                            let object = if let Some((toolset, cpp)) = class {
                                 let mut arch =
-                                    crate::classes::arch::ArchObject::new(type_name, handle, owner);
-                                arch.raw_dxf_codes = raw_dxf_codes;
-                                ObjectType::Arch(arch)
-                            } else {
-                                ObjectType::Unknown {
-                                    type_name,
-                                    handle,
-                                    owner,
-                                    raw_dxf_codes,
-                                    raw_dwg_data: None,
-                                    raw_dwg_handle_bits: 0,
-                                    raw_dwg_version: None,
+                                    crate::classes::ToolsetObject::new(type_name, handle, owner);
+                                if !cpp.is_empty() {
+                                    arch.cpp_class_name = cpp;
                                 }
+                                arch.raw_dxf_codes = raw_dxf_codes;
+                                ObjectType::from_toolset(toolset, arch)
+                                    .unwrap_or_else(|arch| unknown(arch.dxf_name, arch.raw_dxf_codes))
+                            } else {
+                                unknown(type_name, raw_dxf_codes)
                             };
                             document.objects.insert(handle, object);
                         }
@@ -7355,14 +7490,14 @@ impl<'a> SectionReader<'a> {
         let current_root = document.header.named_objects_dict_handle;
         let current_is_root = matches!(
             document.objects.get(&current_root),
-            Some(crate::objects::ObjectType::Dictionary(dict)) if dict.owner.is_null()
+            Some(ObjectType::Dictionary(dict)) if dict.owner.is_null()
         );
         if !current_is_root {
             let mut best = Handle::NULL;
             let mut best_count = 0usize;
             #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
             for (handle, object) in &document.objects {
-                if let crate::objects::ObjectType::Dictionary(dict) = object {
+                if let ObjectType::Dictionary(dict) = object {
                     if dict.owner.is_null() {
                         if dict.entries.len() > best_count
                             || (dict.entries.len() == best_count && handle.value() > best.value())
@@ -7796,7 +7931,7 @@ impl<'a> SectionReader<'a> {
                     }
                     70 => {
                         if let Ok(v) = t.parse::<i32>() {
-                            layout.plot_flags = crate::objects::PlotFlags::from_bits(v);
+                            layout.plot_flags = PlotFlags::from_bits(v);
                         }
                     }
                     72 => {
@@ -9319,8 +9454,13 @@ impl<'a> SectionReader<'a> {
     /// treated as the front distance only while the front flag is set and no
     /// matrix values have been read yet; all later code-40 values feed the two
     /// transformation matrices.
-    fn read_spatial_filter(&mut self) -> Result<Option<SpatialFilter>> {
+    ///
+    /// Returns the filter with its persistent reactors and its extension
+    /// dictionary (the `{ACAD_REACTORS` and `{ACAD_XDICTIONARY` groups).
+    fn read_spatial_filter(&mut self) -> Result<Option<SpatialFilterRecord>> {
         let mut obj = SpatialFilter::new();
+        let mut reactors = Vec::new();
+        let mut xdictionary = None;
         let mut front_flag = false;
         let mut pending_x: Option<f64> = None;
         let mut mat: Vec<f64> = Vec::new();
@@ -9330,6 +9470,13 @@ impl<'a> SectionReader<'a> {
                 break;
             }
             match pair.code {
+                // The 330 of a reactor is not the owner.
+                102 if pair.value_string.trim() == "{ACAD_REACTORS" => {
+                    reactors = self.read_reactor_handles()?;
+                }
+                102 if pair.value_string.trim() == "{ACAD_XDICTIONARY" => {
+                    xdictionary = self.read_xdictionary_handle()?;
+                }
                 5 => {
                     if let Ok(h) = u64::from_str_radix(&pair.value_string, 16) {
                         obj.handle = Handle::new(h);
@@ -9411,7 +9558,11 @@ impl<'a> SectionReader<'a> {
         if mat.len() >= 24 {
             obj.clip_bound_transform = matrix_from_dxf_4x3(&mat[12..24]);
         }
-        Ok(Some(obj))
+        Ok(Some(SpatialFilterRecord {
+            filter: obj,
+            reactors,
+            xdictionary,
+        }))
     }
 
     /// Read a RASTERVARIABLES object
@@ -9766,6 +9917,39 @@ impl<'a> SectionReader<'a> {
         Ok(value)
     }
 
+    /// Whether the record ahead has the text and as many values of a known kind as
+    /// it says. The text names them by their number: with another kind of value
+    /// the record is kept as it is.
+    fn visual_lisp_data_is_known(&mut self) -> Result<bool> {
+        let mut pairs = Vec::new();
+        while let Some(pair) = self.reader.read_pair()? {
+            let end = pair.code == 0;
+            pairs.push(pair);
+            if end {
+                break;
+            }
+        }
+        let own = pairs
+            .iter()
+            .skip_while(|pair| pair.code != 100)
+            .skip(1)
+            .take_while(|pair| pair.code != 0 && pair.code < 1000);
+        let (mut values, mut said, mut text, mut known) = (0, None, false, true);
+        for pair in own {
+            match pair.code {
+                40 | 340 => values += 1,
+                92 => said = pair.value_string.trim().parse::<usize>().ok(),
+                300 => text = true,
+                90 | 91 => {}
+                _ => known = false,
+            }
+        }
+        while let Some(pair) = pairs.pop() {
+            self.reader.push_back(pair);
+        }
+        Ok(known && text && said == Some(values))
+    }
+
     /// Read an unknown object, capturing handle, owner and all group-code pairs
     /// for lossless DXF round-trip.
     fn read_unknown_object_full(&mut self) -> Result<(Handle, Handle, Vec<(i32, String)>)> {
@@ -9942,7 +10126,7 @@ impl<'a> SectionReader<'a> {
                         })
                     }) {
                         if let Some(transparency) =
-                            crate::types::Transparency::from_layer_alpha_value(value as u32)
+                            Transparency::from_layer_alpha_value(value as u32)
                         {
                             layer.transparency = transparency;
                         }
@@ -10204,7 +10388,6 @@ impl<'a> SectionReader<'a> {
                 1001 => {
                     // Every XDATA block on the record: the annotative flag
                     // and the TrueType typeface (`ACAD 1000 <face>`).
-                    use crate::xdata::XDataValue;
                     self.reader.push_back(pair);
                     let (xdata, next_pair) = self.read_extended_data()?;
                     if let Some(p) = next_pair {
@@ -10925,6 +11108,13 @@ impl<'a> SectionReader<'a> {
                     }
                 }
                 2 => appid.name = pair.value_string.clone(),
+                70 => {
+                    if let Some(flags) = pair.as_i16() {
+                        appid.xref_dependent = (flags & 0x10) != 0;
+                        appid.xref_resolved = (flags & 0x20) != 0;
+                        appid.xref_reference = (flags & 0x40) != 0;
+                    }
+                }
                 _ => {}
             }
         }
@@ -11632,7 +11822,6 @@ impl<'a> SectionReader<'a> {
     /// MTEXT splits long text into 250-char `3` continuation chunks ending in a
     /// final `1` chunk; concatenate in that order.
     fn read_attrib_embedded_mtext(&mut self) -> Result<MText> {
-        use crate::entities::mtext::{AttachmentPoint, DrawingDirection};
 
         // Absent codes take the embedded object's defaults (no wrap width).
         let mut mtext = MText {
@@ -11694,7 +11883,7 @@ impl<'a> SectionReader<'a> {
                 }
                 73 => {
                     if let Some(v) = pair.as_i16() {
-                        mtext.line_spacing_style = crate::entities::LineSpacingStyle::from(v);
+                        mtext.line_spacing_style = LineSpacingStyle::from(v);
                     }
                 }
                 _ => {}
@@ -11713,7 +11902,7 @@ impl<'a> SectionReader<'a> {
                 mtext.dwg_x_direction = Some(xd);
             }
         } else if let Some(rotation) = rotation_from_code50 {
-            let direction = crate::types::Matrix3::arbitrary_axis(mtext.normal)
+            let direction = Matrix3::arbitrary_axis(mtext.normal)
                 * Vector3::new(rotation.cos(), rotation.sin(), 0.0);
             mtext.rotation = direction.y.atan2(direction.x);
             mtext.dwg_x_direction = Some(direction);
@@ -11729,10 +11918,10 @@ impl<'a> SectionReader<'a> {
     fn read_mtext_embedded_object(
         &mut self,
     ) -> Result<(
-        crate::entities::mtext::MTextColumnData,
-        Option<crate::entities::mtext::AttachmentPoint>,
+        MTextColumnData,
+        Option<AttachmentPoint>,
     )> {
-        let mut col = crate::entities::mtext::MTextColumnData::new();
+        let mut col = MTextColumnData::new();
         let mut attachment = None;
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 || pair.code >= 1000 {
@@ -11831,6 +12020,22 @@ impl<'a> SectionReader<'a> {
                 if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
                     common.plotstyle_flags = 0b11;
                     common.plotstyle_handle = Some(Handle::new(h));
+                }
+                Ok(true)
+            }
+            // Material: the handle of its MATERIAL object (R2007+). An entity
+            // whose material is ByLayer has no such group.
+            347 => {
+                if let Ok(h) = u64::from_str_radix(pair.value_string.trim(), 16) {
+                    common.material_flags = 0b11;
+                    common.material_handle = Some(Handle::new(h));
+                }
+                Ok(true)
+            }
+            // Shadow display (AC1021+); no group when the entity casts and receives.
+            284 => {
+                if let Some(v @ (0..=3)) = pair.as_i16() {
+                    common.shadow_flags = v as u8;
                 }
                 Ok(true)
             }
@@ -11984,27 +12189,39 @@ impl<'a> SectionReader<'a> {
 
     /// Read an entity that is not one of the built-in DXF types.
     ///
-    /// Arch classes become editable [`ExtendedEntityData::Arch`]
-    /// records. Everything else stays an [`UnknownEntity`].
-    fn read_custom_entity(&mut self, dxf_name: &str) -> Result<EntityType> {
-        let entity = self.read_unknown_entity(dxf_name)?;
-        if !crate::classes::arch::is_architecture_name(dxf_name) {
+    /// Classes of a toolset this build reads (`class`, from
+    /// [`dxf_toolset_class`]) become that toolset's [`ExtendedEntityData`]
+    /// variant. Everything else stays an [`UnknownEntity`].
+    fn read_custom_entity(
+        &mut self,
+        dxf_name: &str,
+        class: Option<(crate::classes::Toolset, String)>,
+    ) -> Result<EntityType> {
+        let mut entity = self.read_unknown_entity(dxf_name)?;
+        let Some((toolset, cpp)) = class else {
             return Ok(EntityType::Unknown(entity));
-        }
-        let mut data = crate::classes::arch::ArchEntityData::from_parts(
+        };
+        let mut data = crate::classes::ToolsetEntity::from_parts(
             entity.dxf_name.clone(),
-            String::new(),
+            cpp,
             entity.common.graphic_data.as_deref(),
         );
-        data.raw_dxf_codes = entity.raw_dxf_codes;
+        data.raw_dxf_codes = entity.raw_dxf_codes.take();
         data.dwg_type_code = entity.dwg_type_code;
         data.dwg_handle_bits = entity.dwg_handle_bits;
-        data.raw_dwg_data = entity.raw_dwg_data;
+        data.raw_dwg_data = entity.raw_dwg_data.take();
         data.dwg_source_version = entity.dwg_source_version;
-        Ok(EntityType::Extended(Box::new(ExtendedEntity {
-            common: entity.common,
-            data: ExtendedEntityData::Arch(data),
-        })))
+        Ok(match ExtendedEntityData::from_toolset(toolset, data) {
+            Ok(data) => EntityType::Extended(Box::new(ExtendedEntity {
+                common: entity.common,
+                data,
+            })),
+            Err(data) => {
+                entity.raw_dxf_codes = data.raw_dxf_codes;
+                entity.raw_dwg_data = data.raw_dwg_data;
+                EntityType::Unknown(entity)
+            }
+        })
     }
 
     /// Read an unknown entity, capturing common data and preserving
@@ -12090,7 +12307,7 @@ impl<'a> SectionReader<'a> {
                         section_90_index += 1;
                     }
                     10 => {
-                        let mut point = crate::entities::SectionSymbolPoint::new();
+                        let mut point = SectionSymbolPoint::new();
                         point.point.x = pair.as_double().unwrap_or(0.0);
                         entity.points.push(point);
                         point_index = Some(entity.points.len() - 1);
@@ -12236,7 +12453,7 @@ impl<'a> SectionReader<'a> {
                 dxf_name: dxf_name.to_string(),
                 cpp_class_name: registered_class_cpp_name(dxf_name).to_string(),
                 properties,
-                payload: crate::objects::ProxyPayload::default(),
+                payload: ProxyPayload::default(),
                 object_ids: Vec::new(),
             }),
         })
@@ -12324,15 +12541,16 @@ impl<'a> SectionReader<'a> {
                     let kind = match code {
                         // DXF reference groups: 330 soft pointer, 340 hard pointer,
                         // 350 soft owner, 360 hard owner.
-                        330 => crate::objects::ProxyReferenceKind::SoftPointer,
-                        340 => crate::objects::ProxyReferenceKind::HardPointer,
-                        350 => crate::objects::ProxyReferenceKind::SoftOwnership,
-                        360 => crate::objects::ProxyReferenceKind::HardOwnership,
+                        330 => ProxyReferenceKind::SoftPointer,
+                        340 => ProxyReferenceKind::HardPointer,
+                        350 => ProxyReferenceKind::SoftOwnership,
+                        360 => ProxyReferenceKind::HardOwnership,
+                        #[expect(clippy::unreachable, reason = "the outer arm matched 330, 340, 350 or 360")]
                         _ => unreachable!(),
                     };
                     object
                         .object_ids
-                        .push(crate::objects::ProxyObjectReference {
+                        .push(ProxyObjectReference {
                             handle: parse_dxf_handle(&pair.value_string),
                             kind,
                         });
@@ -12364,8 +12582,8 @@ impl<'a> SectionReader<'a> {
             }
         }
         let (data, text) = proxy_streams(&binary, &text_binary, text_data_bits);
-        object.payload = crate::objects::ProxyPayload::from_bits(data, object_data_bits);
-        object.text_payload = crate::objects::ProxyPayload::from_bits(text, text_data_bits);
+        object.payload = ProxyPayload::from_bits(data, object_data_bits);
+        object.text_payload = ProxyPayload::from_bits(text, text_data_bits);
         if object.dwg_version == 0 && object.maintenance_version == 0 {
             object.dwg_version = object.version & 0xffff;
             object.maintenance_version = object.version >> 16;
@@ -12698,7 +12916,7 @@ impl<'a> SectionReader<'a> {
                 }
                 50 => {
                     if let Some(a) = pair.as_double() {
-                        point.x_axis_angle = a;
+                        point.x_axis_angle = a.to_radians();
                     }
                 }
                 210 | 220 | 230 => {
@@ -12971,21 +13189,13 @@ impl<'a> SectionReader<'a> {
 
     /// Read a POLYLINE or POLYFACE MESH entity, returning the appropriate EntityType.
     fn read_polyline_entity(&mut self) -> Result<Option<EntityType>> {
-        use crate::entities::polyface_mesh::{
-            PolyfaceFace, PolyfaceMesh, PolyfaceMeshFlags, PolyfaceVertex, PolyfaceVertexFlags,
-        };
-        use crate::entities::polygon_mesh::{
-            PolygonMesh, PolygonMeshFlags, PolygonMeshVertex, SurfaceSmoothType,
-        };
-        use crate::entities::polyline::{PolylineFlags, SmoothSurfaceType, Vertex2D, VertexFlags};
-        use crate::entities::polyline3d::{
-            Polyline3D, Polyline3DFlags, SmoothSurfaceType as SmoothSurface3D, Vertex3DPolyline,
-        };
+        use crate::entities::polygon_mesh::PolygonMesh;
+        use crate::entities::polyline3d::SmoothSurfaceType as SmoothSurface3D;
 
         // One captured geometry vertex — mapped to the target vertex type once
         // the POLYLINE flags (code 70) tell us which kind of polyline this is.
         struct RawVertex {
-            loc: crate::types::Vector3,
+            loc: Vector3,
             vflags: i16,
             start_width: f64,
             end_width: f64,
@@ -13000,6 +13210,7 @@ impl<'a> SectionReader<'a> {
             id: i32,
             handle: u64,
             layer: String,
+            line_weight: LineWeight,
         }
 
         let mut common = EntityCommon::new();
@@ -13017,13 +13228,14 @@ impl<'a> SectionReader<'a> {
         let mut geom_vertices: Vec<RawVertex> = Vec::new();
         let mut pface_vertices: Vec<PolyfaceVertex> = Vec::new();
         let mut pface_faces: Vec<PolyfaceFace> = Vec::new();
+        let mut seqend_line_weight = LineWeight::ByLayer;
         let mut seqend_handle: Option<Handle> = None;
 
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 {
                 if pair.value_string == "VERTEX" {
                     // --- Read one VERTEX subentity ---
-                    let mut loc = crate::types::Vector3::ZERO;
+                    let mut loc = Vector3::ZERO;
                     let mut vflags: i16 = 0;
                     let mut sw = 0.0f64;
                     let mut ew = 0.0f64;
@@ -13038,6 +13250,7 @@ impl<'a> SectionReader<'a> {
                     let mut vi4: i16 = 0;
                     let mut vcolor: Option<Color> = None;
                     let mut vhandle: u64 = 0;
+                    let mut line_weight = LineWeight::ByLayer;
                     let mut vlayer = String::from("0");
                     while let Some(vpair) = self.reader.read_pair()? {
                         if vpair.code == 0 {
@@ -13045,6 +13258,11 @@ impl<'a> SectionReader<'a> {
                             break;
                         }
                         match vpair.code {
+                            370 => {
+                                if let Some(value) = vpair.as_i16() {
+                                    line_weight = LineWeight::from_value(value);
+                                }
+                            }
                             5 => {
                                 if let Some(h) = vpair.as_handle() {
                                     vhandle = h;
@@ -13174,6 +13392,7 @@ impl<'a> SectionReader<'a> {
                             id,
                             handle: vhandle,
                             layer: vlayer.clone(),
+                            line_weight,
                         });
                     }
                 } else if pair.value_string == "SEQEND" {
@@ -13181,6 +13400,11 @@ impl<'a> SectionReader<'a> {
                         if seqend_pair.code == 0 {
                             self.reader.push_back(seqend_pair);
                             break;
+                        }
+                        if seqend_pair.code == 370 {
+                            if let Some(value) = seqend_pair.as_i16() {
+                                seqend_line_weight = LineWeight::from_value(value);
+                            }
                         }
                         if seqend_pair.code == 5 {
                             seqend_handle = seqend_pair.as_handle().map(Handle::new);
@@ -13266,7 +13490,7 @@ impl<'a> SectionReader<'a> {
 
         let normal_v = normal
             .get_point()
-            .unwrap_or(crate::types::Vector3::new(0.0, 0.0, 1.0));
+            .unwrap_or(Vector3::new(0.0, 0.0, 1.0));
 
         // Route by POLYLINE flag bits (code 70): 64 = polyface mesh, 16 = polygon
         // mesh, 8 = 3D polyline, otherwise a 2D (heavy) polyline. Previously
@@ -13284,6 +13508,7 @@ impl<'a> SectionReader<'a> {
         } else if (flags & 16) != 0 {
             let mut mesh = PolygonMesh::new();
             mesh.common = common;
+            mesh.seqend_handle = seqend_handle;
             mesh.flags = PolygonMeshFlags::from_bits_truncate(flags);
             mesh.m_vertex_count = count_m;
             mesh.n_vertex_count = count_n;
@@ -13308,6 +13533,7 @@ impl<'a> SectionReader<'a> {
             Ok(Some(EntityType::PolygonMesh(mesh)))
         } else if (flags & 8) != 0 {
             let mut pl = Polyline3D::new();
+            pl.seqend_handle = seqend_handle;
             pl.common = common;
             pl.flags = Polyline3DFlags::from_bits(flags as i32);
             pl.smooth_type = SmoothSurface3D::from_value(smooth);
@@ -13335,6 +13561,7 @@ impl<'a> SectionReader<'a> {
             pl.elevation = elevation;
             pl.normal = normal_v;
             pl.seqend_handle = seqend_handle;
+            pl.seqend_line_weight = seqend_line_weight;
             // A VERTEX without codes 40/41 inherits the POLYLINE default width;
             // one that carries them (even as 0) keeps its own value. Bake the
             // effective width into each vertex so tapered polylines survive —
@@ -13357,6 +13584,7 @@ impl<'a> SectionReader<'a> {
                     v.bulge = rv.bulge;
                     v.curve_tangent = rv.tangent;
                     v.id = rv.id;
+                    v.line_weight = rv.line_weight;
                     v.handle = Handle::new(rv.handle);
                     v
                 })
@@ -13380,9 +13608,6 @@ impl<'a> SectionReader<'a> {
 
     /// Read an LWPOLYLINE entity
     fn read_lwpolyline(&mut self) -> Result<Option<LwPolyline>> {
-        use crate::entities::lwpolyline::LwVertex;
-        use crate::types::Vector2;
-
         let mut lwpolyline = LwPolyline::new();
         let mut normal = PointReader::new();
         // Track per-vertex state: code 10 starts a new vertex, codes 20/40/41/42
@@ -13495,7 +13720,6 @@ impl<'a> SectionReader<'a> {
 
     /// Read a TEXT entity
     fn read_text(&mut self) -> Result<Option<Text>> {
-        use crate::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 
         let mut text = Text::new();
         let mut insertion = PointReader::new();
@@ -13606,7 +13830,6 @@ impl<'a> SectionReader<'a> {
 
     /// Read an MTEXT entity
     fn read_mtext(&mut self) -> Result<Option<MText>> {
-        use crate::entities::mtext::{AttachmentPoint, DrawingDirection};
 
         // An absent group 41 means no wrap width, not the new-entity default.
         let mut mtext = MText {
@@ -13746,7 +13969,7 @@ impl<'a> SectionReader<'a> {
                 }
                 73 => {
                     if let Some(ls) = pair.as_i16() {
-                        mtext.line_spacing_style = crate::entities::LineSpacingStyle::from(ls);
+                        mtext.line_spacing_style = LineSpacingStyle::from(ls);
                     }
                 }
                 7 => mtext.style = pair.value_string.clone(),
@@ -13830,7 +14053,7 @@ impl<'a> SectionReader<'a> {
                 mtext.dwg_x_direction = Some(xd);
             }
         } else if let Some(rotation) = rotation_from_code50 {
-            let direction = crate::types::Matrix3::arbitrary_axis(mtext.normal)
+            let direction = Matrix3::arbitrary_axis(mtext.normal)
                 * Vector3::new(rotation.cos(), rotation.sin(), 0.0);
             mtext.rotation = direction.y.atan2(direction.x);
             mtext.dwg_x_direction = Some(direction);
@@ -13838,7 +14061,7 @@ impl<'a> SectionReader<'a> {
 
         // R2007 to R2013 keep the column layout in ACAD extended data.
         if mtext.column_data.column_type == 0 {
-            if let Some(columns) = crate::entities::mtext::MTextColumnData::from_acad_xdata(
+            if let Some(columns) = MTextColumnData::from_acad_xdata(
                 &mtext.common.extended_data,
             ) {
                 mtext.column_data = columns;
@@ -13985,9 +14208,8 @@ impl<'a> SectionReader<'a> {
     /// Read a HELIX entity: AcDbSpline geometry followed by AcDbHelix
     /// parameters. Group codes shared by the two subclasses (10/11/12/40/41/42)
     /// are disambiguated by the active `100` subclass marker.
-    fn read_helix(&mut self) -> Result<Option<crate::entities::Helix>> {
-        use crate::entities::HelixConstraint;
-        let mut helix = crate::entities::Helix::new();
+    fn read_helix(&mut self) -> Result<Option<Helix>> {
+        let mut helix = Helix::new();
         let mut in_helix = false;
 
         // Spline accumulators (mirror read_spline).
@@ -14206,10 +14428,6 @@ impl<'a> SectionReader<'a> {
     }
 
     fn read_block_angular_constraint_parameter_entity(&mut self) -> Result<Option<ExtendedEntity>> {
-        use crate::objects::{
-            BlockAngularConstraintParameterEntity, BlockConnection, BlockEvalValue,
-            DynamicBlockData,
-        };
         let mut common = EntityCommon::new();
         let mut value = BlockAngularConstraintParameterEntity::default();
         let mut subclass = String::new();
@@ -14367,10 +14585,10 @@ impl<'a> SectionReader<'a> {
                     280 => value.orientation_on_both_grips = pair.as_i16().unwrap_or(0) != 0,
                     307 => value.value_set.description = pair.value_string.clone(),
                     96 => value.value_set.flags = pair.as_i32().unwrap_or(0),
-                    128 => value.value_set.minimum = pair.as_double().unwrap_or(0.0),
-                    129 => value.value_set.maximum = pair.as_double().unwrap_or(0.0),
-                    130 => value.value_set.increment = pair.as_double().unwrap_or(0.0),
-                    131 => value.value_set.values.push(pair.as_double().unwrap_or(0.0)),
+                    128 | 141 => value.value_set.minimum = pair.as_double().unwrap_or(0.0),
+                    129 | 142 => value.value_set.maximum = pair.as_double().unwrap_or(0.0),
+                    130 | 143 => value.value_set.increment = pair.as_double().unwrap_or(0.0),
+                    131 | 144 => value.value_set.values.push(pair.as_double().unwrap_or(0.0)),
                     _ => {
                         self.try_read_common_entity_code(&pair, &mut common)?;
                     }
@@ -15380,13 +15598,14 @@ impl<'a> SectionReader<'a> {
                     let kind = match code {
                         // DXF reference groups: 330 soft pointer, 340 hard pointer,
                         // 350 soft owner, 360 hard owner.
-                        330 => crate::objects::ProxyReferenceKind::SoftPointer,
-                        340 => crate::objects::ProxyReferenceKind::HardPointer,
-                        350 => crate::objects::ProxyReferenceKind::SoftOwnership,
-                        360 => crate::objects::ProxyReferenceKind::HardOwnership,
+                        330 => ProxyReferenceKind::SoftPointer,
+                        340 => ProxyReferenceKind::HardPointer,
+                        350 => ProxyReferenceKind::SoftOwnership,
+                        360 => ProxyReferenceKind::HardOwnership,
+                        #[expect(clippy::unreachable, reason = "the outer arm matched 330, 340, 350 or 360")]
                         _ => unreachable!(),
                     };
-                    object_ids.push(crate::objects::ProxyObjectReference {
+                    object_ids.push(ProxyObjectReference {
                         handle: parse_dxf_handle(&pair.value_string),
                         kind,
                     });
@@ -15407,10 +15626,10 @@ impl<'a> SectionReader<'a> {
             version = (maintenance_version << 16) | (dwg_version & 0xffff);
         }
         let (data, text) = proxy_streams(&object_data, &text_data, text_data_bits);
-        let payload = crate::objects::ProxyPayload::from_bits(data, object_data_bits);
-        let text_payload = crate::objects::ProxyPayload::from_bits(text, text_data_bits);
+        let payload = ProxyPayload::from_bits(data, object_data_bits);
+        let text_payload = ProxyPayload::from_bits(text, text_data_bits);
         if let Some(envelope) =
-            crate::objects::semantic_property::decode_registered_class_envelope(&payload)
+            semantic_property::decode_registered_class_envelope(&payload)
         {
             if !proxy_data.is_empty() {
                 common.graphic_data = Some(proxy_data);
@@ -15436,7 +15655,7 @@ impl<'a> SectionReader<'a> {
                 dwg_version,
                 maintenance_version,
                 from_dxf,
-                graphics: crate::objects::ProxyPayload::from_bytes(&proxy_data),
+                graphics: ProxyPayload::from_bytes(&proxy_data),
                 payload,
                 text_payload,
                 object_ids,
@@ -16329,8 +16548,8 @@ impl<'a> SectionReader<'a> {
 
     /// Read one pattern definition line for a HATCH (codes 53, 43/44, 45/46,
     /// 79 + repeated 49). Angle is stored in radians to match the DWG reader.
-    fn read_hatch_pattern_line(&mut self) -> Result<crate::entities::hatch::HatchPatternLine> {
-        let mut line = crate::entities::hatch::HatchPatternLine {
+    fn read_hatch_pattern_line(&mut self) -> Result<HatchPatternLine> {
+        let mut line = HatchPatternLine {
             angle: 0.0,
             base_point: Vector2::new(0.0, 0.0),
             offset: Vector2::new(0.0, 0.0),
@@ -16370,8 +16589,8 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read a line edge for a HATCH boundary path (codes 10/20, 11/21)
-    fn read_hatch_line_edge(&mut self) -> Result<crate::entities::hatch::LineEdge> {
-        let mut edge = crate::entities::hatch::LineEdge {
+    fn read_hatch_line_edge(&mut self) -> Result<LineEdge> {
+        let mut edge = LineEdge {
             start: Vector2::new(0.0, 0.0),
             end: Vector2::new(0.0, 0.0),
         };
@@ -16394,8 +16613,8 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read a circular arc edge for a HATCH boundary path (codes 10/20, 40, 50, 51, 73)
-    fn read_hatch_circular_arc_edge(&mut self) -> Result<crate::entities::hatch::CircularArcEdge> {
-        let mut edge = crate::entities::hatch::CircularArcEdge {
+    fn read_hatch_circular_arc_edge(&mut self) -> Result<CircularArcEdge> {
+        let mut edge = CircularArcEdge {
             center: Vector2::new(0.0, 0.0),
             radius: 0.0,
             start_angle: 0.0,
@@ -16423,8 +16642,8 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read an elliptic arc edge for a HATCH boundary path (codes 10/20, 11/21, 40, 50, 51, 73)
-    fn read_hatch_elliptic_arc_edge(&mut self) -> Result<crate::entities::hatch::EllipticArcEdge> {
-        let mut edge = crate::entities::hatch::EllipticArcEdge {
+    fn read_hatch_elliptic_arc_edge(&mut self) -> Result<EllipticArcEdge> {
+        let mut edge = EllipticArcEdge {
             center: Vector2::new(0.0, 0.0),
             major_axis_endpoint: Vector2::new(1.0, 0.0),
             minor_axis_ratio: 1.0,
@@ -16456,14 +16675,14 @@ impl<'a> SectionReader<'a> {
             }
         }
         if let Some(degrees) = start_degrees {
-            edge.start_angle = crate::entities::hatch::circular_angle_to_ellipse_param(
+            edge.start_angle = circular_angle_to_ellipse_param(
                 edge.minor_axis_ratio,
                 degrees.to_radians(),
             );
         }
         edge.end_angle = end_degrees
             .map(|degrees| {
-                crate::entities::hatch::circular_angle_to_ellipse_param(
+                circular_angle_to_ellipse_param(
                     edge.minor_axis_ratio,
                     degrees.to_radians(),
                 )
@@ -16473,8 +16692,8 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read a spline edge for a HATCH boundary path
-    fn read_hatch_spline_edge(&mut self) -> Result<crate::entities::hatch::SplineEdge> {
-        let mut edge = crate::entities::hatch::SplineEdge {
+    fn read_hatch_spline_edge(&mut self) -> Result<SplineEdge> {
+        let mut edge = SplineEdge {
             degree: 3,
             rational: false,
             periodic: false,
@@ -16607,7 +16826,7 @@ impl<'a> SectionReader<'a> {
     }
 
     /// Read a polyline boundary for a HATCH (codes 72, 73, 93, then 10/20/42 per vertex)
-    fn read_hatch_polyline_boundary(&mut self) -> Result<crate::entities::hatch::PolylineEdge> {
+    fn read_hatch_polyline_boundary(&mut self) -> Result<PolylineEdge> {
         let mut has_bulge = false;
         let mut is_closed = false;
         let mut num_vertices: i32 = 0;
@@ -16628,7 +16847,7 @@ impl<'a> SectionReader<'a> {
         }
 
         let vertex_count = num_vertices.max(0) as usize;
-        let mut edge = crate::entities::hatch::PolylineEdge {
+        let mut edge = PolylineEdge {
             vertices: Vec::with_capacity(vertex_count.min(100_000)),
             is_closed,
         };
@@ -16806,7 +17025,6 @@ impl<'a> SectionReader<'a> {
         let pt3 = corner3.get_point().unwrap_or(Vector3::zero());
         let pt4 = corner4.get_point().unwrap_or(pt3);
 
-        use crate::entities::face3d::InvisibleEdgeFlags;
         let mut invisible_edges = InvisibleEdgeFlags::new();
         invisible_edges.set_first_invisible((invisible_flags & 1) != 0);
         invisible_edges.set_second_invisible((invisible_flags & 2) != 0);
@@ -17112,7 +17330,7 @@ impl<'a> SectionReader<'a> {
         let mut text_style: Option<String> = None;
         let mut width_factor: Option<f64> = None;
         let mut oblique_angle: Option<f64> = None;
-        let mut flags: Option<crate::entities::attribute_definition::AttributeFlags> = None;
+        let mut flags: Option<AttributeFlags> = None;
         let mut text_generation_flags: Option<i16> = None;
         let mut field_length: Option<i16> = None;
         let mut horizontal_alignment = None;
@@ -17125,6 +17343,7 @@ impl<'a> SectionReader<'a> {
         let mut seen_tag = false;
         let mut mtext_flag = None;
         let mut embedded_mtext = None;
+        let mut attdef_single_line = None;
 
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 {
@@ -17177,7 +17396,7 @@ impl<'a> SectionReader<'a> {
                 70 => {
                     if let Some(v) = pair.as_i16() {
                         flags = Some(
-                            crate::entities::attribute_definition::AttributeFlags::from_bits(
+                            AttributeFlags::from_bits(
                                 v as i32,
                             ),
                         );
@@ -17187,7 +17406,7 @@ impl<'a> SectionReader<'a> {
                     if let Some(v) = pair.as_i16() {
                         if in_attribute_subclass {
                             mtext_flag = Some(
-                                crate::entities::attribute_definition::MTextFlag::from_value(v),
+                                MTextFlag::from_value(v),
                             );
                         } else {
                             text_generation_flags = Some(v);
@@ -17197,7 +17416,7 @@ impl<'a> SectionReader<'a> {
                 72 => {
                     if let Some(v) = pair.as_i16() {
                         horizontal_alignment = Some(
-                            crate::entities::attribute_definition::HorizontalAlignment::from_value(
+                            HorizontalAlignment::from_value(
                                 v,
                             ),
                         );
@@ -17211,7 +17430,7 @@ impl<'a> SectionReader<'a> {
                 74 => {
                     if let Some(v) = pair.as_i16() {
                         vertical_alignment = Some(
-                            crate::entities::attribute_definition::VerticalAlignment::from_value(v),
+                            VerticalAlignment::from_value(v),
                         );
                     }
                 }
@@ -17242,7 +17461,12 @@ impl<'a> SectionReader<'a> {
                 101 => {
                     let mtext = self.read_attrib_embedded_mtext()?;
                     if !mtext.value.is_empty() {
-                        default_value = mtext.value.clone();
+                        // The own code 1 is the single-line value; a DXF
+                        // save writes it back there.
+                        attdef_single_line = Some(std::mem::replace(
+                            &mut default_value,
+                            mtext.value.clone(),
+                        ));
                     }
                     embedded_mtext = Some(Box::new(mtext));
                 }
@@ -17291,10 +17515,11 @@ impl<'a> SectionReader<'a> {
         if let Some(v) = mtext_flag {
             attdef.mtext_flag = v;
         }
-        let single_line = crate::entities::attribute_definition::MTextFlag::SingleLine;
+        let single_line = MTextFlag::SingleLine;
         attdef.is_multiline = attdef.mtext_flag != single_line || embedded_mtext.is_some();
         attdef.line_count = attdef.default_value.matches("\\P").count() as i16 + 1;
         attdef.embedded_mtext = embedded_mtext;
+        attdef.single_line_value = attdef_single_line;
         // True color from code 420 overrides ACI
         if common.color.is_true_color() {
             color = common.color;
@@ -17485,7 +17710,7 @@ impl<'a> SectionReader<'a> {
                 }
                 71 => {
                     if let Some(v) = pair.as_i16() {
-                        wipeout.clip_type = crate::entities::wipeout::WipeoutClipType::from(v);
+                        wipeout.clip_type = WipeoutClipType::from(v);
                     }
                 }
                 280 => {
@@ -17511,9 +17736,9 @@ impl<'a> SectionReader<'a> {
                 290 => {
                     if let Some(v) = pair.as_bool() {
                         wipeout.clip_mode = if v {
-                            crate::entities::wipeout::WipeoutClipMode::Inside
+                            WipeoutClipMode::Inside
                         } else {
-                            crate::entities::wipeout::WipeoutClipMode::Outside
+                            WipeoutClipMode::Outside
                         };
                     }
                 }
@@ -17589,11 +17814,13 @@ impl<'a> SectionReader<'a> {
                 1004 => {
                     if let Some(ref mut record) = current_record {
                         // Parse hex string to bytes
-                        let bytes: Vec<u8> = (0..pair.value_string.len())
-                            .step_by(2)
-                            .filter_map(|i| {
-                                let end = (i + 2).min(pair.value_string.len());
-                                u8::from_str_radix(&pair.value_string[i..end], 16).ok()
+                        let bytes: Vec<u8> = pair
+                            .value_string
+                            .as_bytes()
+                            .chunks(2)
+                            .filter_map(|digits| {
+                                let digits = std::str::from_utf8(digits).ok()?;
+                                u8::from_str_radix(digits, 16).ok()
                             })
                             .collect();
                         record.add_value(XDataValue::BinaryData(bytes));
@@ -17731,7 +17958,6 @@ impl<'a> SectionReader<'a> {
     /// `AnnotativeData { 1 <flag> }`; the flag is the last 16-bit integer.
     /// The terminating non-XDATA pair is pushed back for the caller's loop.
     fn read_annotative_xdata(&mut self, pair: super::stream_reader::DxfCodePair) -> Result<bool> {
-        use crate::xdata::XDataValue;
         self.reader.push_back(pair);
         let (xdata, next_pair) = self.read_extended_data()?;
         if let Some(p) = next_pair {
@@ -17772,6 +17998,7 @@ impl<'a> SectionReader<'a> {
         let mut ucs_x_axis = PointReader::new();
         let mut ucs_y_axis = PointReader::new();
         let mut status_field: Option<i16> = None;
+        let mut has_flags = false;
 
         while let Some(pair) = self.reader.read_pair()? {
             if pair.code == 0 {
@@ -17800,10 +18027,11 @@ impl<'a> SectionReader<'a> {
                 }
                 90 => {
                     if let Some(v) = pair.as_i32() {
-                        vp.status = crate::entities::viewport::ViewportStatusFlags::from_bits(v);
+                        vp.status = ViewportStatusFlags::from_bits(v);
+                        has_flags = true;
                         // VIEWPORT grid behavior uses group-90 bits 18..21.
                         vp.grid_flags =
-                            crate::entities::GridFlags::from_bits(((v >> 18) & 0xf) as i16);
+                            GridFlags::from_bits(((v >> 18) & 0xf) as i16);
                     }
                 }
                 68 => {
@@ -17899,7 +18127,7 @@ impl<'a> SectionReader<'a> {
                 281 => {
                     if let Some(v) = pair.as_i16() {
                         vp.render_mode =
-                            crate::entities::viewport::ViewportRenderMode::from_value(v);
+                            ViewportRenderMode::from_value(v);
                     }
                 }
                 71 => {
@@ -18026,12 +18254,15 @@ impl<'a> SectionReader<'a> {
             grid_spacing_y.unwrap_or(10.0),
             0.0,
         );
-        // Group 68 says whether the viewport is on (0 = off); group 90 bit
-        // 0x8000 is only "always enabled", which some writers leave clear.
-        // Explicit off already controls visibility; retain its independent
-        // stored enable bit rather than discarding it during readback.
+        // Group 68 is only the display state: ZWCAD and AutoCAD write 0 (or
+        // omit it) for the viewports of every layout that isn't current, and
+        // keep 0x8000 set there. With group 90 present the viewport is off by
+        // its 0x20000 bit, or by 68 = 0 with 0x8000 clear; group 68 alone
+        // decides only without group 90.
         if !vp.status.is_off {
-            if let Some(status) = status_field {
+            if has_flags {
+                vp.status.is_on = vp.status.is_on || status_field != Some(0);
+            } else if let Some(status) = status_field {
                 vp.status.is_on = status != 0;
             }
         }
@@ -18127,7 +18358,7 @@ impl<'a> SectionReader<'a> {
                 70 => {
                     if let Some(v) = pair.as_i16() {
                         attrib.flags =
-                            crate::entities::attribute_definition::AttributeFlags::from_bits(
+                            AttributeFlags::from_bits(
                                 v as i32,
                             );
                     }
@@ -18136,7 +18367,6 @@ impl<'a> SectionReader<'a> {
                     if let Some(v) = pair.as_i16() {
                         if in_attribute_subclass {
                             // AcDbAttribute: MTEXT flag, not generation flags.
-                            use crate::entities::attribute_definition::MTextFlag;
                             attrib.mtext_flag = match v {
                                 2 => MTextFlag::MultiLine,
                                 4 => MTextFlag::ConstantMultiLine,
@@ -18152,7 +18382,7 @@ impl<'a> SectionReader<'a> {
                 72 => {
                     if let Some(v) = pair.as_i16() {
                         attrib.horizontal_alignment =
-                            crate::entities::attribute_definition::HorizontalAlignment::from_value(
+                            HorizontalAlignment::from_value(
                                 v,
                             );
                     }
@@ -18165,7 +18395,7 @@ impl<'a> SectionReader<'a> {
                 74 => {
                     if let Some(v) = pair.as_i16() {
                         attrib.vertical_alignment =
-                            crate::entities::attribute_definition::VerticalAlignment::from_value(v);
+                            VerticalAlignment::from_value(v);
                     }
                 }
                 280 => {
@@ -18180,7 +18410,10 @@ impl<'a> SectionReader<'a> {
                 101 => {
                     let mtext = self.read_attrib_embedded_mtext()?;
                     if !mtext.value.is_empty() {
-                        attrib.value = mtext.value.clone();
+                        // The own code 1 is the single-line value; a DXF
+                        // save writes it back there.
+                        attrib.single_line_value =
+                            Some(std::mem::replace(&mut attrib.value, mtext.value.clone()));
                     }
                     attrib.is_multiline = true;
                     attrib.embedded_mtext = Some(Box::new(mtext));
@@ -18208,10 +18441,10 @@ impl<'a> SectionReader<'a> {
         // Keeping the "with text" constructor default leaves a text leader
         // without text, which the reference application reports as a bad
         // annotation id.
-        leader.creation_type = crate::entities::leader::LeaderCreationType::NoAnnotation;
+        leader.creation_type = LeaderCreationType::NoAnnotation;
         // Group 74 defaults to 1 (same direction as the horizontal vector).
         // AutoCAD omits the group when it has that default.
-        leader.hookline_direction = crate::entities::leader::HooklineDirection::Same;
+        leader.hookline_direction = HooklineDirection::Same;
         let mut normal = PointReader::new();
         let mut horiz_dir = PointReader::new();
         let mut block_offset = PointReader::new();
@@ -18246,9 +18479,9 @@ impl<'a> SectionReader<'a> {
                     if let Some(v) = pair.as_i16() {
                         self.leader_code(v, &[0, 1], "LEADER.path_type");
                         leader.path_type = if v == 1 {
-                            crate::entities::leader::LeaderPathType::Spline
+                            LeaderPathType::Spline
                         } else {
-                            crate::entities::leader::LeaderPathType::StraightLine
+                            LeaderPathType::StraightLine
                         };
                     }
                 }
@@ -18256,10 +18489,10 @@ impl<'a> SectionReader<'a> {
                     if let Some(v) = pair.as_i16() {
                         self.leader_code(v, &[0, 1, 2, 3], "LEADER.creation_type");
                         leader.creation_type = match v {
-                            0 => crate::entities::leader::LeaderCreationType::WithText,
-                            1 => crate::entities::leader::LeaderCreationType::WithTolerance,
-                            2 => crate::entities::leader::LeaderCreationType::WithBlock,
-                            _ => crate::entities::leader::LeaderCreationType::NoAnnotation,
+                            0 => LeaderCreationType::WithText,
+                            1 => LeaderCreationType::WithTolerance,
+                            2 => LeaderCreationType::WithBlock,
+                            _ => LeaderCreationType::NoAnnotation,
                         };
                     }
                 }
@@ -18267,9 +18500,9 @@ impl<'a> SectionReader<'a> {
                     if let Some(v) = pair.as_i16() {
                         self.leader_code(v, &[0, 1], "LEADER.hookline_direction");
                         leader.hookline_direction = if v == 1 {
-                            crate::entities::leader::HooklineDirection::Same
+                            HooklineDirection::Same
                         } else {
-                            crate::entities::leader::HooklineDirection::Opposite
+                            HooklineDirection::Opposite
                         };
                     }
                 }
@@ -18348,6 +18581,11 @@ impl<'a> SectionReader<'a> {
         if let Some(pt) = annotation_offset.get_point() {
             leader.annotation_offset = pt;
         }
+        // A hooked leader lists the point its hook starts at as one more
+        // vertex before the last, which the model does not keep: the reader
+        // takes it out once the dimension styles are known
+        // (`drop_leader_hook_vertices`), since the length of a hook is what
+        // tells it from a last segment of the leader's own.
         // DXF has no origin group; DWG stores the first vertex there.
         if let Some(first) = leader.vertices.first() {
             leader.origin = *first;
@@ -18364,11 +18602,15 @@ impl<'a> SectionReader<'a> {
     /// multileaders from DXF while the same drawing's DWG was fine).
     /// Code mapping mirrors `write_multileader` for round-trip fidelity.
     fn read_multileader(&mut self) -> Result<Option<MultiLeader>> {
-        use crate::entities::multileader as mlt;
+        use crate::entities::multileader::{
+            BlockContentConnectionType, LeaderContentType, MultiLeaderPathType,
+            MultiLeaderPropertyOverrideFlags, TextAlignmentType, TextAngleType,
+            TextAttachmentDirectionType, TextAttachmentType,
+        };
         let mut ml = MultiLeader::new();
         let mut block_scale = PointReader::new();
         let mut section = String::new();
-        let mut current_block_attribute: Option<mlt::BlockAttribute> = None;
+        let mut current_block_attribute: Option<BlockAttribute> = None;
         let mut proxy_graphics_size = 0usize;
         let mut proxy_graphics = Vec::new();
 
@@ -18435,12 +18677,12 @@ impl<'a> SectionReader<'a> {
                 90 => {
                     if let Some(v) = pair.as_i32() {
                         ml.property_override_flags =
-                            mlt::MultiLeaderPropertyOverrideFlags::from_bits_retain(v as u32);
+                            MultiLeaderPropertyOverrideFlags::from_bits_retain(v as u32);
                     }
                 }
                 170 => {
                     if let Some(v) = pair.as_i16() {
-                        ml.path_type = mlt::MultiLeaderPathType::from(self.leader_code(
+                        ml.path_type = MultiLeaderPathType::from(self.leader_code(
                             v,
                             &[0, 1, 2],
                             "read_multileader.MultiLeaderPathType",
@@ -18491,7 +18733,7 @@ impl<'a> SectionReader<'a> {
                 }
                 172 => {
                     if let Some(v) = pair.as_i16() {
-                        ml.content_type = mlt::LeaderContentType::from(self.leader_code(
+                        ml.content_type = LeaderContentType::from(self.leader_code(
                             v,
                             &[0, 1, 2, 3],
                             "read_multileader.LeaderContentType",
@@ -18505,7 +18747,7 @@ impl<'a> SectionReader<'a> {
                 }
                 173 => {
                     if let Some(v) = pair.as_i16() {
-                        ml.text_left_attachment = mlt::TextAttachmentType::from(self.leader_code(
+                        ml.text_left_attachment = TextAttachmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                             "read_multileader.TextAttachmentType",
@@ -18514,7 +18756,7 @@ impl<'a> SectionReader<'a> {
                 }
                 95 => {
                     if let Some(v) = pair.as_i32() {
-                        ml.text_right_attachment = mlt::TextAttachmentType::from(self.leader_code(
+                        ml.text_right_attachment = TextAttachmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                             "read_multileader.TextAttachmentType",
@@ -18523,7 +18765,7 @@ impl<'a> SectionReader<'a> {
                 }
                 174 => {
                     if let Some(v) = pair.as_i16() {
-                        ml.text_angle_type = mlt::TextAngleType::from(self.leader_code(
+                        ml.text_angle_type = TextAngleType::from(self.leader_code(
                             v,
                             &[0, 1, 2],
                             "read_multileader.TextAngleType",
@@ -18532,7 +18774,7 @@ impl<'a> SectionReader<'a> {
                 }
                 175 => {
                     if let Some(v) = pair.as_i16() {
-                        ml.text_alignment = mlt::TextAlignmentType::from(self.leader_code(
+                        ml.text_alignment = TextAlignmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2],
                             "read_multileader.TextAlignmentType",
@@ -18575,7 +18817,7 @@ impl<'a> SectionReader<'a> {
                 176 => {
                     if let Some(v) = pair.as_i16() {
                         ml.block_connection_type =
-                            mlt::BlockContentConnectionType::from(self.leader_code(
+                            BlockContentConnectionType::from(self.leader_code(
                                 v,
                                 &[0, 1],
                                 "read_multileader.BlockContentConnectionType",
@@ -18590,7 +18832,7 @@ impl<'a> SectionReader<'a> {
                 94 => {
                     if let Some(index) = pair.as_i32() {
                         ml.arrowhead_overrides
-                            .push(mlt::MultiLeaderArrowheadOverride {
+                            .push(MultiLeaderArrowheadOverride {
                                 index,
                                 is_default: index == 0,
                                 arrowhead_handle: None,
@@ -18609,7 +18851,7 @@ impl<'a> SectionReader<'a> {
                     if let Some(attribute) = current_block_attribute.take() {
                         ml.block_attributes.push(attribute);
                     }
-                    let mut attribute = mlt::BlockAttribute::default();
+                    let mut attribute = BlockAttribute::default();
                     if let Ok(value) = u64::from_str_radix(pair.value_string.trim(), 16) {
                         attribute.attribute_definition_handle =
                             (value != 0).then(|| Handle::new(value));
@@ -18649,7 +18891,7 @@ impl<'a> SectionReader<'a> {
                 179 => {
                     if let Some(v) = pair.as_i16() {
                         ml.text_attachment_point =
-                            mlt::TextAttachmentPointType::from(self.leader_code(
+                            TextAttachmentPointType::from(self.leader_code(
                                 v,
                                 &[1, 2, 3, 4, 5, 6, 7, 8, 9],
                                 "read_multileader.TextAttachmentPointType",
@@ -18659,7 +18901,7 @@ impl<'a> SectionReader<'a> {
                 271 => {
                     if let Some(v) = pair.as_i16() {
                         ml.text_attachment_direction =
-                            mlt::TextAttachmentDirectionType::from(self.leader_code(
+                            TextAttachmentDirectionType::from(self.leader_code(
                                 v,
                                 &[0, 1],
                                 "read_multileader.TextAttachmentDirectionType",
@@ -18669,7 +18911,7 @@ impl<'a> SectionReader<'a> {
                 272 => {
                     if let Some(v) = pair.as_i16() {
                         ml.text_bottom_attachment =
-                            mlt::TextAttachmentType::from(self.leader_code(
+                            TextAttachmentType::from(self.leader_code(
                                 v,
                                 &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                                 "read_multileader.TextAttachmentType",
@@ -18678,7 +18920,7 @@ impl<'a> SectionReader<'a> {
                 }
                 273 => {
                     if let Some(v) = pair.as_i16() {
-                        ml.text_top_attachment = mlt::TextAttachmentType::from(self.leader_code(
+                        ml.text_top_attachment = TextAttachmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                             "read_multileader.TextAttachmentType",
@@ -18719,9 +18961,11 @@ impl<'a> SectionReader<'a> {
     /// `301 }`), including nested `302 LEADER{ … }` roots.
     fn read_mleader_context(
         &mut self,
-        ctx: &mut crate::entities::multileader::MultiLeaderAnnotContext,
+        ctx: &mut MultiLeaderAnnotContext,
     ) -> Result<()> {
-        use crate::entities::multileader as mlt;
+        use crate::entities::multileader::{
+            BlockContentConnectionType, TextAlignmentType, TextAttachmentType,
+        };
         let mut content_base = PointReader::new();
         let mut text_normal = PointReader::new();
         let mut text_location = PointReader::new();
@@ -18771,7 +19015,7 @@ impl<'a> SectionReader<'a> {
                 }
                 174 => {
                     if let Some(v) = pair.as_i16() {
-                        ctx.text_left_attachment = mlt::TextAttachmentType::from(self.leader_code(
+                        ctx.text_left_attachment = TextAttachmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                             "read_mleader_context.TextAttachmentType",
@@ -18781,7 +19025,7 @@ impl<'a> SectionReader<'a> {
                 175 => {
                     if let Some(v) = pair.as_i16() {
                         ctx.text_right_attachment =
-                            mlt::TextAttachmentType::from(self.leader_code(
+                            TextAttachmentType::from(self.leader_code(
                                 v,
                                 &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                                 "read_mleader_context.TextAttachmentType",
@@ -18790,7 +19034,7 @@ impl<'a> SectionReader<'a> {
                 }
                 176 => {
                     if let Some(v) = pair.as_i16() {
-                        ctx.text_alignment = mlt::TextAlignmentType::from(self.leader_code(
+                        ctx.text_alignment = TextAlignmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2],
                             "read_mleader_context.TextAlignmentType",
@@ -18800,7 +19044,7 @@ impl<'a> SectionReader<'a> {
                 177 => {
                     if let Some(v) = pair.as_i16() {
                         ctx.block_connection_type =
-                            mlt::BlockContentConnectionType::from(self.leader_code(
+                            BlockContentConnectionType::from(self.leader_code(
                                 v,
                                 &[0, 1],
                                 "read_mleader_context.BlockContentConnectionType",
@@ -18849,7 +19093,7 @@ impl<'a> SectionReader<'a> {
                 }
                 170 => {
                     if let Some(v) = pair.as_i16() {
-                        ctx.line_spacing_style = crate::entities::LineSpacingStyle::from(
+                        ctx.line_spacing_style = LineSpacingStyle::from(
                             self.leader_code(v, &[1, 2], "read_mleader_context.LineSpacingStyle"),
                         );
                     }
@@ -18862,7 +19106,7 @@ impl<'a> SectionReader<'a> {
                 171 => {
                     if let Some(v) = pair.as_i16() {
                         ctx.text_attachment_point =
-                            mlt::TextAttachmentPointType::from(self.leader_code(
+                            TextAttachmentPointType::from(self.leader_code(
                                 v,
                                 &[1, 2, 3, 4, 5, 6, 7, 8, 9],
                                 "read_mleader_context.TextAttachmentPointType",
@@ -18871,7 +19115,7 @@ impl<'a> SectionReader<'a> {
                 }
                 172 => {
                     if let Some(v) = pair.as_i16() {
-                        ctx.text_flow_direction = mlt::FlowDirectionType::from(self.leader_code(
+                        ctx.text_flow_direction = FlowDirectionType::from(self.leader_code(
                             v,
                             &[1, 3, 5],
                             "read_mleader_context.FlowDirectionType",
@@ -18991,7 +19235,7 @@ impl<'a> SectionReader<'a> {
                 }
                 273 => {
                     if let Some(v) = pair.as_i16() {
-                        ctx.text_top_attachment = mlt::TextAttachmentType::from(self.leader_code(
+                        ctx.text_top_attachment = TextAttachmentType::from(self.leader_code(
                             v,
                             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                             "read_mleader_context.TextAttachmentType",
@@ -19001,7 +19245,7 @@ impl<'a> SectionReader<'a> {
                 272 => {
                     if let Some(v) = pair.as_i16() {
                         ctx.text_bottom_attachment =
-                            mlt::TextAttachmentType::from(self.leader_code(
+                            TextAttachmentType::from(self.leader_code(
                                 v,
                                 &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                                 "read_mleader_context.TextAttachmentType",
@@ -19047,8 +19291,8 @@ impl<'a> SectionReader<'a> {
 
     /// Read one `LEADER{ … }` root (up to its closing `303 }`), including
     /// nested `304 LEADER_LINE{ … }` lines.
-    fn read_mleader_leader_root(&mut self) -> Result<crate::entities::multileader::LeaderRoot> {
-        use crate::entities::multileader::{LeaderRoot, StartEndPointPair};
+    fn read_mleader_leader_root(&mut self) -> Result<LeaderRoot> {
+        use crate::entities::multileader::TextAttachmentDirectionType;
         let mut root = LeaderRoot::new(0);
         let mut connection = PointReader::new();
         let mut direction = PointReader::new();
@@ -19112,7 +19356,7 @@ impl<'a> SectionReader<'a> {
                 271 => {
                     if let Some(v) = pair.as_i16() {
                         root.text_attachment_direction =
-                            crate::entities::multileader::TextAttachmentDirectionType::from(
+                            TextAttachmentDirectionType::from(
                                 self.leader_code(
                                     v,
                                     &[0, 1],
@@ -19142,9 +19386,9 @@ impl<'a> SectionReader<'a> {
     fn read_mleader_leader_line(
         &mut self,
         index: i32,
-    ) -> Result<crate::entities::multileader::LeaderLine> {
-        use crate::entities::multileader as mlt;
-        let mut line = mlt::LeaderLine::from_points(index, Vec::new());
+    ) -> Result<LeaderLine> {
+        use crate::entities::multileader::{self as mlt, LeaderLinePropertyOverrideFlags, MultiLeaderPathType};
+        let mut line = LeaderLine::from_points(index, Vec::new());
         let mut break_start = PointReader::new();
         let mut break_end = PointReader::new();
         let mut current_break_segment: Option<i32> = None;
@@ -19177,7 +19421,7 @@ impl<'a> SectionReader<'a> {
                         if let (Some(start), Some(end)) =
                             (break_start.get_point(), break_end.get_point())
                         {
-                            current_break_points.push(mlt::StartEndPointPair::new(start, end));
+                            current_break_points.push(StartEndPointPair::new(start, end));
                         }
                         break_start.reset();
                         break_end.reset();
@@ -19195,7 +19439,7 @@ impl<'a> SectionReader<'a> {
                     if let (Some(start), Some(end)) =
                         (break_start.get_point(), break_end.get_point())
                     {
-                        current_break_points.push(mlt::StartEndPointPair::new(start, end));
+                        current_break_points.push(StartEndPointPair::new(start, end));
                         break_start.reset();
                         break_end.reset();
                     }
@@ -19214,7 +19458,7 @@ impl<'a> SectionReader<'a> {
                 }
                 170 => {
                     if let Some(v) = pair.as_i16() {
-                        line.path_type = mlt::MultiLeaderPathType::from(self.leader_code(
+                        line.path_type = MultiLeaderPathType::from(self.leader_code(
                             v,
                             &[0, 1, 2],
                             "read_mleader_leader_line.MultiLeaderPathType",
@@ -19253,14 +19497,14 @@ impl<'a> SectionReader<'a> {
                 93 => {
                     if let Some(v) = pair.as_i32() {
                         line.override_flags =
-                            mlt::LeaderLinePropertyOverrideFlags::from_bits_retain(v as u32);
+                            LeaderLinePropertyOverrideFlags::from_bits_retain(v as u32);
                     }
                 }
                 _ => {}
             }
         }
         if let (Some(start), Some(end)) = (break_start.get_point(), break_end.get_point()) {
-            current_break_points.push(mlt::StartEndPointPair::new(start, end));
+            current_break_points.push(StartEndPointPair::new(start, end));
         }
         if let Some(segment_index) = current_break_segment {
             line.break_infos.push(mlt::LeaderLineBreakInfo {
@@ -19443,11 +19687,11 @@ impl<'a> SectionReader<'a> {
 
     fn finalize_mline_vertex(
         &self,
-        vertices: &mut Vec<crate::entities::mline::MLineVertex>,
+        vertices: &mut Vec<MLineVertex>,
         pos: &PointReader,
         dir: &PointReader,
         miter: &PointReader,
-        segments: &mut Vec<crate::entities::mline::MLineSegment>,
+        segments: &mut Vec<MLineSegment>,
         params: &mut Vec<f64>,
         area_fill: &mut Vec<f64>,
         reading_params: &mut bool,
@@ -19725,6 +19969,11 @@ impl<'a> SectionReader<'a> {
         img.insertion_point = insertion_point.get_point().unwrap_or(Vector3::zero());
         img.u_vector = u_vector.get_point().unwrap_or(Vector3::new(1.0, 0.0, 0.0));
         img.v_vector = v_vector.get_point().unwrap_or(Vector3::new(0.0, 1.0, 0.0));
+        // The repeated first corner of a polygon is a DXF's only.
+        let ring = &mut img.clip_boundary.vertices;
+        if ring.len() > 3 && ring.first() == ring.last() {
+            ring.pop();
+        }
 
         Ok(Some(img))
     }
@@ -19785,7 +20034,7 @@ impl<'a> SectionReader<'a> {
         }
 
         // Normalise: strip "End-of-ACIS-data" / "End-of-ASM-data" terminator.
-        acis_data = crate::entities::solid3d::AcisData::strip_sat_terminator(&acis_data);
+        acis_data = AcisData::strip_sat_terminator(&acis_data);
 
         Ok((common, uid, acis_data, history_handle))
     }
@@ -19886,10 +20135,14 @@ impl<'a> SectionReader<'a> {
                         pair.as_double().unwrap_or(light.attenuation_end_limit)
                 }
                 50 if !in_photometric => {
-                    light.hotspot_angle = pair.as_double().unwrap_or(light.hotspot_angle)
+                    if let Some(angle) = pair.as_double() {
+                        light.hotspot_angle = angle.to_radians();
+                    }
                 }
                 51 if !in_photometric => {
-                    light.falloff_angle = pair.as_double().unwrap_or(light.falloff_angle)
+                    if let Some(angle) = pair.as_double() {
+                        light.falloff_angle = angle.to_radians();
+                    }
                 }
                 293 => light.cast_shadows = pair.as_i16().unwrap_or(0) != 0,
                 73 if !in_photometric => {
@@ -20376,7 +20629,7 @@ impl<'a> SectionReader<'a> {
             for (to, from) in target.iter_mut().zip(values.iter()) {
                 *to = *from;
             }
-            *target = crate::entities::surface::transpose_matrix(*target);
+            *target = surface::transpose_matrix(*target);
         };
         match &mut surface.surface_data {
             SurfaceData::Extruded {
@@ -20533,11 +20786,6 @@ impl<'a> SectionReader<'a> {
 
     /// Read a TABLE entity (basic properties)
     fn read_table_entity(&mut self) -> Result<Option<crate::entities::Table>> {
-        use crate::entities::table::{
-            CellContent, CellStateFlags, CellType, CellValueType, LegacyBorderOverrides,
-            LegacyTableStyleOverride, TableAttribute, TableCell, TableCellContentType, TableColumn,
-            TableRow, ValueUnitType,
-        };
 
         let mut insertion_point = PointReader::new();
         let mut horizontal = PointReader::new();
@@ -20575,13 +20823,13 @@ impl<'a> SectionReader<'a> {
             // A cell's own style code records its override bit, so the cell
             // writes back only what it overrides.
             if let (Some(c), false) = (cur.as_mut(), in_value) {
-                if let Some(bit) = crate::entities::table::cell_override_bit(pair.code) {
-                    let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
+                if let Some(bit) = table::cell_override_bit(pair.code) {
+                    let style = c.style.get_or_insert_with(CellStyle::new);
                     style.override_flags |= bit;
                     style.legacy_override_bits = true;
                     // The overridden properties, so the cell's own values win
                     // over the row, column and table styles.
-                    style.property_flags |= crate::entities::table::legacy_override_properties(bit);
+                    style.property_flags |= table::legacy_override_properties(bit);
                 }
             }
             match pair.code {
@@ -20864,7 +21112,7 @@ impl<'a> SectionReader<'a> {
                 170 => {
                     if let (Some(c), Some(v)) = (cur.as_mut(), pair.as_i16()) {
                         c.style
-                            .get_or_insert_with(crate::entities::CellStyle::new)
+                            .get_or_insert_with(CellStyle::new)
                             .alignment = v as i32;
                     }
                 }
@@ -20902,7 +21150,7 @@ impl<'a> SectionReader<'a> {
                 140 => {
                     if let (Some(c), Some(v)) = (cur.as_mut(), pair.as_double()) {
                         c.style
-                            .get_or_insert_with(crate::entities::CellStyle::new)
+                            .get_or_insert_with(CellStyle::new)
                             .text_height = v;
                     }
                 }
@@ -20955,7 +21203,7 @@ impl<'a> SectionReader<'a> {
                         if content.field_handle.is_none() {
                             content.content_type = TableCellContentType::Value;
                         }
-                        content.value = crate::entities::table::CellValue::new();
+                        content.value = CellValue::new();
                         in_value = true;
                     }
                 }
@@ -21036,7 +21284,7 @@ impl<'a> SectionReader<'a> {
                 7 => {
                     if let Some(c) = cur.as_mut() {
                         c.style
-                            .get_or_insert_with(crate::entities::CellStyle::new)
+                            .get_or_insert_with(CellStyle::new)
                             .text_style_name = pair.value_string.clone();
                     }
                 }
@@ -21074,7 +21322,7 @@ impl<'a> SectionReader<'a> {
                 }
                 63 | 64 | 65 | 66 | 68 | 69 => {
                     if let (Some(c), Some(value)) = (cur.as_mut(), pair.as_i16()) {
-                        let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
+                        let style = c.style.get_or_insert_with(CellStyle::new);
                         let color = Color::from_index(value);
                         match pair.code {
                             63 => style.background_color = color,
@@ -21096,7 +21344,7 @@ impl<'a> SectionReader<'a> {
                 }
                 275 | 276 | 278 | 279 => {
                     if let (Some(c), Some(value)) = (cur.as_mut(), pair.as_i16()) {
-                        let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
+                        let style = c.style.get_or_insert_with(CellStyle::new);
                         let border = match pair.code {
                             275 => &mut style.right_border,
                             276 => &mut style.bottom_border,
@@ -21117,7 +21365,7 @@ impl<'a> SectionReader<'a> {
                     let value = pair.as_bool().or_else(|| pair.as_i16().map(|v| v != 0));
                     if let (Some(c), Some(value)) = (cur.as_mut(), value) {
                         c.style
-                            .get_or_insert_with(crate::entities::CellStyle::new)
+                            .get_or_insert_with(CellStyle::new)
                             .fill_enabled = !value; // 283: background colour none
                     }
                 }
@@ -21133,7 +21381,7 @@ impl<'a> SectionReader<'a> {
                     if let (Some(c), Some(value)) =
                         (cur.as_mut(), pair.as_i16().map(|value| value != 0))
                     {
-                        let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
+                        let style = c.style.get_or_insert_with(CellStyle::new);
                         let border = match pair.code {
                             285 => &mut style.right_border,
                             286 => &mut style.bottom_border,
@@ -21163,7 +21411,7 @@ impl<'a> SectionReader<'a> {
                 // True color after a cell's 63-69 index color (that code + 358).
                 421 | 422 | 423 | 424 | 426 | 427 if cur.is_some() => {
                     if let (Some(c), Some(value)) = (cur.as_mut(), pair.as_i32()) {
-                        let style = c.style.get_or_insert_with(crate::entities::CellStyle::new);
+                        let style = c.style.get_or_insert_with(CellStyle::new);
                         let color = Color::from_true_color_value(value);
                         match pair.code {
                             421 => style.background_color = color,
@@ -21195,6 +21443,7 @@ impl<'a> SectionReader<'a> {
                 name: String::new(),
                 width: w,
                 style: None,
+                empty_style_type: None,
                 custom_data: 0,
                 custom_data_items: Vec::new(),
                 style_id: 0,
@@ -21211,6 +21460,7 @@ impl<'a> SectionReader<'a> {
                 height: h,
                 cells: Vec::new(),
                 style: None,
+                empty_style_type: None,
                 custom_data: 0,
                 custom_data_items: Vec::new(),
                 style_id: 0,
@@ -21245,13 +21495,19 @@ impl<'a> SectionReader<'a> {
 
     /// Read a PDF/DWF/DGN UNDERLAY entity
     fn read_underlay(&mut self, type_name: &str) -> Result<Option<Underlay>> {
-        use crate::entities::underlay::{UnderlayDisplayFlags, UnderlayType};
         let utype = match type_name {
             "DWFUNDERLAY" => UnderlayType::Dwf,
             "DGNUNDERLAY" => UnderlayType::Dgn,
             _ => UnderlayType::Pdf,
         };
         let mut underlay = Underlay::new(utype);
+        // AutoCAD leaves out the values that are its defaults, which are these.
+        underlay.flags = UnderlayDisplayFlags::CLIPPING
+            | UnderlayDisplayFlags::ON
+            | UnderlayDisplayFlags::ADJUST_FOR_BACKGROUND;
+        if utype != UnderlayType::Pdf {
+            (underlay.contrast, underlay.fade) = (75, 25);
+        }
         let mut insertion_point = PointReader::new();
         let mut normal = PointReader::new();
 
@@ -21705,9 +21961,9 @@ impl<'a> SectionReader<'a> {
     /// Read a PDF/DWF/DGN underlay definition object.
     fn read_underlay_definition(
         &mut self,
-        utype: crate::entities::underlay::UnderlayType,
-    ) -> Result<Option<crate::objects::UnderlayDefinition>> {
-        let mut def = crate::objects::UnderlayDefinition::new(utype);
+        utype: UnderlayType,
+    ) -> Result<Option<UnderlayDefinition>> {
+        let mut def = UnderlayDefinition::new(utype);
         let mut in_reactors = false;
         let mut xdata_app = String::new();
 
@@ -21920,7 +22176,7 @@ impl<'a> SectionReader<'a> {
                 171 => {
                     if let Some(v) = pair.as_i16() {
                         style.multileader_draw_order =
-                            crate::objects::MultiLeaderDrawOrderType::from(self.leader_code(
+                            MultiLeaderDrawOrderType::from(self.leader_code(
                                 v,
                                 &[0, 1],
                                 "read_multileader_style.LeaderDrawOrderType",
@@ -21930,7 +22186,7 @@ impl<'a> SectionReader<'a> {
                 172 => {
                     if let Some(v) = pair.as_i16() {
                         style.leader_draw_order =
-                            crate::objects::LeaderDrawOrderType::from(self.leader_code(
+                            LeaderDrawOrderType::from(self.leader_code(
                                 v,
                                 &[0, 1],
                                 "read_multileader_style.LeaderDrawOrderType",
@@ -22107,38 +22363,38 @@ impl<'a> SectionReader<'a> {
                 }
                 70 => {
                     if let Some(v) = pair.as_i32() {
-                        ps.flags = crate::objects::PlotFlags::from_bits(v);
+                        ps.flags = PlotFlags::from_bits(v);
                     }
                 }
                 72 => {
                     if let Some(v) = pair.as_i16() {
-                        ps.paper_units = crate::objects::PlotPaperUnits::from_code(v);
+                        ps.paper_units = PlotPaperUnits::from_code(v);
                     }
                 }
                 73 => {
                     if let Some(v) = pair.as_i16() {
-                        ps.rotation = crate::objects::PlotRotation::from_code(v);
+                        ps.rotation = PlotRotation::from_code(v);
                     }
                 }
                 74 => {
                     if let Some(v) = pair.as_i16() {
-                        ps.plot_type = crate::objects::PlotType::from_code(v);
+                        ps.plot_type = PlotType::from_code(v);
                     }
                 }
                 75 => {
                     if let Some(v) = pair.as_i16() {
-                        ps.scale_type = crate::objects::ScaledType::from_code(v);
+                        ps.scale_type = ScaledType::from_code(v);
                     }
                 }
                 76 => {
                     if let Some(v) = pair.as_i16() {
-                        ps.shade_plot_mode = crate::objects::ShadePlotMode::from_code(v);
+                        ps.shade_plot_mode = ShadePlotMode::from_code(v);
                     }
                 }
                 77 => {
                     if let Some(v) = pair.as_i16() {
                         ps.shade_plot_resolution =
-                            crate::objects::ShadePlotResolutionLevel::from_code(v);
+                            ShadePlotResolutionLevel::from_code(v);
                     }
                 }
                 78 => {
@@ -22299,7 +22555,7 @@ impl<'a> SectionReader<'a> {
                 }
                 62 | 63 => {
                     if let (Some(row), Some(v)) = (rows.last_mut(), pair.as_i16()) {
-                        let color = Color::from_index(if v > 256 { v & 0xff } else { v });
+                        let color = Color::from_index(if v > 257 { v & 0xff } else { v });
                         if pair.code == 62 {
                             row.text_color = color;
                         } else {
@@ -22484,7 +22740,7 @@ impl<'a> SectionReader<'a> {
     /// Read a SORTENTSTABLE object
     fn read_sort_entities_table(
         &mut self,
-        version: crate::types::DxfVersion,
+        version: DxfVersion,
     ) -> Result<Option<SortEntitiesTable>> {
         let mut raw_dxf_codes = Vec::new();
 
@@ -22549,17 +22805,18 @@ impl<'a> SectionReader<'a> {
 /// never ending a chunk on a caret (ezdxf).
 fn push_geodata_chunk(definition: &mut String, chunk: &str) {
     if definition.ends_with('^') {
-        let control = match chunk.as_bytes().first() {
-            Some(b'J') => Some('\n'),
-            Some(b'M') => Some('\r'),
-            Some(b'I') => Some('\t'),
-            Some(b' ') => Some('^'),
+        let mut chars = chunk.chars();
+        let control = match chars.next() {
+            Some('J') => Some('\n'),
+            Some('M') => Some('\r'),
+            Some('I') => Some('\t'),
+            Some(' ') => Some('^'),
             _ => None,
         };
         if let Some(control) = control {
             definition.pop();
             definition.push(control);
-            definition.push_str(&chunk[1..]);
+            definition.push_str(chars.as_str());
             return;
         }
     }
@@ -22777,7 +23034,7 @@ mod tests {
     #[test]
     fn test_dxf_roundtrip_line_normal() {
         let mut doc = CadDocument::new();
-        let mut line = crate::entities::line::Line::new();
+        let mut line = Line::new();
         line.start = Vector3::new(1.0, 2.0, 3.0);
         line.end = Vector3::new(4.0, 5.0, 6.0);
         line.normal = Vector3::new(0.0, 1.0, 0.0);
@@ -22804,7 +23061,7 @@ mod tests {
     #[test]
     fn test_dxf_roundtrip_circle_normal() {
         let mut doc = CadDocument::new();
-        let mut circle = crate::entities::circle::Circle::new();
+        let mut circle = Circle::new();
         circle.center = Vector3::new(10.0, 20.0, 0.0);
         circle.radius = 5.0;
         circle.normal = Vector3::new(0.0, 0.0, -1.0);
@@ -22826,7 +23083,7 @@ mod tests {
     #[test]
     fn test_dxf_roundtrip_arc_normal() {
         let mut doc = CadDocument::new();
-        let mut arc = crate::entities::arc::Arc::new();
+        let mut arc = Arc::new();
         arc.center = Vector3::new(0.0, 0.0, 0.0);
         arc.radius = 10.0;
         arc.start_angle = 0.0;
@@ -22851,7 +23108,7 @@ mod tests {
         use crate::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 
         let mut doc = CadDocument::new();
-        let mut text = crate::entities::text::Text::new();
+        let mut text = Text::new();
         text.value = "Hello".to_string();
         text.insertion_point = Vector3::new(1.0, 2.0, 3.0);
         text.alignment_point = Some(Vector3::new(10.0, 20.0, 0.0));
@@ -23036,7 +23293,7 @@ mod tests {
         use crate::entities::mtext::{AttachmentPoint, DrawingDirection};
 
         let mut doc = CadDocument::new();
-        let mut mtext = crate::entities::mtext::MText::new();
+        let mut mtext = MText::new();
         mtext.value = "Multi\\Pline".to_string();
         mtext.insertion_point = Vector3::new(5.0, 10.0, 0.0);
         mtext.height = 3.0;
@@ -23066,12 +23323,12 @@ mod tests {
     #[test]
     fn test_dxf_mtext_true_color_background_writes_index_too() {
         let mut doc = CadDocument::new();
-        let mut mtext = crate::entities::mtext::MText::new();
+        let mut mtext = MText::new();
         mtext.value = "bg".to_string();
         mtext.height = 2.5;
         mtext.background_fill_flags = 1;
         mtext.background_scale = 1.5;
-        mtext.background_color = crate::types::Color::Rgb {
+        mtext.background_color = Color::Rgb {
             r: 255,
             g: 128,
             b: 0,
@@ -23103,7 +23360,7 @@ mod tests {
         if let EntityType::MText(ref m) = entities[0] {
             assert_eq!(
                 m.background_color,
-                crate::types::Color::Rgb {
+                Color::Rgb {
                     r: 255,
                     g: 128,
                     b: 0
@@ -23384,7 +23641,7 @@ mod tests {
     #[test]
     fn test_dxf_roundtrip_linetype_and_scale() {
         let mut doc = CadDocument::new();
-        let mut line = crate::entities::line::Line::new();
+        let mut line = Line::new();
         line.start = Vector3::new(0.0, 0.0, 0.0);
         line.end = Vector3::new(10.0, 0.0, 0.0);
         line.common.linetype = "DASHED".to_string();
@@ -23415,7 +23672,7 @@ mod tests {
     #[test]
     fn test_binary_dxf_roundtrip_line() {
         let mut doc = CadDocument::new();
-        let mut line = crate::entities::line::Line::new();
+        let mut line = Line::new();
         line.start = Vector3::new(1.0, 2.0, 3.0);
         line.end = Vector3::new(4.0, 5.0, 6.0);
         line.thickness = 1.5;
@@ -23436,7 +23693,7 @@ mod tests {
     #[test]
     fn test_binary_dxf_roundtrip_mtext_newlines() {
         let mut doc = CadDocument::new();
-        let mut mtext = crate::entities::mtext::MText::new();
+        let mut mtext = MText::new();
         mtext.value = "Hello\nWorld".to_string();
         mtext.insertion_point = Vector3::new(10.0, 20.0, 0.0);
         doc.push_entity(EntityType::MText(Box::new(mtext)));
@@ -23455,7 +23712,7 @@ mod tests {
     #[test]
     fn test_binary_dxf_roundtrip_circle() {
         let mut doc = CadDocument::new();
-        let mut circle = crate::entities::circle::Circle::new();
+        let mut circle = Circle::new();
         circle.center = Vector3::new(5.0, 10.0, 0.0);
         circle.radius = 3.5;
         doc.push_entity(EntityType::Circle(circle));
@@ -23507,10 +23764,10 @@ mod tests {
         use crate::objects::ObjectType;
 
         let mut doc = CadDocument::new();
-        let h = crate::types::Handle::new(0xC1);
+        let h = Handle::new(0xC1);
         doc.objects.insert(
             h,
-            ObjectType::SpatialFilter(Box::new(crate::objects::SpatialFilter::new())),
+            ObjectType::SpatialFilter(Box::new(SpatialFilter::new())),
         );
         let bytes = crate::io::dxf::writer::DxfWriter::new(&doc)
             .write_to_vec()
@@ -23588,12 +23845,12 @@ mod tests {
         use crate::types::Matrix4;
 
         let mut doc = CadDocument::new();
-        let h = crate::types::Handle::new(0xAB);
+        let h = Handle::new(0xAB);
         let mut sf = SpatialFilter::new();
         sf.handle = h;
         sf.boundary_points = vec![
-            crate::types::Vector2::new(210.0, 160.0),
-            crate::types::Vector2::new(240.0, 190.0),
+            Vector2::new(210.0, 160.0),
+            Vector2::new(240.0, 190.0),
         ];
         sf.inverse_block_transform = Matrix4 {
             m: [
@@ -23619,4 +23876,20 @@ mod tests {
             ]
         );
     }
+}
+
+/// The toolset and C++ class of a custom DXF class, when this build reads
+/// that toolset. The CLASSES entry decides; a class the section does not list
+/// goes by its DXF name.
+fn dxf_toolset_class(
+    classes: &crate::classes::DxfClassCollection,
+    dxf_name: &str,
+) -> Option<(crate::classes::Toolset, String)> {
+    let (cpp, app) = classes
+        .get_by_name(dxf_name)
+        .map(|class| (class.cpp_class_name.as_str(), class.application_name.as_str()))
+        .unwrap_or(("", ""));
+    crate::classes::toolset_of(dxf_name, cpp, app)
+        .filter(|toolset| toolset.enabled())
+        .map(|toolset| (toolset, cpp.to_string()))
 }

@@ -8,8 +8,9 @@
 //! and attribute vocabulary is the format's grammar). The installed-catalog
 //! gate carries no vendor GUIDs either: it finds each identity by the
 //! row-pick fields and the size name the in-DWG definition replays.
+#![cfg(feature = "civil")]
 
-use acadrust::classes::civil::partcatalog::{CatalogSet, PartFamily, Row, Value};
+use acadrust::classes::aec::civil::partcatalog::{CatalogSet, PartFamily, Row, Value};
 use std::path::Path;
 
 /// A hand-written manifest: one chapter, one part, invented ids and names.
@@ -180,7 +181,7 @@ const IDENTITIES: &[Identity] = &[
 /// table's choices column) falls back to the column's choices; a
 /// cross-product row's pick is its value, so rows differing only in a
 /// pick the size name does not show stay apart.
-fn agrees(r: &Row, column: &str, value: f64) -> bool {
+fn agrees(r: &Row<'_>, column: &str, value: f64) -> bool {
     match r.value(column) {
         Ok(v) => v.number() == Some(value),
         Err(_) => r.choices(column).is_some_and(|ch| ch.iter().any(|v| v.number() == Some(value))),

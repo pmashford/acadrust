@@ -875,11 +875,7 @@ impl MTextParser {
     fn parse_height_code(&mut self) {
         let value_str = self.parse_semicolon_value_or_x();
         let is_relative = value_str.ends_with('x') || value_str.ends_with('X');
-        let num_str = if is_relative {
-            &value_str[..value_str.len() - 1]
-        } else {
-            &value_str
-        };
+        let num_str = value_str.strip_suffix(['x', 'X']).unwrap_or(&value_str);
 
         if let Ok(f) = num_str.trim().parse::<f64>() {
             // Relative multiplies the current height, preserving whether that
@@ -902,11 +898,7 @@ impl MTextParser {
     fn parse_width_code(&mut self) {
         let value_str = self.parse_semicolon_value_or_x();
         let is_relative = value_str.ends_with('x') || value_str.ends_with('X');
-        let num_str = if is_relative {
-            &value_str[..value_str.len() - 1]
-        } else {
-            &value_str
-        };
+        let num_str = value_str.strip_suffix(['x', 'X']).unwrap_or(&value_str);
 
         if let Ok(f) = num_str.trim().parse::<f64>() {
             if is_relative {
@@ -922,11 +914,7 @@ impl MTextParser {
     fn parse_tracking_code(&mut self) {
         let value_str = self.parse_semicolon_value_or_x();
         let is_relative = value_str.ends_with('x') || value_str.ends_with('X');
-        let num_str = if is_relative {
-            &value_str[..value_str.len() - 1]
-        } else {
-            &value_str
-        };
+        let num_str = value_str.strip_suffix(['x', 'X']).unwrap_or(&value_str);
 
         if let Ok(f) = num_str.trim().parse::<f64>() {
             if is_relative {
@@ -1168,14 +1156,15 @@ impl MTextParser {
                 let mut part_index = 0;
                 while part_index < parts.len() {
                     let part = parts[part_index];
-                    let (prefix, num) = match part.chars().next() {
-                        Some('c') | Some('C') => (b'c', &part[1..]),
-                        Some('r') | Some('R') => (b'r', &part[1..]),
+                    let mut part_chars = part.chars();
+                    let (prefix, num) = match part_chars.next() {
+                        Some('c') | Some('C') => (b'c', part_chars.as_str()),
+                        Some('r') | Some('R') => (b'r', part_chars.as_str()),
                         // A decimal stop names its alignment character right
                         // after `D` (`.` or `,`); the position follows it, so
                         // `D.2` is a decimal stop at 2 (aligning on `.`), not 0.2.
                         Some('d') | Some('D') => {
-                            let rest = &part[1..];
+                            let rest = part_chars.as_str();
                             if rest.is_empty()
                                 && part_index + 1 < parts.len()
                                 && parts[part_index + 1].parse::<f64>().is_ok()

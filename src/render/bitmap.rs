@@ -6,7 +6,9 @@
 //! stand-in picture is substituted.
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+#[cfg(feature = "render")]
+use std::io::Cursor;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -240,6 +242,9 @@ fn header_size(path: &Path) -> Result<(u32, u32), Option<&'static str>> {
         .map_err(|_error| None)?;
     if is_container(&start) {
         let reason = Some(undecoded(&start));
+        #[cfg(not(feature = "render"))]
+        return Err(reason);
+        #[cfg(feature = "render")]
         return image::ImageReader::open(path)
             .map_err(|_error| None)?
             .with_guessed_format()
@@ -295,6 +300,13 @@ fn is_container(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"MM\0*")
 }
 
+/// The picture formats are read by the `image` crate, which `render` brings.
+#[cfg(not(feature = "render"))]
+fn decode_container(_bytes: &[u8]) -> Result<RgbaImage, &'static str> {
+    Err("raster image decoding requires the render feature")
+}
+
+#[cfg(feature = "render")]
 fn decode_container(bytes: &[u8]) -> Result<RgbaImage, &'static str> {
     let reason = undecoded(bytes);
     let reader = image::ImageReader::new(Cursor::new(bytes))
@@ -433,7 +445,7 @@ fn adjusted_values(brightness: u8, contrast: u8) -> [u8; 256] {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "render"))]
 mod tests {
     use super::*;
 

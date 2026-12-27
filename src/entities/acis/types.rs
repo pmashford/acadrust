@@ -491,6 +491,7 @@ fn sab_string_bytes_exact(tag: u8, data: &[u8]) -> Option<&[u8]> {
         1 => data[0] as usize,
         2 => u16::from_le_bytes(data[..2].try_into().ok()?) as usize,
         4 => u32::from_le_bytes(data[..4].try_into().ok()?) as usize,
+        #[expect(clippy::unreachable, reason = "`prefix` is 1, 2 or 4, set above")]
         _ => unreachable!(),
     };
     let bytes = &data[prefix..];
@@ -3744,11 +3745,9 @@ impl SatDocument {
     /// be preserved in SAB output.
     fn is_core_geometry_type(entity_type: &str) -> bool {
         // Get the base type (last segment after hyphen split)
-        let base = if let Some(pos) = entity_type.rfind('-') {
-            &entity_type[pos + 1..]
-        } else {
-            entity_type
-        };
+        let base = entity_type
+            .rsplit_once('-')
+            .map_or(entity_type, |(_, base)| base);
 
         matches!(
             base,
@@ -4164,7 +4163,7 @@ mod serde_tests {
             1 => vec![value.len() as u8],
             2 => (value.len() as u16).to_le_bytes().to_vec(),
             4 => (value.len() as u32).to_le_bytes().to_vec(),
-            _ => unreachable!(),
+            _ => panic!("a count prefix is 1, 2 or 4 bytes, not {prefix_size}"),
         };
         data.extend_from_slice(value.as_bytes());
         data

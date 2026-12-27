@@ -8,6 +8,8 @@
 //! name. This crate's reader numbers bare records from BLOCK_CONTROL and does
 //! not notice; a reader that names a definition after its marker sees them all
 //! under one name.
+
+#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
 use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 
@@ -108,7 +110,8 @@ fn resaved_autocad_drawing_keeps_its_anonymous_markers() {
     }
 }
 
-const NAMES: [&str; 5] = ["*D1", "*D2", "*D3", "*U4", "*U5"];
+/// Numbered as a reader counts them: by their place in BLOCK_CONTROL.
+const NAMES: [&str; 5] = ["*D0", "*D1", "*D2", "*U3", "*U4"];
 
 /// Three dimension blocks and two anonymous insert blocks, each holding a
 /// line of its own, referenced from model space.
@@ -161,5 +164,29 @@ fn anonymous_definitions_of_one_kind_keep_distinct_markers() {
             NAMES.len(),
             "{version:?}: one marker name per definition"
         );
+    }
+}
+
+/// A definition removed before others moves their numbers down in
+/// BLOCK_CONTROL, and their markers say the numbers a reader counts.
+#[test]
+fn markers_follow_a_removed_definition() {
+    for version in VERSIONS {
+        let mut doc = drawing(version);
+        doc.block_records.remove("*D1");
+        let bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let back = DwgReader::from_stream(Cursor::new(&bytes)).read().unwrap();
+        let stored = stored_names(&bytes);
+        for name in ["*D0", "*D2", "*U3", "*U4"] {
+            let handle = doc.block_records.get(name).unwrap().handle;
+            let read = back.block_records.iter().find(|record| record.handle == handle).unwrap();
+            assert_eq!(
+                stored[&handle.value()],
+                anonymous(&name[..2], &read.name),
+                "{version:?}: {name}"
+            );
+        }
+        let moved = doc.block_records.get("*D2").unwrap().handle.value();
+        assert_eq!(stored[&moved], anonymous("*D", "*D1"), "{version:?}");
     }
 }

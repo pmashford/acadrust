@@ -184,7 +184,7 @@ fn table_section_to_dxf(
         out.push_str(if index == 0 {
             "BLOCK_RECORD"
         } else {
-            crate::io::dwg::r12::header::TABLE_NAMES[index]
+            header::TABLE_NAMES[index]
         });
         write!(out, "\n5\n{:X}", handles.control(index)).unwrap();
         out.push_str("\n70\n");
@@ -412,7 +412,7 @@ pub(crate) fn read_document(
         .map(|layer| (crate::tables::normalize_name(&layer.name), layer.handle))
         .collect();
     for entity in document.entities_mut_keep_raw() {
-        if let crate::entities::EntityType::Viewport(viewport) = entity {
+        if let EntityType::Viewport(viewport) = entity {
             crate::io::dwg::legacy_viewport::restore_r12(viewport, |name| {
                 layer_handles
                     .get(&crate::tables::normalize_name(name))
@@ -489,7 +489,7 @@ pub(crate) fn read_document(
             .and_then(|record| u64::from_str_radix(record.string(5), 16).ok())
             .map(Handle::new)
             .unwrap_or(Handle::NULL);
-        if let Some(crate::entities::EntityType::Viewport(viewport)) =
+        if let Some(EntityType::Viewport(viewport)) =
             document.get_entity_mut(vx.viewport)
         {
             viewport.status.is_on = vx.is_on;
@@ -499,6 +499,30 @@ pub(crate) fn read_document(
     }
     document.synchronize_handle_allocator();
     document.dwg_source_version = Some(DxfVersion::AC1009);
+    // A native paper space row may point to a numbered BLOCK marker.
+    // The DXF bridge exposes the marker as the definition name. Keep the
+    // association by native address rather than inferring a numeric suffix.
+    for row in &table_records[0] {
+        if !row.string(2).eq_ignore_ascii_case("*PAPER_SPACE") || !row.has(90) {
+            continue;
+        }
+        let offset = row.integer(90, 0) as u32 & 0x3fff_ffff;
+        let Some(address) = header.layout.blocks_start.checked_add(offset) else {
+            continue;
+        };
+        let Some(marker) = blocks
+            .iter()
+            .find(|b| b.kind == "BLOCK" && b.native_address == Some(address))
+        else {
+            continue;
+        };
+        if let Some(definition) = document.block_records.get(marker.string(2)) {
+            document.r12_paper_markers.insert(
+                definition.handle,
+                (definition.name.clone(), row.string(2).to_owned()),
+            );
+        }
+    }
     document.r12_header_raw = Some(header.raw);
     document.r12_table_usage = table_usage;
     document.r12_block_tags = table_records[0]
@@ -592,7 +616,7 @@ fn adopt_distinct_block_names(
 ) -> HashMap<u32, String> {
     // Only duplicated table names lose their index identity. A unique name
     // stays as stored so a differing BLOCK string cannot rename another block.
-    let mut counts = std::collections::HashMap::<String, usize>::new();
+    let mut counts = HashMap::<String, usize>::new();
     for row in rows.iter() {
         *counts
             .entry(row.string(2).to_ascii_uppercase())
@@ -684,7 +708,15 @@ fn complete_table_records(document: &CadDocument, records: &mut DxfRecords) {
         let Ok(handle) = u64::from_str_radix(record.string(5), 16) else {
             continue;
         };
-        record.native_block_tag = document.r12_block_tags.get(&Handle::new(handle)).copied();
+        let handle = Handle::new(handle);
+        record.native_block_tag = document.r12_block_tags.get(&handle).copied();
+        if let Some((_, original)) = document
+            .r12_paper_markers
+            .get(&handle)
+            .filter(|(name, _)| name == record.string(2))
+        {
+            record.native_block_name = Some(original.clone());
+        }
     }
     let system_space = |name: &str| {
         name.eq_ignore_ascii_case("*MODEL_SPACE") || name.eq_ignore_ascii_case("*PAPER_SPACE")
@@ -694,12 +726,13 @@ fn complete_table_records(document: &CadDocument, records: &mut DxfRecords) {
         !record.string(2).eq_ignore_ascii_case("BYLAYER")
             && !record.string(2).eq_ignore_ascii_case("BYBLOCK")
     });
-    // `AcadAnnotative` is synthesized for newer documents. Keep it when the
-    // drawing's extended data actually names the application; otherwise the
-    // entity encoder cannot resolve that reference.
+    // The native usage word distinguishes imported rows from defaults
+    // synthesized by the DXF bridge. Keep even unused imported registrations.
     let keep_annotative = records_reference_application(records, "ACADANNOTATIVE");
     records.tables[7].retain(|record| {
-        keep_annotative || !record.string(2).eq_ignore_ascii_case("ACADANNOTATIVE")
+        record.native_table_usage.is_some()
+            || keep_annotative
+            || !record.string(2).eq_ignore_ascii_case("ACADANNOTATIVE")
     });
     let mut in_system_space = false;
     records.blocks.retain(|record| {
@@ -778,8 +811,8 @@ fn prepare_compound_handles(document: &CadDocument, records: &mut [EntityRecord]
         if matches!(record.kind.as_str(), "INSERT" | "POLYLINE") {
             let handle = u64::from_str_radix(record.string(5), 16).unwrap_or(0);
             seqend = match document.get_entity(Handle::new(handle)) {
-                Some(crate::entities::EntityType::Insert(insert)) => insert.seqend_handle,
-                Some(crate::entities::EntityType::PolyfaceMesh(mesh)) => mesh.seqend_handle,
+                Some(EntityType::Insert(insert)) => insert.seqend_handle,
+                Some(EntityType::PolyfaceMesh(mesh)) => mesh.seqend_handle,
                 _ => None,
             };
         } else if record.kind == "SEQEND" {
@@ -797,7 +830,7 @@ fn prepare_viewport_xdata(document: &CadDocument, records: &mut [EntityRecord]) 
         .filter(|record| record.kind == "VIEWPORT")
     {
         let handle = u64::from_str_radix(record.string(5), 16).unwrap_or(0);
-        if let Some(crate::entities::EntityType::Viewport(viewport)) =
+        if let Some(EntityType::Viewport(viewport)) =
             document.get_entity(Handle::new(handle))
         {
             let mut native = EntityRecord::new("VIEWPORT");

@@ -928,6 +928,23 @@ pub(crate) fn read_proxy_payload(
     crate::objects::ProxyPayload,
     Vec<crate::objects::ProxyObjectReference>,
 ) {
+    let (payload, text, object_ids, _) = read_proxy_payload_formed(reader, current_handle);
+    (payload, text, object_ids)
+}
+
+/// [`read_proxy_payload`] with the form each object reference's bytes used
+/// (see [`crate::io::dwg::dwg_reference_type::HandleRefForm`]), parallel to
+/// the returned references. A reference the reader cannot interpret carries
+/// no form.
+pub(crate) fn read_proxy_payload_formed(
+    reader: &mut DwgMergedReader,
+    current_handle: u64,
+) -> (
+    crate::objects::ProxyPayload,
+    crate::objects::ProxyPayload,
+    Vec<crate::objects::ProxyObjectReference>,
+    Vec<Option<crate::io::dwg::dwg_reference_type::HandleRefForm>>,
+) {
     let object_data_bits = reader.main_remaining_bits() as u32;
     let mut object_data = vec![0u8; object_data_bits.div_ceil(8) as usize];
     let whole = object_data_bits as usize / 8;
@@ -946,6 +963,7 @@ pub(crate) fn read_proxy_payload(
         }
     }
     let mut object_ids = Vec::new();
+    let mut object_id_forms = Vec::new();
     // R2010+ records carry the exact handle-stream length in the object
     // framing. The backing byte slice is rounded up, so using its full
     // length would interpret padding bits as another object reference.
@@ -958,7 +976,7 @@ pub(crate) fn read_proxy_payload(
     let mut handle_remaining = handle_bits.min(handle_start);
     while handle_remaining >= 8 {
         let before = reader.handle_remaining_bits();
-        let (handle, reference_type) = reader.read_handle_reference(current_handle);
+        let (handle, reference_type, form) = reader.read_handle_reference_formed(current_handle);
         let consumed = before.saturating_sub(reader.handle_remaining_bits());
         if consumed <= 0 || consumed > handle_remaining {
             break;
@@ -985,11 +1003,13 @@ pub(crate) fn read_proxy_payload(
             handle: Handle::from(handle),
             kind,
         });
+        object_id_forms.push(form);
     }
     (
         crate::objects::ProxyPayload::from_bits(&object_data, object_data_bits),
         crate::objects::ProxyPayload::from_bits(&text_data, text_data_bits),
         object_ids,
+        object_id_forms,
     )
 }
 
@@ -1670,7 +1690,7 @@ fn read_mtext_layout(
     let drawing_direction = reader.read_bit_short();
     let extents_height = reader.read_bit_double();
     let extents_width = reader.read_bit_double();
-    let value = reader.read_variable_text();
+    let value = reader.read_mtext_text();
 
     let style_handle = reader.read_handle();
 
@@ -1942,7 +1962,8 @@ pub fn read_tolerance(reader: &mut DwgMergedReader, version: DwgVersion) -> Tole
             reader.read_bit_double(),
         )
     } else {
-        (0, 0.18, 0.09)
+        // R2000 and later store neither: the dimension style rules.
+        (0, 0.0, 0.0)
     };
 
     let insertion_point = reader.read_3bit_double();
@@ -2161,7 +2182,7 @@ pub struct HatchData {
     pub gradient_shift: f64,
     pub gradient_single_color: bool,
     pub gradient_tint: f64,
-    pub gradient_colors: Vec<(f64, crate::types::Color, Option<String>, Option<String>)>,
+    pub gradient_colors: Vec<(f64, Color, Option<String>, Option<String>)>,
     pub gradient_name: String,
     pub elevation: f64,
     pub normal: Vector3,
@@ -2218,7 +2239,7 @@ pub struct ViewportData {
     pub default_lighting_type: u8,
     pub brightness: f64,
     pub contrast: f64,
-    pub ambient_color: crate::types::Color,
+    pub ambient_color: Color,
 }
 
 #[derive(Debug, Clone)]
@@ -2237,7 +2258,7 @@ pub struct Polyline2DData {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vertex2DData {
-    pub handle: crate::types::Handle,
+    pub handle: Handle,
     pub flags: u8,
     pub x: f64,
     pub y: f64,
@@ -2260,7 +2281,7 @@ pub struct Polyline3DData {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vertex3DData {
-    pub handle: crate::types::Handle,
+    pub handle: Handle,
     pub flags: u8,
     pub position: Vector3,
 }
@@ -3021,7 +3042,7 @@ pub fn read_viewport(
             let ambient = reader.read_cm_color();
             (dl, dlt, br, co, ambient)
         } else {
-            (false, 0, 0.0, 0.0, crate::types::Color::from_index(0))
+            (false, 0, 0.0, 0.0, Color::from_index(0))
         };
 
     ViewportData {
@@ -3107,7 +3128,7 @@ pub fn read_vertex2d(reader: &mut DwgMergedReader, version: DwgVersion) -> Verte
     };
     let tangent_dir = reader.read_bit_double();
     Vertex2DData {
-        handle: crate::types::Handle::NULL,
+        handle: Handle::NULL,
         flags,
         x,
         y,
@@ -3139,7 +3160,7 @@ pub fn read_vertex3d(reader: &mut DwgMergedReader) -> Vertex3DData {
     let flags = reader.read_byte();
     let position = reader.read_3bit_double();
     Vertex3DData {
-        handle: crate::types::Handle::NULL,
+        handle: Handle::NULL,
         flags,
         position,
     }
@@ -3158,7 +3179,7 @@ pub fn read_polyface_mesh(reader: &mut DwgMergedReader, version: DwgVersion) -> 
 
 /// Face record data from OBJ_VERTEX_PFACE_FACE (type 14).
 pub struct PfaceFaceData {
-    pub handle: crate::types::Handle,
+    pub handle: Handle,
     pub index1: i16,
     pub index2: i16,
     pub index3: i16,
@@ -3173,7 +3194,7 @@ pub fn read_pface_face(reader: &mut DwgMergedReader) -> PfaceFaceData {
     let index3 = reader.read_bit_short();
     let index4 = reader.read_bit_short();
     PfaceFaceData {
-        handle: crate::types::Handle::NULL,
+        handle: Handle::NULL,
         index1,
         index2,
         index3,
@@ -3451,6 +3472,7 @@ pub struct TableEntityData {
     pub description: String,
     pub field_handles: Vec<Handle>,
     pub base_style: Option<CellStyle>,
+    pub empty_base_style_type: Option<i32>,
     pub merged_ranges: Vec<crate::entities::table::CellRange>,
     pub break_options: i32,
     pub break_flow_direction: i32,
@@ -3590,7 +3612,7 @@ fn read_border(reader: &mut DwgMergedReader) -> CellBorder {
     // Linked/formatted table data always carries the full CMTC payload,
     // including when the object is down-saved into an AC1014/AC1015 file.
     border.color = reader.read_cm_true_color();
-    border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_long() as i16);
+    border.line_weight = LineWeight::from_value(reader.read_bit_long() as i16);
     let line_type = reader.read_handle();
     border.line_type_handle = (line_type != 0).then(|| Handle::from(line_type));
     border.invisible = reader.read_bit_long() != 0;
@@ -3651,11 +3673,13 @@ fn read_cell_content_geometry(reader: &mut DwgMergedReader) -> CellContentGeomet
     }
 }
 
-fn read_cell_style(reader: &mut DwgMergedReader) -> Option<CellStyle> {
+fn read_cell_style(reader: &mut DwgMergedReader) -> (Option<CellStyle>, Option<i32>) {
     let style_type = reader.read_bit_long();
     let data_flags = reader.read_bit_short();
     if data_flags == 0 {
-        return None;
+        // The type precedes the flag. Preserve even zero and unknown BL values
+        // without turning an inherited format into a local override.
+        return (None, Some(style_type));
     }
     let mut style = CellStyle::new();
     style.style_type = CellStyleType::from(style_type as u8);
@@ -3701,7 +3725,7 @@ fn read_cell_style(reader: &mut DwgMergedReader) -> Option<CellStyle> {
             }
         }
     }
-    Some(style)
+    (Some(style), None)
 }
 
 pub(super) fn read_custom_table_data(
@@ -3794,7 +3818,7 @@ fn read_table_cell(reader: &mut DwgMergedReader, version: DwgVersion) -> TableCe
     {
         cell.cell_type = CellType::Block;
     }
-    cell.style = read_cell_style(reader);
+    (cell.style, cell.empty_style_type) = read_cell_style(reader);
     cell.style_id = reader.read_bit_long();
     let has_geometry = reader.read_bit_long();
     if has_geometry != 0 {
@@ -3829,7 +3853,7 @@ pub(crate) fn read_table_content(
     Vec<TableColumn>,
     Vec<TableRow>,
     Vec<Handle>,
-    Option<CellStyle>,
+    (Option<CellStyle>, Option<i32>),
     Vec<crate::entities::table::CellRange>,
     u64,
 ) {
@@ -3846,13 +3870,14 @@ pub(crate) fn read_table_content(
         for _ in 0..ndata {
             custom_data_items.push(read_custom_table_data(reader, version));
         }
-        let style = read_cell_style(reader);
+        let (style, empty_style_type) = read_cell_style(reader);
         let style_id = reader.read_bit_long();
         let width = reader.read_bit_double();
         columns.push(TableColumn {
             name,
             width,
             style,
+            empty_style_type,
             custom_data,
             custom_data_items,
             style_id,
@@ -3873,13 +3898,14 @@ pub(crate) fn read_table_content(
         for _ in 0..ndata {
             custom_data_items.push(read_custom_table_data(reader, version));
         }
-        let style = read_cell_style(reader);
+        let (style, empty_style_type) = read_cell_style(reader);
         let style_id = reader.read_bit_long();
         let height = reader.read_bit_double();
         rows.push(TableRow {
             height,
             cells,
             style,
+            empty_style_type,
             custom_data,
             custom_data_items,
             style_id,
@@ -4015,7 +4041,7 @@ fn read_table_cell_data(
                 border.color = reader.read_cm_true_color();
             }
             if flags & (0x400 << edge) != 0 {
-                border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_short());
+                border.line_weight = LineWeight::from_value(reader.read_bit_short());
             }
             if flags & (0x4000 << edge) != 0 {
                 border.invisible = reader.read_bit_short() != 0;
@@ -4145,6 +4171,7 @@ pub fn read_table(
     let mut description = String::new();
     let mut field_handles = Vec::new();
     let mut base_style = None;
+    let mut empty_base_style_type = None;
     let mut merged_ranges = Vec::new();
     let mut break_options = 0;
     let mut break_flow_direction = 0;
@@ -4179,7 +4206,7 @@ pub fn read_table(
         columns = cols;
         rows = rws;
         field_handles = fields;
-        base_style = table_style;
+        (base_style, empty_base_style_type) = table_style;
         merged_ranges = ranges;
         style_handle = sh;
 
@@ -4228,6 +4255,7 @@ pub fn read_table(
                 name: String::new(),
                 width,
                 style: None,
+                empty_style_type: None,
                 custom_data: 0,
                 custom_data_items: Vec::new(),
                 style_id: 0,
@@ -4239,6 +4267,7 @@ pub fn read_table(
                 height,
                 cells: Vec::new(),
                 style: None,
+                empty_style_type: None,
                 custom_data: 0,
                 custom_data_items: Vec::new(),
                 style_id: 0,
@@ -4276,6 +4305,7 @@ pub fn read_table(
         description,
         field_handles,
         base_style,
+        empty_base_style_type,
         merged_ranges,
         break_options,
         break_flow_direction,
@@ -4291,6 +4321,47 @@ pub fn read_table(
         legacy_border_colors,
         legacy_border_line_weights,
         legacy_border_visibility,
+    }
+}
+
+impl RasterImageData {
+    /// The IMAGE entity this body describes, under `common`.
+    pub(crate) fn into_image(self, common: crate::entities::EntityCommon) -> crate::entities::RasterImage {
+        use crate::entities::{ClipBoundary, ClipMode, ClipType, ImageDisplayFlags, RasterImage};
+        let mut e = RasterImage::new("", self.insertion_point, self.size.x, self.size.y);
+        e.common = common;
+        e.class_version = self.class_version;
+        e.u_vector = self.u_vector;
+        e.v_vector = self.v_vector;
+        e.flags = ImageDisplayFlags::from_bits_truncate(self.flags);
+        e.clipping_enabled = self.clipping_enabled;
+        e.brightness = self.brightness;
+        e.contrast = self.contrast;
+        e.fade = self.fade;
+        // Propagate clip boundary the same way Wipeout does — the
+        // parser used to discard the vertices, leaving the default
+        // boundary on the entity. Without this, clip regions
+        // shrink/expand by orders of magnitude on render.
+        e.clip_boundary = ClipBoundary {
+            clip_type: if self.clip_type == 1 {
+                ClipType::Rectangular
+            } else {
+                ClipType::Polygonal
+            },
+            clip_mode: if self.clip_inverted {
+                ClipMode::Inside
+            } else {
+                ClipMode::Outside
+            },
+            vertices: self.clip_boundary_vertices,
+        };
+        if self.definition_handle != 0 {
+            e.definition_handle = Some(Handle::from(self.definition_handle));
+        }
+        if self.reactor_handle != 0 {
+            e.definition_reactor_handle = Some(Handle::from(self.reactor_handle));
+        }
+        e
     }
 }
 
@@ -4790,7 +4861,7 @@ pub fn read_multileader(
     // value instead of acquiring unrelated synthetic defaults.
     if !version.r2010_plus() {
         let inherited_path_type = MultiLeaderPathType::from(path_type);
-        let inherited_line_weight = crate::types::LineWeight::from_value(line_weight as i16);
+        let inherited_line_weight = LineWeight::from_value(line_weight as i16);
         let inherited_line_type_handle =
             (line_type_handle != 0).then(|| Handle::from(line_type_handle));
         let inherited_arrowhead_handle =
@@ -4816,7 +4887,7 @@ pub fn read_multileader(
             let is_default = reader.read_bit();
             let handle = reader.read_handle();
             arrowhead_overrides.push(MultiLeaderArrowheadOverride {
-                index: index as i32,
+                index,
                 is_default,
                 arrowhead_handle: (handle != 0).then(|| Handle::from(handle)),
             });
@@ -5367,7 +5438,7 @@ fn read_leader_line(reader: &mut DwgMergedReader, version: DwgVersion) -> Leader
     // BD-zero code, not a 66-bit double, so the annotation context stays the
     // length ACAD's R2018 reader expects (a non-zero default over-runs it →
     // eDwgObjectImproperlyRead).
-    let mut line_weight = crate::types::LineWeight::ByBlock;
+    let mut line_weight = LineWeight::ByBlock;
     let mut arrowhead_size = 0.0;
     let mut arrowhead_handle: Option<Handle> = None;
     let mut override_flags = LeaderLinePropertyOverrideFlags::NONE;
@@ -5386,7 +5457,7 @@ fn read_leader_line(reader: &mut DwgMergedReader, version: DwgVersion) -> Leader
         let lt_handle = reader.read_handle();
         line_type_handle = (lt_handle != 0).then(|| Handle::from(lt_handle));
         let lw = reader.read_bit_long();
-        line_weight = crate::types::LineWeight::from_value(lw as i16);
+        line_weight = LineWeight::from_value(lw as i16);
         arrowhead_size = reader.read_bit_double();
         let ah_handle = reader.read_handle();
         arrowhead_handle = (ah_handle != 0).then(|| Handle::from(ah_handle));
@@ -5754,7 +5825,7 @@ fn read_acis_entity_impl(
                     sab_data,
                     is_binary,
                     version: acis_version,
-                    point: crate::types::Vector3::ZERO,
+                    point: Vector3::ZERO,
                     has_history: false,
                     isolines: 0,
                     wireframe_data_present: false,
@@ -6368,8 +6439,6 @@ fn read_wire(reader: &mut DwgMergedReader, wide_color: bool) -> Wire {
 mod tests {
     use super::*;
     use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
-    use crate::io::dwg::dwg_version::DwgVersion;
-    use crate::types::DxfVersion;
 
     /// The round-trip data of a network surface as a drawing saved before
     /// AC1027 keeps it: BS u, BS v, RC 0, then the lofted class data (here
@@ -7352,8 +7421,6 @@ mod tests {
 mod wire_transform_tests {
     use super::*;
     use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
-    use crate::io::dwg::dwg_version::DwgVersion;
-    use crate::types::DxfVersion;
 
     /// A 3DSOLID wire with a transform stores its scale as one BD, as
     /// AutoCAD writes it. Reading three BDs there ate the next wire's bits;

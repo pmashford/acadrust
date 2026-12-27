@@ -89,7 +89,7 @@ pub(super) fn data_map_from_pairs(pairs: &[(i32, String)]) -> Vec<TableCustomDat
     items
 }
 
-impl<'a> SectionReader<'a> {
+impl SectionReader<'_> {
     fn read_table_value_dxf(&mut self) -> Result<CellValue> {
         // A value written before AC1021 has no flags (93) first and no
         // ACVALUE_END after it: only its type (90) and that type's groups.
@@ -331,7 +331,8 @@ impl<'a> SectionReader<'a> {
         Ok(())
     }
 
-    fn read_table_cell_style_override_dxf(&mut self) -> Result<Option<CellStyle>> {
+    fn read_table_cell_style_override_dxf(&mut self) -> Result<(Option<CellStyle>, Option<i32>)> {
+        let mut raw_type = None;
         let mut style = CellStyle::new();
         let mut has_data = false;
         let mut current_edge = 0u32;
@@ -345,7 +346,7 @@ impl<'a> SectionReader<'a> {
             }
             match pair.code {
                 90 => {
-                    style.style_type = CellStyleType::from(pair.as_i32().unwrap_or(1) as u8);
+                    raw_type = pair.as_i32();
                 }
                 170 => has_data = pair.as_i16().unwrap_or(0) != 0,
                 91 => style.override_flags = pair.as_i32().unwrap_or(0),
@@ -388,7 +389,13 @@ impl<'a> SectionReader<'a> {
                 _ => {}
             }
         }
-        Ok(has_data.then_some(style))
+        if !has_data {
+            return Ok((None, raw_type));
+        }
+        if let Some(value) = raw_type {
+            style.style_type = CellStyleType::from(value as u8);
+        }
+        Ok((Some(style), None))
     }
 
     fn read_table_modern_content_dxf(&mut self) -> Result<CellContent> {
@@ -500,7 +507,8 @@ impl<'a> SectionReader<'a> {
                     continue;
                 }
                 (1, "TABLEFORMAT_BEGIN") => {
-                    cell.style = self.read_table_cell_style_override_dxf()?;
+                    (cell.style, cell.empty_style_type) =
+                        self.read_table_cell_style_override_dxf()?;
                     continue;
                 }
                 (1, "TABLECELL_BEGIN") => {
@@ -671,7 +679,8 @@ impl<'a> SectionReader<'a> {
                     continue;
                 }
                 (1, "TABLEFORMAT_BEGIN") => {
-                    column.style = self.read_table_cell_style_override_dxf()?;
+                    (column.style, column.empty_style_type) =
+                        self.read_table_cell_style_override_dxf()?;
                     continue;
                 }
                 (1, "TABLECOLUMN_BEGIN") => {
@@ -720,7 +729,8 @@ impl<'a> SectionReader<'a> {
                     continue;
                 }
                 (1, "TABLEFORMAT_BEGIN") => {
-                    row.style = self.read_table_cell_style_override_dxf()?;
+                    (row.style, row.empty_style_type) =
+                        self.read_table_cell_style_override_dxf()?;
                     continue;
                 }
                 (1, "TABLEROW_BEGIN") => {
@@ -817,7 +827,8 @@ impl<'a> SectionReader<'a> {
                 "AcDbFormattedTableData" => match pair.code {
                     300 if pair.value_string == "TABLEFORMAT" => {}
                     1 if pair.value_string == "TABLEFORMAT_BEGIN" => {
-                        table.base_style = self.read_table_cell_style_override_dxf()?;
+                        (table.base_style, table.empty_base_style_type) =
+                            self.read_table_cell_style_override_dxf()?;
                     }
                     90 => {
                         merged_ranges_remaining = pair.as_i32().unwrap_or(0).max(0) as usize;

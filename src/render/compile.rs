@@ -51,8 +51,12 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     };
     let scene = blank_scene(doc, options, visual, sheet);
     let visual = scene.visual_style.clone();
+    let xrefs = super::xref::load(doc, &options.xref_files);
     let mut compiler = Compiler {
         doc,
+        doc_id: 0,
+        xrefs: &xrefs,
+        other_docs: HashMap::new(),
         scene,
         visual,
         stack: HashSet::new(),
@@ -61,6 +65,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         resource_dirs: &options.resource_dirs,
         picture_store: &options.pictures,
         fonts: HashMap::new(),
+        #[cfg(feature = "render")]
         ttf_fonts: HashMap::new(),
         sheet,
         viewports_first,
@@ -228,7 +233,7 @@ fn translate_boundary(path: &mut crate::entities::BoundaryPath, offset: Vector2)
 /// An external reference whose content is not in this drawing. A block that
 /// still names an xref file (a bound or detached reference keeps its path)
 /// but holds its own entities is ordinary content and is drawn.
-fn is_unresolved_xref(record: &crate::tables::BlockRecord) -> bool {
+pub(crate) fn is_unresolved_xref(record: &crate::tables::BlockRecord) -> bool {
     (record.flags.is_xref
         || record.flags.is_xref_overlay
         || record.flags.is_external
@@ -239,7 +244,7 @@ fn is_unresolved_xref(record: &crate::tables::BlockRecord) -> bool {
 fn blank_scene(
     doc: &CadDocument,
     options: &CompileOptions,
-    visual: super::visual_style::ResolvedVisualStyle,
+    visual: visual_style::ResolvedVisualStyle,
     sheet: bool,
 ) -> Scene {
     Scene {
@@ -265,15 +270,22 @@ fn blank_scene(
 }
 
 struct Compiler<'a> {
+    /// Drawing being walked: the host, or a loaded xref while its insert is drawn.
     doc: &'a CadDocument,
     units: Option<&'a super::Units>,
+    /// Id of `doc` in `xrefs`, 0 for the host.
+    doc_id: usize,
+    /// Drawings of [`CompileOptions::xref_files`](super::CompileOptions::xref_files).
+    xrefs: &'a super::xref::XrefSet,
+    /// Per-drawing caches of the drawings not being walked, by id.
+    other_docs: HashMap<usize, DocCaches<'a>>,
     /// Draw order tables by the block that owns them, for blocks without an
     /// extension dictionary: asked for every insert.
     sort_tables: HashMap<Handle, &'a crate::objects::SortEntitiesTable>,
     scene: Scene,
     /// Current visual style. Mirrors `scene.visual_style` so emitters can read
     /// it without cloning the resolved style for every primitive.
-    visual: super::visual_style::ResolvedVisualStyle,
+    visual: visual_style::ResolvedVisualStyle,
     stack: HashSet<String>,
     font_dirs: &'a [std::path::PathBuf],
     font_files: &'a [(String, Vec<u8>)],
@@ -282,6 +294,7 @@ struct Compiler<'a> {
     fonts: HashMap<String, Option<FaceFont>>,
     /// Parsed TrueType fonts, keyed by path. MText layout asks for advances
     /// repeatedly, so parsing the file per call would dominate compile time.
+    #[cfg(feature = "render")]
     ttf_fonts: HashMap<std::path::PathBuf, Option<fontdue::Font>>,
     /// Layout tab. Lineweights are paper millimetres, and viewports open model space.
     /// The layout plots its viewports before its own objects.
@@ -359,7 +372,7 @@ struct Compiler<'a> {
     /// [`CompileOptions::as_bricscad`](super::CompileOptions::as_bricscad).
     as_bricscad: bool,
     /// [`CompileOptions::code_lineweights`](super::CompileOptions::code_lineweights).
-    code_lineweights: std::collections::HashMap<u8, i16>,
+    code_lineweights: HashMap<u8, i16>,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
     /// end. Held here rather than in the scene, so the scratch scene of
     /// [`Self::measure_model_bounds`] cannot shift the indices.
@@ -496,7 +509,7 @@ type ModelBounds = SeededMap<(Handle, Handle), (Vector3, Vector3)>;
 
 /// Extents measured under one visual style.
 struct MeasuredBounds {
-    visual: super::visual_style::ResolvedVisualStyle,
+    visual: visual_style::ResolvedVisualStyle,
     /// Linetype pattern scale while measuring. The text and shapes of a
     /// complex linetype grow with it.
     pattern_scale: f64,
@@ -538,6 +551,7 @@ struct TtfRef {
     path: std::path::PathBuf,
 }
 
+#[cfg(feature = "render")]
 impl TtfRef {
     fn cache_key(&self) -> std::path::PathBuf {
         if self.path.as_os_str().is_empty() {
@@ -546,6 +560,20 @@ impl TtfRef {
             self.path.clone()
         }
     }
+}
+
+/// What the compiler keeps per drawing, swapped out while another drawing
+/// (a loaded xref) is walked.
+#[derive(Default)]
+struct DocCaches<'a> {
+    /// `None` until the drawing is first walked.
+    sort_tables: Option<HashMap<Handle, &'a crate::objects::SortEntitiesTable>>,
+    /// Keyed by text style name, which only means something in its drawing.
+    fonts: HashMap<String, Option<FaceFont>>,
+    /// Block names, of this drawing, being drawn.
+    stack: HashSet<String>,
+    /// By layer name; the drawings of an xref each have layers of their own.
+    layers: HashMap<String, LayerInfo>,
 }
 
 enum FaceFont {
@@ -572,13 +600,65 @@ fn lower_file_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_ascii_lowercase())
 }
 
+impl<'a> Compiler<'a> {
+    /// Walk drawing `id` of `xrefs` from now on, until [`Self::leave_doc`]
+    /// gets back the caches this returns.
+    fn enter_doc(&mut self, id: usize) -> (&'a CadDocument, usize, DocCaches<'a>) {
+        let doc = self.xrefs.doc(id);
+        let caches = self.other_docs.remove(&id).unwrap_or_default();
+        let sort_tables = caches.sort_tables.unwrap_or_else(|| sort_tables_by_owner(doc));
+        let saved = DocCaches {
+            sort_tables: Some(std::mem::replace(&mut self.sort_tables, sort_tables)),
+            fonts: std::mem::replace(&mut self.fonts, caches.fonts),
+            stack: std::mem::replace(&mut self.stack, caches.stack),
+            layers: std::mem::replace(&mut self.layers, caches.layers),
+        };
+        let previous = (std::mem::replace(&mut self.doc, doc), std::mem::replace(&mut self.doc_id, id));
+        (previous.0, previous.1, saved)
+    }
+
+    fn leave_doc(&mut self, (doc, id, saved): (&'a CadDocument, usize, DocCaches<'a>)) {
+        let caches = DocCaches {
+            sort_tables: Some(std::mem::replace(&mut self.sort_tables, saved.sort_tables.unwrap_or_default())),
+            fonts: std::mem::replace(&mut self.fonts, saved.fonts),
+            stack: std::mem::replace(&mut self.stack, saved.stack),
+            layers: std::mem::replace(&mut self.layers, saved.layers),
+        };
+        self.other_docs.insert(self.doc_id, caches);
+        self.doc = doc;
+        self.doc_id = id;
+    }
+
+    /// The nested inserts of the block of `entity`, a top-level insert, that
+    /// own each attribute handle, and those whose attributes cannot be told
+    /// apart (see [`attribute_owners`]). The block of a loaded xref is the
+    /// model space of its drawing.
+    fn attribute_owners(&self, entity: &EntityType) -> (HashMap<Handle, Handle>, Vec<Handle>) {
+        let EntityType::Insert(insert) = entity else {
+            return (HashMap::new(), Vec::new());
+        };
+        let Some(record) = self.doc.block_records.get(&insert.block_name) else {
+            return (HashMap::new(), Vec::new());
+        };
+        if is_unresolved_xref(record) {
+            if let Some(super::xref::XrefLink::Loaded(id)) = self.xrefs.link(self.doc_id, &insert.block_name) {
+                let doc = self.xrefs.doc(*id);
+                if let Some(model) = doc.block_records.get("*Model_Space") {
+                    return attribute_owners(doc, model);
+                }
+            }
+        }
+        attribute_owners(self.doc, record)
+    }
+}
+
 impl Compiler<'_> {
     fn walk_block(
         &mut self,
         name: &str,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
     ) {
         let Some(record) = self.doc.block_records.get(name) else {
             return;
@@ -699,9 +779,6 @@ impl Compiler<'_> {
         false
     }
 
-    /// `true` when the viewport being drawn cannot show `handle`, a top-level
-    /// model entity: its measured extents, mapped to paper, miss the paper box
-    /// of the viewport's clip boundary.
     /// Whether `handle` is an annotative object, or an insert of a block that
     /// holds one: its measured extents are those of the stored representations.
     fn holds_annotative(&mut self, handle: Handle) -> bool {
@@ -728,6 +805,9 @@ impl Compiler<'_> {
         held
     }
 
+    /// `true` when the viewport being drawn cannot show `handle`, a top-level
+    /// model entity: its measured extents, mapped to paper, miss the paper box
+    /// of the viewport's clip boundary.
     fn outside_viewport(&self, handle: Handle) -> bool {
         self.measured_outside_viewport((handle, handle))
     }
@@ -992,6 +1072,13 @@ impl Compiler<'_> {
         let saved_budget = self.budget.take();
         let measure_max = saved_budget.as_ref().map(|budget| budget.max);
         let known_fonts: HashSet<String> = self.fonts.keys().cloned().collect();
+        // Fonts looked up inside xrefs while measuring, like the drawing's own,
+        // are looked up again when drawn, so their misses reach the scene.
+        let known_xref_fonts: HashMap<usize, HashSet<String>> = self
+            .other_docs
+            .iter()
+            .map(|(id, caches)| (*id, caches.fonts.keys().cloned().collect()))
+            .collect();
         // Measured with every layer thawed: an entity frozen in the viewport
         // that triggers the measure may show in the next one.
         let saved_frozen = std::mem::take(&mut self.viewport_frozen);
@@ -1020,7 +1107,7 @@ impl Compiler<'_> {
             if let Some(extent) = scene_extent(&self.scene) {
                 bounds.insert((handle, handle), extent);
             }
-            let (owners, ambiguous) = attribute_owners(self.doc, entity);
+            let (owners, ambiguous) = self.attribute_owners(entity);
             child_extents(&self.scene, handle, &owners, &mut bounds);
             for child in ambiguous {
                 bounds.insert((handle, child), UNBOUNDED);
@@ -1048,6 +1135,11 @@ impl Compiler<'_> {
         self.decorated_sources.clear();
         self.viewport_frozen = saved_frozen;
         self.fonts.retain(|name, _| known_fonts.contains(name));
+        // Each cache is trimmed on its own: the order reaches nothing.
+        self.other_docs.iter_mut().for_each(|(id, caches)| match known_xref_fonts.get(id) {
+            Some(known) => caches.fonts.retain(|name, _| known.contains(name)),
+            None => caches.fonts.clear(),
+        });
         self.scene = saved_scene;
         self.budget = saved_budget;
         self.model_bounds.push(MeasuredBounds {
@@ -1187,7 +1279,7 @@ impl Compiler<'_> {
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
     ) {
         let saved = self.active_transform.clone();
         self.active_transform = transform.clone();
@@ -1263,7 +1355,7 @@ impl Compiler<'_> {
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
     ) {
         // An invisible viewport hides its frame only: a drawing view's
         // viewport is invisible and still shows its view.
@@ -1326,12 +1418,10 @@ impl Compiler<'_> {
                 if has_width(poly) {
                     if self.doc.header.fill_mode {
                         let points = world(transform, lwpolyline_points(poly));
-                        let width = poly.vertices.first().map_or(0.0, |first| {
-                            segment_widths(first.start_width, first.end_width, poly.constant_width).0
-                        });
-                        let width = width * wide_scale(transform, poly.normal);
+                        let scale = wide_scale(transform, poly.normal);
+                        let widths = step_widths(lwpolyline_wide_segments(poly), scale);
                         let solid = world(transform, lwpolyline_wide_triangles(poly));
-                        self.emit_wide_polyline(&points, width, solid, entity, frame, source);
+                        self.emit_wide_polyline(&points, &widths, solid, entity, frame, source);
                     } else {
                         self.emit_lwpolyline(poly, transform, entity, frame, source);
                     }
@@ -1441,12 +1531,10 @@ impl Compiler<'_> {
                 if polyline2d_has_width(poly) {
                     if self.doc.header.fill_mode {
                         let points = world(transform, polyline2d_points(poly));
-                        let width = poly.vertices.first().map_or(0.0, |first| {
-                            segment_widths(first.start_width, first.end_width, poly.start_width).0
-                        });
-                        let width = width * wide_scale(transform, poly.normal);
+                        let scale = wide_scale(transform, poly.normal);
+                        let widths = step_widths(polyline2d_wide_segments(poly), scale);
                         let solid = world(transform, polyline2d_wide_triangles(poly));
-                        self.emit_wide_polyline(&points, width, solid, entity, frame, source);
+                        self.emit_wide_polyline(&points, &widths, solid, entity, frame, source);
                     } else {
                         self.emit_polyline2d(poly, transform, entity, frame, source);
                     }
@@ -1499,7 +1587,7 @@ impl Compiler<'_> {
                     face.invisible_edges.is_third_invisible(),
                     face.invisible_edges.is_fourth_invisible(),
                 ];
-                if self.visual.edges != super::visual_style::EdgeMode::None {
+                if self.visual.edges != visual_style::EdgeMode::None {
                     for index in 0..4 {
                         if hidden[index] {
                             continue;
@@ -1513,7 +1601,7 @@ impl Compiler<'_> {
                         self.emit_dedicated(&points, entity, frame, source.clone());
                     }
                 }
-                if self.visual.faces != super::visual_style::FaceShading::None
+                if self.visual.faces != visual_style::FaceShading::None
                     || self.visual.hidden_removal
                 {
                     let mut ring = corners
@@ -1550,9 +1638,9 @@ impl Compiler<'_> {
                         self.sheet,
                     ));
                     let color_of =
-                        |color: crate::types::Color| match color {
-                            crate::types::Color::Rgb { r, g, b } => [r, g, b],
-                            crate::types::Color::Index(index) => {
+                        |color: Color| match color {
+                            Color::Rgb { r, g, b } => [r, g, b],
+                            Color::Index(index) => {
                                 let (r, g, b) = crate::types::aci_table::aci_to_rgb(index)
                                     .unwrap_or((style.rgb[0], style.rgb[1], style.rgb[2]));
                                 [r, g, b]
@@ -1561,7 +1649,7 @@ impl Compiler<'_> {
                         };
                     let (triangles, colors) = super::hatch_fill::solid_hatch(hatch, &color_of);
                     // A boundary that encloses no area has nothing to fill.
-                    if triangles.is_empty() && encloses_nothing(hatch) {
+                    if encloses_nothing(hatch) {
                         return;
                     }
                     let triangles = world(transform, triangles);
@@ -1710,9 +1798,9 @@ impl Compiler<'_> {
                         alignment: text.alignment_point.unwrap_or(text.insertion_point),
                         use_alignment: !spans(text.horizontal_alignment)
                             && (text.horizontal_alignment
-                                != crate::entities::TextHorizontalAlignment::Left
+                                != TextHorizontalAlignment::Left
                                 || text.vertical_alignment
-                                    != crate::entities::TextVerticalAlignment::Baseline),
+                                    != TextVerticalAlignment::Baseline),
                         height: text.height,
                         rotation: text.rotation,
                         width_factor: if self.as_bricscad {
@@ -1914,8 +2002,37 @@ impl Compiler<'_> {
                 | crate::entities::ExtendedEntityData::OleFrame(_) => {
                     self.draw_cached_graphics(entity, frame, transform, source);
                 }
+                #[cfg(feature = "aec")]
+                crate::entities::ExtendedEntityData::Aec(data) => {
+                    self.draw_aec(data, entity, frame, transform, source);
+                }
+                #[cfg(feature = "arch")]
                 crate::entities::ExtendedEntityData::Arch(data) => {
                     self.draw_arch(data, entity, frame, transform, source);
+                }
+                #[cfg(feature = "mep")]
+                crate::entities::ExtendedEntityData::Mep(data) => {
+                    self.draw_aec(data, entity, frame, transform, source);
+                }
+                #[cfg(feature = "civil")]
+                crate::entities::ExtendedEntityData::Civil(data) => {
+                    self.draw_aec(data, entity, frame, transform, source);
+                }
+                #[cfg(feature = "mechanical")]
+                crate::entities::ExtendedEntityData::Mechanical(_) => {
+                    self.draw_cached_graphics(entity, frame, transform, source);
+                }
+                #[cfg(feature = "plant")]
+                crate::entities::ExtendedEntityData::Plant(_) => {
+                    self.draw_cached_graphics(entity, frame, transform, source);
+                }
+                #[cfg(feature = "map")]
+                crate::entities::ExtendedEntityData::Map(_) => {
+                    self.draw_cached_graphics(entity, frame, transform, source);
+                }
+                #[cfg(feature = "raster")]
+                crate::entities::ExtendedEntityData::Raster(_) => {
+                    self.draw_cached_graphics(entity, frame, transform, source);
                 }
             },
             EntityType::Viewport(viewport) => {
@@ -2138,8 +2255,8 @@ impl Compiler<'_> {
         let points = match entity {
             EntityType::LwPolyline(poly) => lwpolyline_points(poly),
             EntityType::Polyline2D(poly) => polyline2d_points(poly),
-            EntityType::Circle(circle) => super::curves::circle_points(circle),
-            EntityType::Ellipse(ellipse) => super::curves::ellipse_points(ellipse),
+            EntityType::Circle(circle) => circle_points(circle),
+            EntityType::Ellipse(ellipse) => ellipse_points(ellipse),
             EntityType::Polyline(poly) => {
                 poly.vertices.iter().map(|vertex| vertex.location).collect()
             }
@@ -2351,9 +2468,10 @@ impl Compiler<'_> {
         insert: &Insert,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
     ) {
-        let Some(record) = self.doc.block_records.get(&insert.block_name) else {
+        let insert_doc = self.doc;
+        let Some(record) = insert_doc.block_records.get(&insert.block_name) else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Insert".to_string(),
                 reason: format!("block {} is missing", insert.block_name),
@@ -2365,9 +2483,17 @@ impl Compiler<'_> {
             return;
         };
         if is_unresolved_xref(record) {
+            let reason = match self.xrefs.link(self.doc_id, &insert.block_name) {
+                Some(super::xref::XrefLink::Loaded(id)) => {
+                    self.draw_xref(insert, *id, frame, transform, path);
+                    return;
+                }
+                Some(super::xref::XrefLink::Failed(reason)) => reason.clone(),
+                None => "unresolved xref".to_string(),
+            };
             self.scene.skipped.push(SkippedEntity {
                 kind: "Insert".to_string(),
-                reason: "unresolved xref".to_string(),
+                reason,
                 source: EntityRef {
                     handle: insert.common.handle,
                     insert_path: path.into(),
@@ -2375,7 +2501,71 @@ impl Compiler<'_> {
             });
             return;
         }
-        let key = insert.block_name.to_ascii_lowercase();
+        let base = Transform::from_translation(record.base_point * -1.0);
+        if !self.draw_block_cells(insert_doc, insert, record, &base, frame, transform, path) {
+            return;
+        }
+        // Attributes are held in place for the first cell of an array; the
+        // other cells show them moved along with the block.
+        let cells = cell_transforms(insert);
+        let first = cells.first().map_or(Vector3::ZERO, |c| c.apply(Vector3::ZERO));
+        for cell in &cells {
+            let moved = Transform::from_translation(cell.apply(Vector3::ZERO) - first).then(transform);
+            for attribute in &insert.attributes {
+                if attribute.flags.invisible {
+                    continue;
+                }
+                let attribute = EntityType::AttributeEntity(attribute.clone());
+                self.draw(&attribute, frame, &moved, path);
+            }
+        }
+    }
+
+    /// An insert of an xref drawn with the model space of drawing `id` of
+    /// [`Self::xrefs`], whose insertion base (`INSBASE`) sits at the insert.
+    fn draw_xref(
+        &mut self,
+        insert: &Insert,
+        id: usize,
+        frame: &Frame,
+        transform: &Transform,
+        path: &[Handle],
+    ) {
+        let insert_doc = self.doc;
+        let saved = self.enter_doc(id);
+        let doc = self.doc;
+        if let Some(record) = doc.block_records.get("*Model_Space") {
+            let base = Transform::from_translation(doc.header.model_space_insertion_base * -1.0);
+            self.draw_block_cells(insert_doc, insert, record, &base, frame, transform, path);
+        } else {
+            self.scene.skipped.push(SkippedEntity {
+                kind: "Insert".to_string(),
+                reason: "xref drawing has no model space".to_string(),
+                source: EntityRef {
+                    handle: insert.common.handle,
+                    insert_path: path.into(),
+                },
+            });
+        }
+        self.leave_doc(saved);
+    }
+
+    /// The block of `insert`, `record`, drawn at each cell of the insert's
+    /// array and clipped by the insert's clip boundary. The insert is in
+    /// `insert_doc`, the block in [`Self::doc`]: they differ for an xref.
+    /// `false` when the block is not drawn (a cycle, or too many cells).
+    #[expect(clippy::too_many_arguments, reason = "the insert, its block and the walk state it is drawn in")]
+    fn draw_block_cells(
+        &mut self,
+        insert_doc: &CadDocument,
+        insert: &Insert,
+        record: &crate::tables::BlockRecord,
+        base: &Transform,
+        frame: &Frame,
+        transform: &Transform,
+        path: &[Handle],
+    ) -> bool {
+        let key = record.name.to_ascii_lowercase();
         if self.stack.contains(&key) {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Insert".to_string(),
@@ -2385,7 +2575,7 @@ impl Compiler<'_> {
                     insert_path: path.into(),
                 },
             });
-            return;
+            return false;
         }
         let cells = cell_transforms(insert);
         if cells.is_empty() {
@@ -2397,12 +2587,11 @@ impl Compiler<'_> {
                     insert_path: path.into(),
                 },
             });
-            return;
+            return false;
         }
         let child = Frame::from_insert(frame, &insert.common);
         let mut child_path = path.to_vec();
         child_path.push(insert.common.handle);
-        let base = Transform::from_translation(record.base_point * -1.0);
         self.stack.insert(key.clone());
         let unit_block = self.units.is_some_and(|u| u.containers.contains(&key));
         let handles = self.unit_handles(record, &key, unit_block);
@@ -2430,7 +2619,7 @@ impl Compiler<'_> {
                     self.draw(entity, &child, &to_world, &child_path);
                 }
             }
-            if let Some(polygon) = clip_polygon_world(self.doc, insert, &to_world) {
+            if let Some(polygon) = clip_polygon_world(insert_doc, insert, &to_world) {
                 clip_recent_geometry(
                     &mut self.scene,
                     &self.patterns.elements,
@@ -2444,21 +2633,8 @@ impl Compiler<'_> {
             }
         }
         self.block_scale = saved_block_scale;
-        // Attributes are held in place for the first cell of an array; the
-        // other cells show them moved along with the block.
-        let cells = cell_transforms(insert);
-        let first = cells.first().map_or(Vector3::ZERO, |c| c.apply(Vector3::ZERO));
-        for cell in &cells {
-            let moved = Transform::from_translation(cell.apply(Vector3::ZERO) - first).then(transform);
-            for attribute in &insert.attributes {
-                if attribute.flags.invisible {
-                    continue;
-                }
-                let attribute = EntityType::AttributeEntity(attribute.clone());
-                self.draw(&attribute, frame, &moved, path);
-            }
-        }
         self.stack.remove(&key);
+        true
     }
 
     fn draw_label(
@@ -2581,7 +2757,9 @@ impl Compiler<'_> {
                 if !label.lines.is_empty() {
                     // The run's glyphs are rasterised later; its lines are
                     // strokes, measured with the advances the atlas uses.
+                    #[cfg(feature = "render")]
                     let as_bricscad = self.as_bricscad;
+                    #[cfg(feature = "render")]
                     let advances: Vec<f64> = self
                         .ttf_font(&font)
                         .map(|face| {
@@ -2597,6 +2775,8 @@ impl Compiler<'_> {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    #[cfg(not(feature = "render"))]
+                    let advances: Vec<f64> = Vec::new();
                     for chain in super::text_draw::place_lines(label, &advances) {
                         self.emit_plain(
                             &world(anchor_transform, chain),
@@ -2726,6 +2906,7 @@ impl Compiler<'_> {
         }
     }
 
+    #[cfg(feature = "render")]
     fn ttf_font(&mut self, font: &TtfRef) -> Option<&fontdue::Font> {
         let key = font.cache_key();
         if !self.ttf_fonts.contains_key(&key) {
@@ -2889,11 +3070,7 @@ impl Compiler<'_> {
         &self,
         table: &crate::entities::Table,
     ) -> Option<crate::entities::Table> {
-        if table
-            .legacy_style_override
-            .as_ref()
-            .is_some_and(|o| o.flow_direction.is_some())
-        {
+        if table.own_flow_direction().is_some() {
             return None;
         }
         match self.doc.objects.get(&table.table_style_handle?)? {
@@ -2965,9 +3142,9 @@ impl Compiler<'_> {
                     continue;
                 };
                 let size = ex::line_arrowhead_size(leader, line);
-                let mut arrow = crate::entities::Insert::new(block.name.clone(), *tip);
+                let mut arrow = Insert::new(block.name.clone(), *tip);
                 arrow.common = ex::leader_common(leader, Some(line));
-                arrow.common.handle = crate::types::Handle::NULL;
+                arrow.common.handle = Handle::NULL;
                 arrow.set_x_scale(size);
                 arrow.set_y_scale(size);
                 arrow.set_z_scale(size);
@@ -3072,7 +3249,7 @@ impl Compiler<'_> {
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
         source: EntityRef,
     ) {
         if let EntityType::Dimension(dimension) = entity {
@@ -3091,15 +3268,32 @@ impl Compiler<'_> {
             },
             EntityType::Dimension(dimension) => {
                 let doc = self.doc;
-                crate::entities::modification::explode::explode_dimension_measured(
-                    doc,
-                    dimension,
-                    &mut |mtext| self.mtext_ink_size(mtext),
-                )
+                let base = dimension.base();
+                let style = doc
+                    .dim_styles
+                    .get(&base.style_name)
+                    .map(|style| doc.dim_style_in_effect(style, &base.common.extended_data));
+                let mut parts =
+                    crate::entities::modification::explode::explode_dimension_measured(
+                        dimension,
+                        style.as_ref(),
+                        &mut |mtext| self.mtext_ink_size(mtext),
+                    );
+                doc.name_linetypes(&mut parts);
+                parts
             }
             EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
-            EntityType::Leader(leader) => EntityType::Leader(self.leader_as_drawn(leader)).explode(),
+            // BricsCAD: no hook line before the last vertex, a line on under the text.
+            EntityType::Leader(leader) if self.as_bricscad => {
+                EntityType::Leader(self.leader_as_drawn(leader)).explode()
+            }
+            // The hook line is one arrow of the leader's dimension style.
+            EntityType::Leader(leader) => {
+                use crate::entities::modification::explode as ex;
+                let style = self.doc.dim_styles.get(&leader.dimension_style);
+                ex::explode_leader_hooked(leader, ex::leader_hook_size(leader, style))
+            }
             _ => entity.explode(),
         };
         // A multileader's text is written in the style the multileader names, not the "Standard" explode leaves.
@@ -3182,7 +3376,7 @@ impl Compiler<'_> {
         table: &crate::entities::Table,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
     ) -> bool {
         let record = table
             .block_record_handle
@@ -3236,7 +3430,7 @@ impl Compiler<'_> {
         dimension: &crate::entities::Dimension,
         frame: &Frame,
         transform: &Transform,
-        path: &[crate::types::Handle],
+        path: &[Handle],
     ) -> bool {
         let base = dimension.base();
         let block_name = &base.block_name;
@@ -3779,24 +3973,11 @@ impl Compiler<'_> {
         parts
     }
 
-    /// Cap height as a part of the em, to turn an advance measured at a TEXT
-    /// height into the drawn width.
-    fn cap_ratio(&mut self, style: &str) -> f64 {
-        match self.font_for(style) {
-            Some(FaceFont::TrueType(font)) => {
-                let font = font.clone();
-                self.ttf_font(&font)
-                    .map_or(1.0, |f| f.metrics('H', 1000.0).height as f64 / 1000.0)
-            }
-            _ => 1.0,
-        }
-    }
-
-    /// How far the ink of `text` reaches below its baseline, in text heights.
     /// How high the tallest ink of `text` stands, in text heights: a little over
     /// one for round letters and brackets. One for stroke fonts, whose capitals
     /// are drawn to the height.
     fn ink_top(&mut self, text: &Text) -> f64 {
+        #[cfg(feature = "render")]
         if let Some(FaceFont::TrueType(font)) = self.font_for(&text.style) {
             let font = font.clone();
             if let Some(f) = self.ttf_font(&font) {
@@ -3813,7 +3994,9 @@ impl Compiler<'_> {
         1.0
     }
 
+    /// How far the ink of `text` reaches below its baseline, in text heights.
     fn ink_depth(&mut self, text: &Text) -> f64 {
+        #[cfg(feature = "render")]
         if let Some(FaceFont::TrueType(font)) = self.font_for(&text.style) {
             let font = font.clone();
             if let Some(f) = self.ttf_font(&font) {
@@ -3905,24 +4088,32 @@ impl Compiler<'_> {
             return (ink[0] <= ink[2]).then_some(ink);
         };
         // A TEXT height is a cap height; the font measures in ems.
-        let y = height / cap;
-        let x = y * width_factor;
-        let font = self.ttf_font(&font)?;
-        for ch in text.value.chars() {
-            let glyph = font.metrics(ch, 1000.0);
-            let b = glyph.bounds;
-            if b.width > 0.0 && b.height > 0.0 {
-                let left = pen + f64::from(b.xmin) / 1000.0;
-                add(
-                    left * x,
-                    f64::from(b.ymin) / 1000.0 * y,
-                    (left + f64::from(b.width) / 1000.0) * x,
-                    f64::from(b.ymin + b.height) / 1000.0 * y,
-                );
+        #[cfg(feature = "render")]
+        {
+            let y = height / cap;
+            let x = y * width_factor;
+            let font = self.ttf_font(&font)?;
+            for ch in text.value.chars() {
+                let glyph = font.metrics(ch, 1000.0);
+                let b = glyph.bounds;
+                if b.width > 0.0 && b.height > 0.0 {
+                    let left = pen + f64::from(b.xmin) / 1000.0;
+                    add(
+                        left * x,
+                        f64::from(b.ymin) / 1000.0 * y,
+                        (left + f64::from(b.width) / 1000.0) * x,
+                        f64::from(b.ymin + b.height) / 1000.0 * y,
+                    );
+                }
+                pen += f64::from(glyph.advance_width) / 1000.0;
             }
-            pen += f64::from(glyph.advance_width) / 1000.0;
+            (ink[0] <= ink[2]).then_some(ink)
         }
-        (ink[0] <= ink[2]).then_some(ink)
+        #[cfg(not(feature = "render"))]
+        {
+            let _ = (height, cap, width_factor, font, pen, &mut add);
+            None
+        }
     }
 
     /// The width and height of the ink of `mtext`, laid out as it is drawn.
@@ -4053,6 +4244,27 @@ impl Compiler<'_> {
         }
     }
 
+    /// Cap height as a part of the em, to turn an advance measured at a TEXT
+    /// height into the drawn width.
+    fn cap_ratio(&mut self, style: &str) -> f64 {
+        match self.font_for(style) {
+            Some(FaceFont::TrueType(font)) => {
+                #[cfg(feature = "render")]
+                {
+                    let font = font.clone();
+                    self.ttf_font(&font)
+                        .map_or(1.0, |f| f.metrics('H', 1000.0).height as f64 / 1000.0)
+                }
+                #[cfg(not(feature = "render"))]
+                {
+                    let _ = font;
+                    1.0
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
     /// The entity's width factor times its style's.
     fn width_factor_of(&self, text: &Text) -> f64 {
         let entity_width = if text.width_factor == 0.0 {
@@ -4083,12 +4295,20 @@ impl Compiler<'_> {
         let FaceFont::TrueType(font) = self.font_for(&text.style)? else {
             return None;
         };
-        let font = font.clone();
-        let font = self.ttf_font(&font)?;
-        let before = f64::from(font.metrics(first, 1000.0).xmin);
-        let end = font.metrics(last, 1000.0);
-        let after = f64::from(end.advance_width) - f64::from(end.xmin) - end.width as f64;
-        Some((before * scale, after * scale))
+        #[cfg(feature = "render")]
+        {
+            let font = font.clone();
+            let font = self.ttf_font(&font)?;
+            let before = f64::from(font.metrics(first, 1000.0).xmin);
+            let end = font.metrics(last, 1000.0);
+            let after = f64::from(end.advance_width) - f64::from(end.xmin) - end.width as f64;
+            Some((before * scale, after * scale))
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            let _ = (first, last, scale, font);
+            None
+        }
     }
 
     fn text_advance(&mut self, text: &Text) -> f64 {
@@ -4113,21 +4333,29 @@ impl Compiler<'_> {
                     * width_factor
             }
             FaceFont::TrueType(font) => {
-                let font = font.clone();
-                let Some(font) = self.ttf_font(&font) else {
-                    return fallback;
-                };
-                text.value
-                    .chars()
-                    .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
-                    .sum::<f64>()
-                    * height
-                    * width_factor
+                #[cfg(feature = "render")]
+                {
+                    let font = font.clone();
+                    let Some(font) = self.ttf_font(&font) else {
+                        return fallback;
+                    };
+                    text.value
+                        .chars()
+                        .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
+                        .sum::<f64>()
+                        * height
+                        * width_factor
+                }
+                #[cfg(not(feature = "render"))]
+                {
+                    let _ = font;
+                    fallback
+                }
             }
         }
     }
 
-    fn ordered_handles(&self, record: &crate::tables::BlockRecord) -> Vec<crate::types::Handle> {
+    fn ordered_handles(&self, record: &crate::tables::BlockRecord) -> Vec<Handle> {
         let handles = record.entity_handles.clone();
         if self.doc.header.sort_entities & (4 | 16) == 0 {
             return handles;
@@ -4135,7 +4363,7 @@ impl Compiler<'_> {
         let Some(table) = sort_table(self.doc, record, &self.sort_tables) else {
             return handles;
         };
-        let mut ordered: Vec<(u64, usize, crate::types::Handle)> = handles
+        let mut ordered: Vec<(u64, usize, Handle)> = handles
             .into_iter()
             .enumerate()
             .map(|(index, handle)| {
@@ -4238,7 +4466,7 @@ impl Compiler<'_> {
         if !marks.iter().any(is_complex_mark) {
             return;
         }
-        let length = super::dash::polyline_length(points);
+        let length = polyline_length(points);
         let period: f64 = marks.iter().map(|mark| mark.length.abs()).sum();
         if length <= 1e-9 || period <= 1e-12 {
             return;
@@ -4426,13 +4654,14 @@ impl Compiler<'_> {
     }
 
     /// A wide polyline along `points`, drawn with its linetype: the band
-    /// `solid` cut to one band `width` wide per dash, then the linetype's text
-    /// and shapes, placed as along a thin polyline. A continuous linetype, or
-    /// a first segment without width, leaves the band whole.
+    /// `solid` cut to its dashes, each as wide as the polyline is at its place,
+    /// then the linetype's text and shapes, placed as along a thin polyline.
+    /// `widths` holds the start and end width of each step of `points`. A
+    /// continuous linetype, or no width anywhere, leaves the band whole.
     fn emit_wide_polyline(
         &mut self,
         points: &[Vector3],
-        width: f64,
+        widths: &[(f64, f64)],
         solid: Vec<Vector3>,
         entity: &EntityType,
         frame: &Frame,
@@ -4449,25 +4678,28 @@ impl Compiler<'_> {
         let marks = self.drawable_marks(marks);
         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
-        let triangles = if lengths.len() < 2 || width <= 1e-9 {
+        let has_width = widths.iter().any(|&(from, to)| from > 1e-9 || to > 1e-9);
+        let triangles = if lengths.len() < 2 || !has_width {
             solid
         } else {
-            // One chain per dash, however many segments it runs across.
-            let runs = runs_for(self.as_bricscad, super::dash::polyline_length(points), &lengths);
-            let mut dashes: Vec<Vec<Vector3>> = Vec::new();
-            for piece in runs_on_segments(points, &runs) {
-                if let SegmentPiece::Dash { start, end } = piece {
-                    match dashes.last_mut() {
-                        Some(dash) if dash.last().is_some_and(|&p| (p - start).length() < 1e-9) => {
-                            dash.push(end)
-                        }
-                        _ => dashes.push(vec![start, end]),
+            let runs = runs_for(self.as_bricscad, polyline_length(points), &lengths);
+            runs_on_segments(points, &runs)
+                .into_iter()
+                .filter_map(|piece| match piece {
+                    SegmentPiece::Dash {
+                        start,
+                        end,
+                        step,
+                        along,
+                    } => {
+                        let &(from, to) = widths.get(step)?;
+                        let width = |t: f64| from + (to - from) * t;
+                        let (w0, w1) = (width(along.0), width(along.1));
+                        Some(wide_triangles(&[start, end], w0, w1, Vector3::UNIT_Z))
                     }
-                }
-            }
-            dashes
-                .iter()
-                .flat_map(|dash| wide_triangles(dash, width, width, Vector3::UNIT_Z))
+                    SegmentPiece::Dot(_) => None,
+                })
+                .flatten()
                 .collect()
         };
         self.emit_fill(&triangles, entity, frame, source.clone(), false);
@@ -4540,8 +4772,8 @@ impl Compiler<'_> {
         }
         let mut style = resolve_style(self.doc, entity.common(), frame, &self.visual, self.sheet);
         let background = background
-            || self.visual.face_color == super::visual_style::FaceColorMode::Background
-            || (self.visual.faces == super::visual_style::FaceShading::None
+            || self.visual.face_color == visual_style::FaceColorMode::Background
+            || (self.visual.faces == visual_style::FaceShading::None
                 && self.visual.hidden_removal);
         if !background {
             apply_face_color(&mut style.rgb, self.visual.face_color);
@@ -4556,7 +4788,7 @@ impl Compiler<'_> {
             vertex_rgb,
             normals: Vec::new(),
             lighting: if background {
-                super::visual_style::LightingModel::None
+                visual_style::LightingModel::None
             } else {
                 self.visual.lighting
             },
@@ -4589,9 +4821,9 @@ impl Compiler<'_> {
         // Hidden styles draw faces so they can mask edges behind them, even
         // when a custom style leaves the face model off.
         let occluder = self.visual.hidden_removal
-            && self.visual.faces == super::visual_style::FaceShading::None;
+            && self.visual.faces == visual_style::FaceShading::None;
         let draw_faces =
-            !wireframe && (self.visual.faces != super::visual_style::FaceShading::None || occluder);
+            !wireframe && (self.visual.faces != visual_style::FaceShading::None || occluder);
         let analytic_surface = draw_faces
             .then(|| tess.surface.as_ref())
             .flatten()
@@ -4604,7 +4836,7 @@ impl Compiler<'_> {
                     &triangles,
                     transform_normals(transform, &tess.normals),
                 );
-                if lighting == super::visual_style::LightingModel::None
+                if lighting == visual_style::LightingModel::None
                     && self.solid_style == super::SolidStyle::Wireframe
                 {
                     fill.normals.clear();
@@ -4620,7 +4852,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        let draw_edges = wireframe || edges_mode != super::visual_style::EdgeMode::None;
+        let draw_edges = wireframe || edges_mode != visual_style::EdgeMode::None;
         if draw_edges {
             for edge in &tess.edges {
                 if edge.len() >= 2 {
@@ -4644,7 +4876,7 @@ impl Compiler<'_> {
                 );
             }
         }
-        if wireframe || edges_mode == super::visual_style::EdgeMode::Isolines {
+        if wireframe || edges_mode == visual_style::EdgeMode::Isolines {
             for curve in &tess.isoline_curves {
                 let curve = transform_curve(transform, curve.clone());
                 let samples = sample_curve(&curve, 16);
@@ -4802,9 +5034,9 @@ impl Compiler<'_> {
         let lighting = self.visual.lighting;
         let face_opacity = self.visual.face_opacity;
         let occluder = self.visual.hidden_removal
-            && self.visual.faces == super::visual_style::FaceShading::None;
+            && self.visual.faces == visual_style::FaceShading::None;
         let draw_faces = self.solid_style != super::SolidStyle::Wireframe
-            && (self.visual.faces != super::visual_style::FaceShading::None || occluder);
+            && (self.visual.faces != visual_style::FaceShading::None || occluder);
         if draw_faces && !tess.triangles.is_empty() {
             let triangles = world(transform, tess.triangles.clone());
             self.emit_fill(&triangles, entity, frame, source.clone(), occluder);
@@ -4813,7 +5045,7 @@ impl Compiler<'_> {
                     &triangles,
                     transform_normals(transform, &tess.normals),
                 );
-                if lighting == super::visual_style::LightingModel::None
+                if lighting == visual_style::LightingModel::None
                     && self.solid_style == super::SolidStyle::Wireframe
                 {
                     fill.normals.clear();
@@ -4824,7 +5056,7 @@ impl Compiler<'_> {
             }
         }
         let draw_edges = self.solid_style == super::SolidStyle::Wireframe
-            || self.visual.edges != super::visual_style::EdgeMode::None;
+            || self.visual.edges != visual_style::EdgeMode::None;
         if !draw_edges {
             return;
         }
@@ -4879,7 +5111,7 @@ impl Compiler<'_> {
 
     fn draw_camera(
         &mut self,
-        view_handle: crate::types::Handle,
+        view_handle: Handle,
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
@@ -5120,18 +5352,52 @@ impl Compiler<'_> {
         }
     }
 
-    fn draw_arch(
+    #[cfg(feature = "aec")]
+    fn draw_aec(
         &mut self,
-        data: &crate::classes::arch::ArchEntityData,
+        data: &crate::classes::ToolsetEntity,
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
         source: EntityRef,
     ) {
-        use crate::classes::arch::ArchKind;
+        let mut drew = false;
+        if data.dxf_name.eq_ignore_ascii_case("AEC_MVBLOCK_REF")
+            || data.dxf_name.eq_ignore_ascii_case("AEC_MASKBLOCK_REF")
+        {
+            drew = self.draw_aec_block(data, entity, frame, transform, &source);
+        }
+        if !drew {
+            for profile in &data.profiles {
+                if profile.len() >= 2 {
+                    self.emit_dedicated(
+                        &world(transform, profile.clone()),
+                        entity,
+                        frame,
+                        source.clone(),
+                    );
+                    drew = true;
+                }
+            }
+        }
+        if !drew {
+            self.draw_cached_graphics(entity, frame, transform, source);
+        }
+    }
+
+    #[cfg(feature = "arch")]
+    fn draw_arch(
+        &mut self,
+        data: &crate::classes::ToolsetEntity,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+        source: EntityRef,
+    ) {
+        use crate::classes::aec::arch::ArchKind;
 
         let mut drew = false;
-        match data.kind {
+        match data.arch_kind() {
             ArchKind::Wall => {
                 if let Some(wall) = data.straight_wall_geometry() {
                     let direction = wall.end - wall.start;
@@ -5153,8 +5419,8 @@ impl Compiler<'_> {
                 }
             }
             ArchKind::Door | ArchKind::Window | ArchKind::Opening => {
-                if let Some(opening) = crate::classes::arch::opening_geometry(data) {
-                    for points in opening_symbol(&opening, data.kind) {
+                if let Some(opening) = crate::classes::aec::arch::opening_geometry(data) {
+                    for points in opening_symbol(&opening, data.arch_kind()) {
                         self.emit_dedicated(
                             &world(transform, points),
                             entity,
@@ -5166,7 +5432,7 @@ impl Compiler<'_> {
                 }
             }
             ArchKind::Stair => {
-                if let Some(stair) = crate::classes::arch::stair_geometry(data) {
+                if let Some(stair) = crate::classes::aec::arch::stair_geometry(data) {
                     for points in stair_symbol(&stair) {
                         self.emit_dedicated(
                             &world(transform, points),
@@ -5179,7 +5445,7 @@ impl Compiler<'_> {
                 }
             }
             ArchKind::Railing => {
-                if let Some(railing) = crate::classes::arch::railing_geometry(data) {
+                if let Some(railing) = crate::classes::aec::arch::railing_geometry(data) {
                     for points in railing_symbol(&railing) {
                         self.emit_dedicated(
                             &world(transform, points),
@@ -5192,7 +5458,7 @@ impl Compiler<'_> {
                 }
             }
             ArchKind::CurtainWall => {
-                if let Some(wall) = crate::classes::arch::curtain_wall_geometry(data) {
+                if let Some(wall) = crate::classes::aec::arch::curtain_wall_geometry(data) {
                     for points in curtain_wall_symbol(&wall) {
                         self.emit_dedicated(
                             &world(transform, points),
@@ -5205,7 +5471,7 @@ impl Compiler<'_> {
                 }
             }
             ArchKind::ColumnGrid | ArchKind::CeilingGrid => {
-                if let Some(grid) = crate::classes::arch::grid_geometry(data) {
+                if let Some(grid) = crate::classes::aec::arch::grid_geometry(data) {
                     for points in grid_symbol(&grid) {
                         self.emit_dedicated(
                             &world(transform, points),
@@ -5217,46 +5483,28 @@ impl Compiler<'_> {
                     drew = true;
                 }
             }
-            ArchKind::MultiViewBlock | ArchKind::MaskBlock => {
-                drew = self.draw_arch_block(data, entity, frame, transform, &source);
-            }
             _ => {}
         }
         if !drew {
-            for profile in &data.profiles {
-                if profile.len() >= 2 {
-                    self.emit_dedicated(
-                        &world(transform, profile.clone()),
-                        entity,
-                        frame,
-                        source.clone(),
-                    );
-                    drew = true;
-                }
-            }
-        }
-        if !drew {
-            self.draw_cached_graphics(entity, frame, transform, source);
+            self.draw_aec(data, entity, frame, transform, source);
         }
     }
 
+    #[cfg(feature = "aec")]
     /// Draw the block representation referenced by an AEC multi-view block.
     ///
     /// AEC stores the drawable representation in ordinary block records linked
     /// from the `AEC_MVBLOCK_DEF` object. The entity's own profile is only the
     /// bounding box of that block, so map the block extents onto the profile
     /// extents and draw the block itself.
-    fn draw_arch_block(
+    fn draw_aec_block(
         &mut self,
-        data: &crate::classes::arch::ArchEntityData,
+        data: &crate::classes::ToolsetEntity,
         entity: &EntityType,
         frame: &Frame,
         transform: &Transform,
         source: &EntityRef,
     ) -> bool {
-        use crate::objects::ObjectType;
-        use crate::types::Handle;
-
         let decoded = data.decode();
         let Some(placement) = decoded.placement else {
             return false;
@@ -5266,7 +5514,7 @@ impl Compiler<'_> {
         }
 
         let mut block_names = Vec::new();
-        let mut collect = |object: &crate::classes::arch::ArchObject| {
+        let mut collect = |object: &crate::classes::ToolsetObject| {
             let object = object.decode();
             for handle in object.handles {
                 if let Some(block) = self
@@ -5282,7 +5530,12 @@ impl Compiler<'_> {
             }
         };
         for handle in &decoded.handles {
-            if let Some(ObjectType::Arch(object)) = self.doc.objects.get(&Handle::new(*handle)) {
+            if let Some((_, object)) = self
+                .doc
+                .objects
+                .get(&Handle::new(*handle))
+                .and_then(|object| object.toolset_record())
+            {
                 if object.dxf_name.to_ascii_uppercase().contains("MVBLOCK_DEF")
                     || object.dxf_name.to_ascii_uppercase().contains("MASKBLOCK")
                 {
@@ -5293,7 +5546,7 @@ impl Compiler<'_> {
         if block_names.is_empty() {
             return false;
         }
-        block_names.sort_by_key(|name| arch_block_rank(name));
+        block_names.sort_by_key(|name| aec_block_rank(name));
         block_names.dedup();
         let Some(name) = block_names
             .iter()
@@ -5376,6 +5629,7 @@ impl Compiler<'_> {
         true
     }
 
+    #[cfg(feature = "arch")]
     fn block_bounds(&self, name: &str) -> Option<(Vector3, Vector3)> {
         let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -5452,7 +5706,7 @@ impl Compiler<'_> {
                     record_type: 6,
                     data,
                 } => {
-                    if let Some(points) = crate::classes::arch::polyline_from_type6(data) {
+                    if let Some(points) = crate::classes::toolset::polyline_from_type6(data) {
                         self.emit_dedicated(
                             &world(transform, points),
                             entity,
@@ -5546,7 +5800,7 @@ impl Compiler<'_> {
                 {
                     let boundary = world(transform, underlay.world_clip_boundary())
                         .into_iter()
-                        .map(|point| crate::types::Vector2::new(point.x, point.y))
+                        .map(|point| Vector2::new(point.x, point.y))
                         .collect::<Vec<_>>();
                     clip_recent_geometry(
                         &mut self.scene,
@@ -5665,23 +5919,25 @@ impl Compiler<'_> {
         };
         match presentation {
             crate::entities::OlePresentation::Raster(bytes)
-            | crate::entities::OlePresentation::Dib(bytes) => match super::bitmap::decode(&bytes) {
-                Ok(decoded) => {
-                    let held = super::PictureImage::from_rgba(
-                        decoded.width,
-                        decoded.height,
-                        decoded.pixels,
-                    );
-                    self.push_picture(held, corners, 1.0, transform, source);
+            | crate::entities::OlePresentation::Dib(bytes) => {
+                match super::bitmap::decode(&bytes) {
+                    Ok(decoded) => {
+                        let held = super::PictureImage::from_rgba(
+                            decoded.width,
+                            decoded.height,
+                            decoded.pixels,
+                        );
+                        self.push_picture(held, corners, 1.0, transform, source);
+                    }
+                    Err(reason) => {
+                        self.scene.skipped.push(SkippedEntity {
+                            kind: "Ole2Frame".to_string(),
+                            reason: reason.to_string(),
+                            source,
+                        });
+                    }
                 }
-                Err(reason) => {
-                    self.scene.skipped.push(SkippedEntity {
-                        kind: "Ole2Frame".to_string(),
-                        reason: reason.to_string(),
-                        source,
-                    });
-                }
-            },
+            }
             crate::entities::OlePresentation::Emf(bytes) => {
                 self.draw_metafile(
                     super::metafile::parse_emf(&bytes),
@@ -5754,7 +6010,7 @@ impl Compiler<'_> {
                 }
                 for fill in vectors.fills {
                     let ring: Vec<Vector3> = fill.into_iter().map(map).collect();
-                    let triangles = super::curves::fan_triangles(&world(transform, ring));
+                    let triangles = fan_triangles(&world(transform, ring));
                     self.emit_fill(&triangles, entity, frame, source.clone(), false);
                 }
                 let page_frame = [
@@ -5778,7 +6034,7 @@ impl Compiler<'_> {
                 {
                     let boundary = world(transform, underlay.world_clip_boundary())
                         .into_iter()
-                        .map(|point| crate::types::Vector2::new(point.x, point.y))
+                        .map(|point| Vector2::new(point.x, point.y))
                         .collect::<Vec<_>>();
                     clip_recent_geometry(
                         &mut self.scene,
@@ -5847,16 +6103,23 @@ impl Compiler<'_> {
                     font.above(),
                 ),
                 FaceFont::TrueType(font) => {
-                    let font = font.clone();
-                    let advances = self
-                        .ttf_font(&font)
-                        .map(|font| {
-                            data.text
-                                .chars()
-                                .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_else(|| vec![0.5; data.text.chars().count()]);
+                    #[cfg(feature = "render")]
+                    let advances = {
+                        let font = font.clone();
+                        self.ttf_font(&font)
+                            .map(|font| {
+                                data.text
+                                    .chars()
+                                    .map(|ch| font.metrics(ch, 1.0).advance_width as f64)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|| vec![0.5; data.text.chars().count()])
+                    };
+                    #[cfg(not(feature = "render"))]
+                    let advances = {
+                        let _ = font;
+                        vec![0.5; data.text.chars().count()]
+                    };
                     (advances, 1.0)
                 }
             }
@@ -6027,7 +6290,7 @@ impl Compiler<'_> {
         for fill in picture.fills {
             let ring: Vec<Vector3> = fill.into_iter().map(map).collect();
             self.emit_fill(
-                &super::curves::fan_triangles(&world(transform, ring)),
+                &fan_triangles(&world(transform, ring)),
                 entity,
                 frame,
                 source.clone(),
@@ -6345,19 +6608,48 @@ fn close_open_chains(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, cra
             }
         }
         let slack = (high.0 - low.0).hypot(high.1 - low.1) * 1e-3;
-        let mut chain = BoundaryPath::with_flags(path.flags);
-        let mut last: Option<Vector3> = None;
-        for (edge, at) in path.edges.iter().zip(&points) {
-            if let (Some(last), Some((start, _))) = (last, at) {
-                if (start.x - last.x).hypot(start.y - last.y) > slack {
-                    let finished = std::mem::replace(&mut chain, BoundaryPath::with_flags(path.flags));
-                    paths.push(finished);
+        // Edges that touch, in whatever order and direction they are stored,
+        // are one chain; only chains apart from each other are separate.
+        let touch = |a: (Vector3, Vector3), b: (Vector3, Vector3)| {
+            [a.0, a.1]
+                .iter()
+                .any(|p| [b.0, b.1].iter().any(|q| (p.x - q.x).hypot(p.y - q.y) <= slack))
+        };
+        let mut chain_of: Vec<usize> = (0..points.len()).collect();
+        for i in 0..points.len() {
+            for j in 0..i {
+                if let (Some(a), Some(b)) = (points[i], points[j]) {
+                    let (from, to) = (chain_of[i], chain_of[j]);
+                    if from != to && touch(a, b) {
+                        for chain in &mut chain_of {
+                            if *chain == from {
+                                *chain = to;
+                            }
+                        }
+                    }
                 }
             }
-            chain.edges.push(edge.clone());
-            last = at.map(|(_, end)| end).or(last);
         }
-        paths.push(chain);
+        // An edge with no ends of its own stays with the one before it.
+        for i in 1..points.len() {
+            if points[i].is_none() {
+                chain_of[i] = chain_of[i - 1];
+            }
+        }
+        let mut seen: Vec<usize> = Vec::new();
+        for &id in &chain_of {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let mut chain = BoundaryPath::with_flags(path.flags);
+            for (edge, &of) in path.edges.iter().zip(&chain_of) {
+                if of == id {
+                    chain.edges.push(edge.clone());
+                }
+            }
+            paths.push(chain);
+        }
     }
     let mut split = hatch.clone();
     split.paths = paths;
@@ -6538,7 +6830,7 @@ fn emit_chain(
     let runs = runs_for(as_bricscad, length, elements);
     for piece in runs_on_segments(points, &runs) {
         let (points, dot) = match piece {
-            SegmentPiece::Dash { start, end } => (vec![start, end], false),
+            SegmentPiece::Dash { start, end, .. } => (vec![start, end], false),
             SegmentPiece::Dot(point) => (vec![point, point], true),
         };
         strokes.push(Stroke {
@@ -6843,20 +7135,20 @@ fn align_normals_to_triangles(triangles: &[Vector3], mut normals: Vec<Vector3>) 
     normals
 }
 
-fn apply_face_color(rgb: &mut [u8; 3], mode: super::visual_style::FaceColorMode) {
+fn apply_face_color(rgb: &mut [u8; 3], mode: visual_style::FaceColorMode) {
     match mode {
-        super::visual_style::FaceColorMode::Object => {}
-        super::visual_style::FaceColorMode::Mono => {
+        visual_style::FaceColorMode::Object => {}
+        visual_style::FaceColorMode::Mono => {
             let gray = (0.299 * rgb[0] as f64 + 0.587 * rgb[1] as f64 + 0.114 * rgb[2] as f64)
                 .round()
                 .clamp(0.0, 255.0) as u8;
             *rgb = [gray, gray, gray];
         }
-        super::visual_style::FaceColorMode::Tint => {
+        visual_style::FaceColorMode::Tint => {
             rgb[0] = ((rgb[0] as f64 * 0.7 + 255.0 * 0.3).round()).clamp(0.0, 255.0) as u8;
             rgb[1] = ((rgb[1] as f64 * 0.75 + 180.0 * 0.25).round()).clamp(0.0, 255.0) as u8;
         }
-        super::visual_style::FaceColorMode::Desaturate => {
+        visual_style::FaceColorMode::Desaturate => {
             let gray = (rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3;
             for channel in rgb.iter_mut() {
                 *channel = ((*channel as u16 + gray) / 2) as u8;
@@ -6864,9 +7156,9 @@ fn apply_face_color(rgb: &mut [u8; 3], mode: super::visual_style::FaceColorMode)
         }
         // The actual background is supplied by the GPU at render time; keep
         // the object color here rather than baking an arbitrary background.
-        super::visual_style::FaceColorMode::Background => {}
+        visual_style::FaceColorMode::Background => {}
         // Custom mono color is not exposed on the resolved style yet.
-        super::visual_style::FaceColorMode::Custom => {}
+        visual_style::FaceColorMode::Custom => {}
     }
 }
 
@@ -6932,15 +7224,15 @@ fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f
         let min = boundary.vertices[0];
         let max = boundary.vertices[1];
         vec![
-            crate::types::Vector2::new(min.x.min(max.x), min.y.min(max.y)),
-            crate::types::Vector2::new(max.x.max(min.x), min.y.min(max.y)),
-            crate::types::Vector2::new(max.x.max(min.x), max.y.max(min.y)),
-            crate::types::Vector2::new(min.x.min(max.x), max.y.max(min.y)),
+            Vector2::new(min.x.min(max.x), min.y.min(max.y)),
+            Vector2::new(max.x.max(min.x), min.y.min(max.y)),
+            Vector2::new(max.x.max(min.x), max.y.max(min.y)),
+            Vector2::new(min.x.min(max.x), max.y.max(min.y)),
         ]
     } else {
         boundary.vertices.clone()
     };
-    let map = |point: crate::types::Vector2| {
+    let map = |point: Vector2| {
         (
             image.insertion_point + image.u_vector * point.x + image.v_vector * point.y,
             [
@@ -6952,10 +7244,10 @@ fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f
     let inverted = boundary.clip_mode == crate::entities::ClipMode::Inside;
     let outer = if inverted {
         vec![
-            crate::types::Vector2::new(0.0, 0.0),
-            crate::types::Vector2::new(image.size.x, 0.0),
-            crate::types::Vector2::new(image.size.x, image.size.y),
-            crate::types::Vector2::new(0.0, image.size.y),
+            Vector2::new(0.0, 0.0),
+            Vector2::new(image.size.x, 0.0),
+            Vector2::new(image.size.x, image.size.y),
+            Vector2::new(0.0, image.size.y),
         ]
     } else {
         Vec::new()
@@ -7001,7 +7293,7 @@ fn meta_point(bounds: (f64, f64, f64, f64), corners: [Vector3; 4], point: (f64, 
 }
 
 fn underlay_page(
-    doc: &crate::document::CadDocument,
+    doc: &CadDocument,
     underlay: &crate::entities::Underlay,
 ) -> usize {
     let name = doc
@@ -7071,6 +7363,7 @@ fn apply_underlay_appearance(
     }
 }
 
+#[cfg(feature = "arch")]
 fn profile_bounds(profiles: &[Vec<Vector3>]) -> Option<(Vector3, Vector3)> {
     let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -7109,6 +7402,7 @@ fn transform_bounds(transform: &Transform, min: Vector3, max: Vector3) -> (Vecto
     (out_min, out_max)
 }
 
+#[cfg(feature = "arch")]
 fn project_extent(min: Vector3, max: Vector3, axis: Vector3) -> f64 {
     let a = min.dot(&axis);
     let b = max.dot(&axis);
@@ -7122,16 +7416,10 @@ fn project_extent(min: Vector3, max: Vector3, axis: Vector3) -> f64 {
 /// returned apart: they are never culled.
 fn attribute_owners(
     doc: &CadDocument,
-    entity: &EntityType,
+    record: &crate::tables::BlockRecord,
 ) -> (HashMap<Handle, Handle>, Vec<Handle>) {
     let mut owners = HashMap::new();
     let mut ambiguous = Vec::new();
-    let EntityType::Insert(insert) = entity else {
-        return (owners, ambiguous);
-    };
-    let Some(record) = doc.block_records.get(&insert.block_name) else {
-        return (owners, ambiguous);
-    };
     for child in &record.entity_handles {
         if let Some(EntityType::Insert(nested)) = doc.get_entity(*child) {
             for attribute in &nested.attributes {
@@ -7325,11 +7613,13 @@ fn scene_extent(scene: &Scene) -> Option<(Vector3, Vector3)> {
     (min.x <= max.x).then_some((min, max))
 }
 
+#[cfg(feature = "arch")]
 fn point_is_finite(point: Vector3) -> bool {
     point.x.is_finite() && point.y.is_finite() && point.z.is_finite()
 }
 
-fn arch_block_rank(name: &str) -> u8 {
+#[cfg(feature = "aec")]
+fn aec_block_rank(name: &str) -> u8 {
     let name = name.trim().to_ascii_uppercase();
     for (suffix, rank) in [
         ("_P", 0),
@@ -7348,11 +7638,12 @@ fn arch_block_rank(name: &str) -> u8 {
     2
 }
 
+#[cfg(feature = "arch")]
 fn opening_symbol(
-    opening: &crate::classes::arch::OpeningGeometry,
-    kind: crate::classes::arch::ArchKind,
+    opening: &crate::classes::aec::arch::OpeningGeometry,
+    kind: crate::classes::aec::arch::ArchKind,
 ) -> Vec<Vec<Vector3>> {
-    use crate::classes::arch::ArchKind;
+    use crate::classes::aec::arch::ArchKind;
 
     let up = Vector3::UNIT_Z;
     let half = opening.across * (opening.depth * 0.5);
@@ -7398,6 +7689,7 @@ fn opening_symbol(
     out
 }
 
+#[cfg(feature = "arch")]
 fn quarter_arc(
     center: Vector3,
     along: Vector3,
@@ -7413,7 +7705,8 @@ fn quarter_arc(
         .collect()
 }
 
-fn stair_symbol(stair: &crate::classes::arch::StairGeometry) -> Vec<Vec<Vector3>> {
+#[cfg(feature = "arch")]
+fn stair_symbol(stair: &crate::classes::aec::arch::StairGeometry) -> Vec<Vec<Vector3>> {
     let half = stair.across * (stair.width * 0.5);
     let start_low = stair.origin - half;
     let start_high = stair.origin + half;
@@ -7437,7 +7730,8 @@ fn stair_symbol(stair: &crate::classes::arch::StairGeometry) -> Vec<Vec<Vector3>
     out
 }
 
-fn railing_symbol(railing: &crate::classes::arch::RailingGeometry) -> Vec<Vec<Vector3>> {
+#[cfg(feature = "arch")]
+fn railing_symbol(railing: &crate::classes::aec::arch::RailingGeometry) -> Vec<Vec<Vector3>> {
     let end = railing.origin + railing.along * railing.run;
     let mut out = vec![
         vec![railing.origin, end],
@@ -7459,7 +7753,8 @@ fn railing_symbol(railing: &crate::classes::arch::RailingGeometry) -> Vec<Vec<Ve
     out
 }
 
-fn curtain_wall_symbol(wall: &crate::classes::arch::CurtainWallGeometry) -> Vec<Vec<Vector3>> {
+#[cfg(feature = "arch")]
+fn curtain_wall_symbol(wall: &crate::classes::aec::arch::CurtainWallGeometry) -> Vec<Vec<Vector3>> {
     let half = wall.across * (wall.depth * 0.5);
     let base_low = wall.origin - half;
     let base_high = wall.origin + half;
@@ -7487,7 +7782,8 @@ fn curtain_wall_symbol(wall: &crate::classes::arch::CurtainWallGeometry) -> Vec<
     out
 }
 
-fn grid_symbol(grid: &crate::classes::arch::GridGeometry) -> Vec<Vec<Vector3>> {
+#[cfg(feature = "arch")]
+fn grid_symbol(grid: &crate::classes::aec::arch::GridGeometry) -> Vec<Vec<Vector3>> {
     let mut out = Vec::new();
     let along_positions = grid_axis_positions(grid.length, grid.spacing);
     let across_positions = grid_axis_positions(grid.width, grid.spacing);
@@ -7510,6 +7806,7 @@ fn grid_symbol(grid: &crate::classes::arch::GridGeometry) -> Vec<Vec<Vector3>> {
     out
 }
 
+#[cfg(feature = "arch")]
 fn grid_axis_positions(extent: f64, spacing: f64) -> Vec<f64> {
     let spacing = spacing.max(1e-6);
     let mut positions = vec![0.0];
@@ -7522,7 +7819,7 @@ fn grid_axis_positions(extent: f64, spacing: f64) -> Vec<f64> {
     positions
 }
 
-fn infinite_reach(doc: &crate::document::CadDocument) -> f64 {
+fn infinite_reach(doc: &CadDocument) -> f64 {
     let min = doc.header.model_space_extents_min;
     let max = doc.header.model_space_extents_max;
     if min.x < max.x && min.y < max.y {
@@ -7548,16 +7845,16 @@ fn wipeout_triangles(wipeout: &crate::entities::Wipeout) -> Vec<Vector3> {
         let min = wipeout.clip_boundary_vertices[0];
         let max = wipeout.clip_boundary_vertices[1];
         [
-            crate::types::Vector2::new(min.x.min(max.x), min.y.min(max.y)),
-            crate::types::Vector2::new(max.x.max(min.x), min.y.min(max.y)),
-            crate::types::Vector2::new(max.x.max(min.x), max.y.max(min.y)),
-            crate::types::Vector2::new(min.x.min(max.x), max.y.max(min.y)),
+            Vector2::new(min.x.min(max.x), min.y.min(max.y)),
+            Vector2::new(max.x.max(min.x), min.y.min(max.y)),
+            Vector2::new(max.x.max(min.x), max.y.max(min.y)),
+            Vector2::new(min.x.min(max.x), max.y.max(min.y)),
         ]
         .to_vec()
     } else {
         wipeout.clip_boundary_vertices.clone()
     };
-    let to_world = |point: crate::types::Vector2| {
+    let to_world = |point: Vector2| {
         wipeout.insertion_point
             + wipeout.u_vector * (point.x + wipeout.size.x * 0.5)
             + wipeout.v_vector * (wipeout.size.y * 0.5 - point.y)
@@ -7610,8 +7907,8 @@ fn extent_is_real(min: Vector3, max: Vector3) -> bool {
         && max.y.is_finite()
 }
 
-fn matrix_from_rows(values: &[f64; 16]) -> crate::types::Matrix4 {
-    let mut matrix = crate::types::Matrix4::zero();
+fn matrix_from_rows(values: &[f64; 16]) -> Matrix4 {
+    let mut matrix = Matrix4::zero();
     for row in 0..4 {
         matrix.m[row].copy_from_slice(&values[row * 4..row * 4 + 4]);
     }
@@ -7773,7 +8070,7 @@ fn clip_polygon_world(
     doc: &CadDocument,
     insert: &Insert,
     parent: &Transform,
-) -> Option<Vec<crate::types::Vector2>> {
+) -> Option<Vec<Vector2>> {
     let filter = spatial_filter(doc, insert)?;
     if !filter.display_enabled {
         return None;
@@ -7786,14 +8083,14 @@ fn clip_polygon_world(
     } else {
         filter.boundary_points.clone()
     };
-    let mut polygon: Vec<crate::types::Vector2> = local
+    let mut polygon: Vec<Vector2> = local
         .into_iter()
         .map(|point| {
             let placed = filter
                 .clip_bound_transform
                 .transform_point(Vector3::new(point.x, point.y, 0.0));
             let world = parent.apply(placed);
-            crate::types::Vector2::new(world.x, world.y)
+            Vector2::new(world.x, world.y)
         })
         .collect();
     if polygon.len() >= 3 {
@@ -7852,12 +8149,12 @@ fn clip_recent_geometry(
     fill_from: usize,
     glyph_from: usize,
     picture_from: usize,
-    polygon: &[crate::types::Vector2],
+    polygon: &[Vector2],
     curve_samples: bool,
 ) {
     // Text is not cut into geometry: a run that crosses the boundary keeps the
     // boundary, for whoever draws the letters to clip with.
-    let outline: std::sync::Arc<[crate::types::Vector2]> = polygon.into();
+    let outline: std::sync::Arc<[Vector2]> = polygon.into();
     for glyph in scene.glyphs.iter_mut().skip(glyph_from) {
         if !glyph_wholly_inside(glyph, polygon) {
             glyph.clips.push(std::sync::Arc::clone(&outline));
@@ -7942,8 +8239,8 @@ fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
 
 /// Counter-clockwise convex pieces covering a simple polygon (ear clipping).
 /// A convex polygon comes back as it is.
-fn convex_pieces(polygon: &[crate::types::Vector2]) -> Vec<Vec<crate::types::Vector2>> {
-    let cross = |a: crate::types::Vector2, b: crate::types::Vector2, c: crate::types::Vector2| {
+fn convex_pieces(polygon: &[Vector2]) -> Vec<Vec<Vector2>> {
+    let cross = |a: Vector2, b: Vector2, c: Vector2| {
         (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
     };
     let mut ring: Vec<_> = polygon.to_vec();
@@ -8007,7 +8304,7 @@ fn clip_recent_convex(
     fill_from: usize,
     glyph_from: usize,
     picture_from: usize,
-    polygon: &[crate::types::Vector2],
+    polygon: &[Vector2],
     curve_samples: bool,
 ) {
     let fresh = scene
@@ -8137,7 +8434,7 @@ fn clip_recent_convex(
 
 /// Whether a box generously larger than the run lies inside `polygon`. A false
 /// "no" only costs a clip that cuts nothing.
-fn glyph_wholly_inside(glyph: &super::scene::GlyphRun, polygon: &[crate::types::Vector2]) -> bool {
+fn glyph_wholly_inside(glyph: &super::scene::GlyphRun, polygon: &[Vector2]) -> bool {
     let width = glyph.height * glyph.width_factor.abs() * glyph.text.chars().count() as f64 * 1.2;
     let back = if glyph.horizontal == 0 { 0.0 } else { width };
     let corners = [
@@ -8179,7 +8476,7 @@ fn clip_patterned_stroke(
     stroke: &Stroke,
     pattern: StrokePattern,
     patterns: &[Vec<f64>],
-    polygon: &[crate::types::Vector2],
+    polygon: &[Vector2],
 ) {
     let period: f64 = patterns
         .get(pattern.pattern as usize)
@@ -8232,7 +8529,7 @@ fn clip_patterned_stroke(
 fn clip_picture_triangle(
     triangle: &[Vector3],
     uv: &[[f32; 2]],
-    polygon: &[crate::types::Vector2],
+    polygon: &[Vector2],
 ) -> Vec<(Vec<Vector3>, Vec<[f32; 2]>)> {
     if triangle.len() != 3 || uv.len() != 3 || polygon.len() < 3 {
         return Vec::new();
@@ -8270,18 +8567,18 @@ fn clip_picture_triangle(
     result
 }
 
-fn clip_inside(point: Vector3, start: crate::types::Vector2, end: crate::types::Vector2) -> bool {
+fn clip_inside(point: Vector3, start: Vector2, end: Vector2) -> bool {
     (end.x - start.x) * (point.y - start.y) - (end.y - start.y) * (point.x - start.x) >= -1e-8
 }
 
 fn clip_picture_intersection(
     start: (Vector3, [f32; 2]),
     end: (Vector3, [f32; 2]),
-    edge_start: crate::types::Vector2,
-    edge_end: crate::types::Vector2,
+    edge_start: Vector2,
+    edge_end: Vector2,
 ) -> (Vector3, [f32; 2]) {
     let segment = end.0 - start.0;
-    let edge = crate::types::Vector2::new(edge_end.x - edge_start.x, edge_end.y - edge_start.y);
+    let edge = Vector2::new(edge_end.x - edge_start.x, edge_end.y - edge_start.y);
     let denom = segment.x * edge.y - segment.y * edge.x;
     let t = if denom.abs() <= 1e-12 {
         0.0
@@ -8464,6 +8761,8 @@ fn lwpolyline_points(poly: &LwPolyline) -> Vec<Vector3> {
     raw.into_iter().map(|point| ocs * point).collect()
 }
 
+/// A segment's start and end width. A start width with an end width of 0
+/// tapers to a point; `constant` stands in for a segment with neither.
 fn segment_widths(start_width: f64, end_width: f64, constant: f64) -> (f64, f64) {
     let start = if start_width.abs() > 1e-9 {
         start_width
@@ -8473,7 +8772,7 @@ fn segment_widths(start_width: f64, end_width: f64, constant: f64) -> (f64, f64)
     let end = if end_width.abs() > 1e-9 {
         end_width
     } else if start_width.abs() > 1e-9 {
-        start_width
+        0.0
     } else {
         constant
     };
@@ -8534,19 +8833,18 @@ fn wide_triangles(
     triangles
 }
 
-fn lwpolyline_wide_triangles(poly: &LwPolyline) -> Vec<Vector3> {
+/// Each segment of `poly`: its samples in the polyline's plane, then its start
+/// and end width.
+fn lwpolyline_wide_segments(
+    poly: &LwPolyline,
+) -> impl Iterator<Item = (Vec<Vector3>, f64, f64)> + '_ {
     let verts = &poly.vertices;
-    if verts.len() < 2 {
-        return Vec::new();
-    }
-    let ocs = Matrix3::arbitrary_axis(poly.normal);
-    let segments = if poly.is_closed {
-        verts.len()
-    } else {
-        verts.len() - 1
+    let segments = match verts.len() {
+        0 | 1 => 0,
+        count if poly.is_closed => count,
+        count => count - 1,
     };
-    let mut triangles = Vec::new();
-    for index in 0..segments {
+    (0..segments).map(move |index| {
         let from = &verts[index];
         let to = &verts[(index + 1) % verts.len()];
         let (start_width, end_width) =
@@ -8554,6 +8852,31 @@ fn lwpolyline_wide_triangles(poly: &LwPolyline) -> Vec<Vector3> {
         let start = Vector3::new(from.location.x, from.location.y, poly.elevation);
         let end = Vector3::new(to.location.x, to.location.y, poly.elevation);
         let samples = tessellate_bulge(start, end, from.bulge);
+        (samples, start_width, end_width)
+    })
+}
+
+/// The start and end width of each step of the polyline's sampled path, which
+/// takes a segment's width linearly over its samples as [`wide_triangles`] does.
+fn step_widths(
+    segments: impl Iterator<Item = (Vec<Vector3>, f64, f64)>,
+    scale: f64,
+) -> Vec<(f64, f64)> {
+    let mut widths = Vec::new();
+    for (samples, start_width, end_width) in segments {
+        let steps = samples.len().saturating_sub(1);
+        let at = |index: usize| {
+            (start_width + (end_width - start_width) * (index as f64 / steps as f64)) * scale
+        };
+        widths.extend((0..steps).map(|index| (at(index), at(index + 1))));
+    }
+    widths
+}
+
+fn lwpolyline_wide_triangles(poly: &LwPolyline) -> Vec<Vector3> {
+    let ocs = Matrix3::arbitrary_axis(poly.normal);
+    let mut triangles = Vec::new();
+    for (samples, start_width, end_width) in lwpolyline_wide_segments(poly) {
         let local = wide_triangles(&samples, start_width, end_width, Vector3::UNIT_Z);
         triangles.extend(local.into_iter().map(|point| ocs * point));
     }
@@ -8569,19 +8892,17 @@ fn polyline2d_has_width(poly: &crate::entities::Polyline2D) -> bool {
             .any(|vertex| vertex.start_width.abs() > 1e-9 || vertex.end_width.abs() > 1e-9)
 }
 
-fn polyline2d_wide_triangles(poly: &crate::entities::Polyline2D) -> Vec<Vector3> {
+/// [`lwpolyline_wide_segments`] for a 2D polyline.
+fn polyline2d_wide_segments(
+    poly: &crate::entities::Polyline2D,
+) -> impl Iterator<Item = (Vec<Vector3>, f64, f64)> + '_ {
     let verts = &poly.vertices;
-    if verts.len() < 2 {
-        return Vec::new();
-    }
-    let ocs = Matrix3::arbitrary_axis(poly.normal);
-    let segments = if poly.is_closed() {
-        verts.len()
-    } else {
-        verts.len() - 1
+    let segments = match verts.len() {
+        0 | 1 => 0,
+        count if poly.is_closed() => count,
+        count => count - 1,
     };
-    let mut triangles = Vec::new();
-    for index in 0..segments {
+    (0..segments).map(move |index| {
         let from = &verts[index];
         let to = &verts[(index + 1) % verts.len()];
         let constant = if index == 0 {
@@ -8593,6 +8914,14 @@ fn polyline2d_wide_triangles(poly: &crate::entities::Polyline2D) -> Vec<Vector3>
         let start = Vector3::new(from.location.x, from.location.y, poly.elevation);
         let end = Vector3::new(to.location.x, to.location.y, poly.elevation);
         let samples = tessellate_bulge(start, end, from.bulge);
+        (samples, start_width, end_width)
+    })
+}
+
+fn polyline2d_wide_triangles(poly: &crate::entities::Polyline2D) -> Vec<Vector3> {
+    let ocs = Matrix3::arbitrary_axis(poly.normal);
+    let mut triangles = Vec::new();
+    for (samples, start_width, end_width) in polyline2d_wide_segments(poly) {
         let local = wide_triangles(&samples, start_width, end_width, Vector3::UNIT_Z);
         triangles.extend(local.into_iter().map(|point| ocs * point));
     }
@@ -8906,7 +9235,22 @@ pub(crate) fn kind_of(entity: &EntityType) -> &'static str {
             crate::entities::ExtendedEntityData::Legacy(_) => "Legacy",
             crate::entities::ExtendedEntityData::DynamicBlock(_) => "DynamicBlock",
             crate::entities::ExtendedEntityData::RegisteredClass(_) => "RegisteredClass",
+            #[cfg(feature = "aec")]
+            crate::entities::ExtendedEntityData::Aec(_) => "Aec",
+            #[cfg(feature = "arch")]
             crate::entities::ExtendedEntityData::Arch(_) => "Arch",
+            #[cfg(feature = "mep")]
+            crate::entities::ExtendedEntityData::Mep(_) => "MEP",
+            #[cfg(feature = "civil")]
+            crate::entities::ExtendedEntityData::Civil(_) => "Civil",
+            #[cfg(feature = "mechanical")]
+            crate::entities::ExtendedEntityData::Mechanical(_) => "Mechanical",
+            #[cfg(feature = "plant")]
+            crate::entities::ExtendedEntityData::Plant(_) => "Plant",
+            #[cfg(feature = "map")]
+            crate::entities::ExtendedEntityData::Map(_) => "Map",
+            #[cfg(feature = "raster")]
+            crate::entities::ExtendedEntityData::Raster(_) => "Raster",
         },
         EntityType::Unknown(_) => "Unknown",
     }
@@ -9018,7 +9362,7 @@ fn colour_at(point: Vector3, corner: &[Vector3], rgb: &[[u8; 3]]) -> [u8; 3] {
 }
 
 /// Aligned and fit text run between two points.
-fn spans(alignment: crate::entities::TextHorizontalAlignment) -> bool {
+fn spans(alignment: TextHorizontalAlignment) -> bool {
     use crate::entities::TextHorizontalAlignment as H;
     matches!(alignment, H::Aligned | H::Fit)
 }

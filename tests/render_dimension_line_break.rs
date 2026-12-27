@@ -46,7 +46,7 @@ fn measure(degrees: f64, text: &str, edit: impl FnOnce(&mut DimStyle)) -> (f64, 
     let mut ends: Vec<f64> = Vec::new();
     let mut ink = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     for stroke in &scene.strokes {
-        let points: Vec<(f64, f64)> = stroke.points.iter().map(|p| (p.x as f64, p.y as f64)).collect();
+        let points: Vec<(f64, f64)> = stroke.points.iter().map(|p| (p.x, p.y)).collect();
         let on_line = points.iter().all(|(x, y)| (y * cos - x * sin).abs() < 1e-3)
             && points.iter().any(|(x, y)| (x * cos + y * sin).abs() > HALF_LINE - 4.1);
         if on_line {
@@ -119,7 +119,6 @@ fn split_text_beside_the_line_does_not_break_it() {
 
 #[test]
 fn split_text_centred_on_the_line_breaks_it_for_its_width() {
-    let (_, width, _) = measure(0.0, "120.00", |_| {});
-    let (gap, _, _) = measure(0.0, "120.00\\X34", |_| {});
+    let (gap, width, _) = measure(0.0, "120.00\\X34", |_| {});
     close(gap, width + 2.0 * GAP);
 }

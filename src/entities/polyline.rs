@@ -148,6 +148,9 @@ pub struct Vertex2D {
     /// Handle of the VERTEX record (null: allocated when written)
     #[cfg_attr(feature = "serde", serde(default))]
     pub handle: Handle,
+    /// Lineweight of this owned VERTEX record.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub line_weight: crate::types::LineWeight,
 }
 
 impl Vertex2D {
@@ -161,6 +164,7 @@ impl Vertex2D {
             curve_tangent: 0.0,
             id: 0,
             handle: Handle::NULL,
+            line_weight: crate::types::LineWeight::ByLayer,
         }
     }
 
@@ -230,6 +234,9 @@ pub struct Polyline2D {
     /// Handle of the SEQEND record (None: allocated when written)
     #[cfg_attr(feature = "serde", serde(default))]
     pub seqend_handle: Option<Handle>,
+    /// Lineweight of the owned SEQEND record.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub seqend_line_weight: crate::types::LineWeight,
 }
 
 impl Polyline2D {
@@ -245,6 +252,7 @@ impl Polyline2D {
             normal: Vector3::new(0.0, 0.0, 1.0),
             vertices: Vec::new(),
             seqend_handle: None,
+            seqend_line_weight: crate::types::LineWeight::ByLayer,
         }
     }
 
@@ -332,11 +340,11 @@ impl Default for Polyline {
 }
 
 impl Entity for Polyline2D {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 
@@ -369,11 +377,11 @@ impl Entity for Polyline2D {
 }
 
 impl Entity for Polyline {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 

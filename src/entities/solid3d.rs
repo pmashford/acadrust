@@ -461,6 +461,36 @@ impl AcisData {
         Self::from_sat(&doc.to_sat_string())
     }
 
+    /// The data in the format of an older drawing version, see
+    /// [`release`](crate::entities::acis::release). `None` when the version
+    /// holds it as it is; an error when it holds only an older format that
+    /// this data cannot be converted to.
+    pub fn for_version(&self, version: crate::types::DxfVersion) -> Result<Option<Self>, ()> {
+        let Some(release) = crate::entities::acis::release::release_of(version) else {
+            return Ok(None);
+        };
+        let Some(doc) = self.parse() else {
+            return Ok(None);
+        };
+        if doc.header.version.major <= release {
+            return Ok(None);
+        }
+        let made = doc.for_release(release).ok_or(())?;
+        let mut data = self.clone();
+        // the isolines a surface keeps as a second body are of R2013 on
+        if data.extra_acis_data.take().is_some() {
+            data.wireframe_isoline_present = false;
+            data.acis_empty_bit = true;
+        }
+        if self.is_binary {
+            data.sab_data = crate::entities::acis::SabWriter::write(&made);
+            data.sat_data.clear();
+        } else {
+            data.sat_data = made.to_sat_string();
+        }
+        Ok(Some(data))
+    }
+
     pub(crate) fn sab_for_save(&self) -> std::borrow::Cow<'_, [u8]> {
         use crate::entities::acis::{SabReader, SabWriter, SatHeader};
         let id = SatHeader::new().product_id;
@@ -855,11 +885,11 @@ impl Default for Solid3D {
 }
 
 impl Entity for Solid3D {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 
@@ -984,11 +1014,11 @@ impl Default for Region {
 }
 
 impl Entity for Region {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 
@@ -1131,11 +1161,11 @@ impl Default for Body {
 }
 
 impl Entity for Body {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 

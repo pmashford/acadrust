@@ -28,20 +28,6 @@ use super::stream_writer::{DxfStreamWriter, DxfStreamWriterExt};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-/// Sanitize a symbol table record name: strip control characters and
-/// characters forbidden by ACAD (`< > / \ " : ; ? * | , = \``).
-fn sanitize_symbol_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '<' | '>' | '/' | '\\' | '"' | ':' | ';' | '?' | '*' | '|' | ',' | '=' | '`'
-                )
-        })
-        .collect()
-}
-
 /// Whether a 2D heavy polyline can be down-saved as LWPOLYLINE.
 ///
 /// LWPOLYLINE cannot represent 3D polylines, polygon/polyface meshes or
@@ -59,6 +45,8 @@ pub(crate) fn polyline2d_downsaves_to_lwpolyline(polyline: &Polyline2D) -> bool 
     let read_from_file =
         !polyline.vertices.is_empty() && polyline.vertices.iter().all(|v| !v.handle.is_null());
     !read_from_file
+        && polyline.seqend_line_weight == LineWeight::ByLayer
+        && polyline.vertices.iter().all(|v| v.line_weight == LineWeight::ByLayer)
         && (polyline.flags.bits() & !0x81) == 0
         && polyline.smooth_surface == SmoothSurfaceType::None
         && polyline.vertices.iter().all(|v| v.flags.bits() == 0)
@@ -81,6 +69,8 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     /// Set of all handles that will exist in the output DXF.
     /// Used to filter reactor/xdictionary references to non-existent objects.
     valid_handles: HashSet<Handle>,
+    /// Imported HATCH flags whose per-path source lists are still empty.
+    empty_hatch_flags: HashSet<Handle>,
     /// Handle of the ByLayer linetype (for defaults in MLeader etc.)
     bylayer_linetype_handle: Handle,
     /// Handle of the ByBlock linetype (treated as "unset" for MLeader etc.)
@@ -94,9 +84,14 @@ pub struct SectionWriter<'a, W: DxfStreamWriter> {
     root_dict_handle: Handle,
     /// Normal plot-style placeholder used by layer records.
     normal_plotstyle_handle: Handle,
+    /// The `ByBlock` MATERIAL object, which group 347 names for a ByBlock material.
+    byblock_material: Option<Handle>,
     /// Text-style names needed by legacy TABLE records, which store names
     /// while the DWG model stores handles.
     text_style_names: HashMap<Handle, String>,
+    /// The dimension styles by upper-case name: a hooked LEADER's extra
+    /// vertex lies one arrow of its style before its end.
+    dim_styles: HashMap<String, DimStyle>,
     /// Block-record names needed by legacy TABLE INSERT data.
     block_record_names: HashMap<Handle, String>,
     /// Reactors of objects whose model has no reactor list (SCALE,
@@ -131,12 +126,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             writing_paper_space: false,
             paper_viewport_ids: HashMap::new(),
             valid_handles: HashSet::new(),
+            empty_hatch_flags: HashSet::new(),
             bylayer_linetype_handle: Handle::NULL,
             byblock_linetype_handle: Handle::NULL,
             model_space_handle: Handle::NULL,
             root_dict_handle: Handle::NULL,
             normal_plotstyle_handle: Handle::NULL,
+            byblock_material: None,
             text_style_names: HashMap::new(),
+            dim_styles: HashMap::new(),
             block_record_names: HashMap::new(),
             kept_reactors: HashMap::new(),
             loft_input_entities: HashMap::new(),
@@ -185,6 +183,27 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.next_handle = next;
     }
 
+    /// Consult the input before shared reference preparation clears invalid
+    /// associations on the output copy. Keep the flag, never invent a source.
+    pub(super) fn keep_empty_hatch_flags(&mut self, input: &CadDocument) {
+        if input.dwg_source_version.is_some() || self.dxf_version != input.version {
+            return;
+        }
+        for (&id, links) in crate::document::in_key_order(&input.source_hatch_links) {
+            let Some(EntityType::Hatch(hatch)) = input.get_entity(id) else {
+                continue;
+            };
+            if hatch.is_associative
+                && links
+                    .paths
+                    .iter()
+                    .eq(hatch.paths.iter().map(|p| &p.boundary_handles))
+            {
+                self.empty_hatch_flags.insert(id);
+            }
+        }
+    }
+
     /// Build the set of all handles that will appear in the output DXF.
     /// Call this before writing BLOCKS / ENTITIES / OBJECTS.
     pub fn build_valid_handles(&mut self, document: &CadDocument) {
@@ -194,7 +213,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         ));
         let mut set = HashSet::new();
         // Object handles — but EXCLUDE unsupported objects read from DWG that
-        // have no DXF representation (Unknown with no raw_dxf_codes):
+        // have no DXF representation (Unknown with no raw_dxf_codes, unless
+        // a proxy object can carry the application's record):
         // write_unknown_object skips those, so any reference to them would
         // dangle and must be filtered out, or strict CAD readers reject the
         // file on audit.
@@ -202,14 +222,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         for (h, obj) in document.objects.iter() {
             match obj {
                 ObjectType::Unknown { raw_dxf_codes, .. } => {
-                    if raw_dxf_codes.is_none() {
+                    if raw_dxf_codes.is_none()
+                        && super::application_object_streams(document, obj, self.dxf_version).is_none()
+                    {
                         continue;
                     }
                 }
-                ObjectType::Arch(object) => {
-                    if object.raw_dxf_codes.is_none() {
-                        continue;
-                    }
+                _ if obj
+                    .toolset_record()
+                    .is_some_and(|(_, object)| super::dxf_skips_toolset_object(object, self.dxf_version)) =>
+                {
+                    continue
                 }
                 _ if document.is_unwritten_object(obj) => continue,
                 _ => {}
@@ -244,7 +267,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             for eh in &br.entity_handles {
                 if document
                     .get_entity(*eh)
-                    .is_some_and(super::dxf_skips_arch_entity)
+                    .is_some_and(|entity| super::dxf_skips_aec_entity(entity, self.dxf_version))
                 {
                     continue;
                 }
@@ -256,7 +279,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         for h in document.entity_index.keys() {
             if document
                 .get_entity(*h)
-                .is_some_and(super::dxf_skips_arch_entity)
+                .is_some_and(|entity| super::dxf_skips_aec_entity(entity, self.dxf_version))
             {
                 continue;
             }
@@ -265,6 +288,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // INSERT attributes are inline child entities and are not present in
         // entity_index, but extension dictionaries may own data through them.
         for entity in &document.entities {
+            if let EntityType::PolygonMesh(mesh) = entity.as_ref() {
+                set.extend(mesh.child_handles());
+            }
             if let EntityType::Insert(insert) = entity.as_ref() {
                 for attribute in &insert.attributes {
                     set.insert(attribute.common.handle);
@@ -322,7 +348,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         for r in document.layers.iter() {
             set.insert(r.handle());
         }
-        for r in document.line_types.iter() {
+        for r in Self::dxf_ltype_records(document) {
             set.insert(r.handle());
         }
         self.text_style_names.clear();
@@ -330,8 +356,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             set.insert(r.handle());
             self.text_style_names.insert(r.handle(), r.name.clone());
         }
+        self.dim_styles.clear();
         for r in document.dim_styles.iter() {
             set.insert(r.handle());
+            self.dim_styles.insert(r.name.to_uppercase(), r.clone());
         }
         for r in document.app_ids.iter() {
             set.insert(r.handle());
@@ -357,7 +385,19 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.root_dict_handle = Self::find_root_dict_handle(&document.objects);
         self.normal_plotstyle_handle =
             Self::normal_plotstyle_handle(&document.objects, self.root_dict_handle);
+        self.prune_toolset_proxies(document, &mut set);
         self.valid_handles = set;
+        self.byblock_material = match document
+            .objects
+            .get(&document.header.acad_material_dict_handle)
+        {
+            Some(ObjectType::Dictionary(d)) => d
+                .entries
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("ByBlock"))
+                .map(|(_, handle)| *handle),
+            _ => None,
+        };
         // Store ByLayer/ByBlock linetype handles for use as default in MLeader etc.
         if let Some(lt) = document.line_types.get("ByLayer") {
             self.bylayer_linetype_handle = lt.handle();
@@ -365,6 +405,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         if let Some(lt) = document.line_types.get("ByBlock") {
             self.byblock_linetype_handle = lt.handle();
         }
+    }
+
+    /// The handles of the records this writer emits, once
+    /// [`Self::build_valid_handles`] has run.
+    pub(crate) fn valid_handles(&self) -> &HashSet<Handle> {
+        &self.valid_handles
     }
 
     /// Set the target DXF version
@@ -809,11 +855,23 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 w.write_i16(70, if hdr.dim_text_direction { 1 } else { 0 })
             })?;
         }
+        // AutoCAD reports each of these as an unknown header variable, so a
+        // drawing that keeps their defaults does not write them.
         if self.dxf_version >= DxfVersion::AC1032 {
-            self.write_header_variable("$DIMALTMZF", |w| w.write_double(40, hdr.dim_alt_mzf))?;
-            self.write_header_variable("$DIMALTMZS", |w| w.write_string(1, &hdr.dim_alt_mzs))?;
-            self.write_header_variable("$DIMMZF", |w| w.write_double(40, hdr.dim_mzf))?;
-            self.write_header_variable("$DIMMZS", |w| w.write_string(1, &hdr.dim_mzs))?;
+            if hdr.dim_alt_mzf != 100.0 {
+                self.write_header_variable("$DIMALTMZF", |w| w.write_double(40, hdr.dim_alt_mzf))?;
+            }
+            if !hdr.dim_alt_mzs.is_empty() {
+                self.write_header_variable("$DIMALTMZS", |w| {
+                    w.write_string(1, &hdr.dim_alt_mzs)
+                })?;
+            }
+            if hdr.dim_mzf != 100.0 {
+                self.write_header_variable("$DIMMZF", |w| w.write_double(40, hdr.dim_mzf))?;
+            }
+            if !hdr.dim_mzs.is_empty() {
+                self.write_header_variable("$DIMMZS", |w| w.write_string(1, &hdr.dim_mzs))?;
+            }
         }
 
         // === Misc ===
@@ -942,6 +1000,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_header_variable("$VISRETAIN", |w| {
             w.write_i16(70, if hdr.retain_xref_visibility { 1 } else { 0 })
         })?;
+        self.write_header_drawing_settings(hdr)?;
 
         // === Plot style mode ===
         // $PSTYLEMODE is a boolean (code 290) telling the reader whether
@@ -1072,6 +1131,88 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         for (name, value) in custom {
             self.write_header_variable("$CUSTOMPROPERTYTAG", |w| w.write_string(1, name))?;
             self.write_header_variable("$CUSTOMPROPERTY", |w| w.write_string(1, value))?;
+        }
+        Ok(())
+    }
+
+    /// Settings that nothing in the file depends on: AutoCAD writes each of
+    /// them, always, from the version given here on.
+    fn write_header_drawing_settings(
+        &mut self,
+        hdr: &crate::document::HeaderVariables,
+    ) -> Result<()> {
+        let version = self.dxf_version;
+        self.write_header_variable("$DIMASO", |w| {
+            w.write_i16(70, i16::from(hdr.associate_dimensions))
+        })?;
+        self.write_header_variable("$DIMSHO", |w| {
+            w.write_i16(70, i16::from(hdr.update_dimensions_while_dragging))
+        })?;
+        self.write_header_variable("$USRTIMER", |w| w.write_i16(70, i16::from(hdr.user_timer)))?;
+        self.write_header_variable("$TDUSRTIMER", |w| w.write_double(40, hdr.user_elapsed_time))?;
+        self.write_header_variable("$SHADEDGE", |w| w.write_i16(70, hdr.shade_edge))?;
+        self.write_header_variable("$SHADEDIF", |w| w.write_i16(70, hdr.shade_diffuse))?;
+        if version >= DxfVersion::AC1015 {
+            for (name, code, value) in [
+                ("$TREEDEPTH", 70, hdr.tree_depth),
+                ("$PROXYGRAPHICS", 70, hdr.proxy_graphics),
+                ("$UCSORTHOVIEW", 70, hdr.ucs_ortho_view),
+                ("$PUCSORTHOVIEW", 70, hdr.paper_ucs_ortho_view),
+                ("$ENDCAPS", 280, hdr.end_caps),
+                ("$JOINSTYLE", 280, hdr.join_style),
+            ] {
+                self.write_header_variable(name, |w| w.write_i16(code, value))?;
+            }
+            self.write_header_variable("$PSVPSCALE", |w| {
+                w.write_double(40, hdr.viewport_scale_factor)
+            })?;
+            for (name, value) in [
+                ("$EXTNAMES", hdr.extended_names),
+                ("$OLESTARTUP", hdr.ole_startup),
+                ("$XEDIT", hdr.xedit),
+            ] {
+                self.write_header_variable(name, |w| w.write_bool(290, value))?;
+            }
+            self.write_header_variable("$STYLESHEET", |w| w.write_string(1, &hdr.stylesheet))?;
+        }
+        if version >= DxfVersion::AC1018 {
+            for (name, code, value) in [
+                ("$SORTENTS", 280, hdr.sort_entities),
+                ("$INDEXCTL", 280, hdr.index_control),
+                ("$HIDETEXT", 280, hdr.hide_text),
+                ("$HALOGAP", 280, hdr.halo_gap),
+                ("$OBSCOLOR", 70, hdr.obscured_color),
+                ("$INTERSECTIONCOLOR", 70, hdr.intersection_color),
+                ("$OBSLTYPE", 280, hdr.obscured_linetype),
+                ("$INTERSECTIONDISPLAY", 280, hdr.intersection_display),
+                ("$DIMASSOC", 280, hdr.dimension_associativity),
+            ] {
+                self.write_header_variable(name, |w| w.write_i16(code, value))?;
+            }
+            self.write_header_variable("$PROJECTNAME", |w| w.write_string(1, &hdr.project_name))?;
+        }
+        if version >= DxfVersion::AC1021 {
+            for (name, value) in [
+                ("$LENSLENGTH", hdr.lens_length),
+                ("$CAMERAHEIGHT", hdr.camera_height),
+                ("$LOFTANG1", hdr.loft_angle1),
+                ("$LOFTANG2", hdr.loft_angle2),
+                ("$LOFTMAG1", hdr.loft_magnitude1),
+                ("$LOFTMAG2", hdr.loft_magnitude2),
+                ("$LATITUDE", hdr.latitude),
+                ("$LONGITUDE", hdr.longitude),
+                ("$NORTHDIRECTION", hdr.north_direction),
+                ("$SHADOWPLANELOCATION", hdr.shadow_plane_location),
+            ] {
+                self.write_header_variable(name, |w| w.write_double(40, value))?;
+            }
+            self.write_header_variable("$CAMERADISPLAY", |w| {
+                w.write_bool(290, hdr.camera_display)
+            })?;
+            self.write_header_variable("$LOFTPARAM", |w| w.write_i16(70, hdr.loft_param))?;
+            self.write_header_variable("$LOFTNORMALS", |w| w.write_i16(280, hdr.loft_normals))?;
+            self.write_header_variable("$TIMEZONE", |w| w.write_i32(70, hdr.timezone))?;
+            self.write_header_variable("$CSHADOW", |w| w.write_i16(280, hdr.cast_shadow))?;
         }
         Ok(())
     }
@@ -1327,12 +1468,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    fn dxf_ltype_records(document: &CadDocument) -> Vec<&LineType> {
+        let mut seen = HashSet::new();
+        document
+            .line_types
+            .iter()
+            .filter(|lt| seen.insert(normalize_name(&lt.name)))
+            .collect()
+    }
+
     /// Write LTYPE table
     fn write_ltype_table(&mut self, document: &CadDocument) -> Result<()> {
         let table_handle = document.line_types.handle();
-        self.write_table_header("LTYPE", document.line_types.len(), table_handle, document)?;
+        let records = Self::dxf_ltype_records(document);
+        self.write_table_header("LTYPE", records.len(), table_handle, document)?;
 
-        for ltype in document.line_types.iter() {
+        for ltype in records {
             self.write_ltype_entry(ltype, table_handle, document)?;
             self.write_table_xdata(document, ltype.handle, &[])?;
         }
@@ -1541,7 +1692,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 .get(&layer.handle)
                 .is_some_and(|data| data.get_record("AcCmTransparency").is_some())
         {
-            let mut record = crate::xdata::ExtendedDataRecord::new("AcCmTransparency");
+            let mut record = ExtendedDataRecord::new("AcCmTransparency");
             record
                 .values
                 .push(XDataValue::Integer32(layer.transparency.to_dxf_value()));
@@ -1556,7 +1707,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 .get(&layer.handle)
                 .is_some_and(|data| data.get_record("AcAecLayerStandard").is_some())
         {
-            let mut record = crate::xdata::ExtendedDataRecord::new("AcAecLayerStandard");
+            let mut record = ExtendedDataRecord::new("AcAecLayerStandard");
             record.values = vec![
                 XDataValue::String(String::new()),
                 XDataValue::String(layer.description.clone()),
@@ -1653,7 +1804,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // source file instead of being written next to it.
         let mut font = Vec::new();
         if !style.true_type_font.trim().is_empty() {
-            let mut record = crate::xdata::ExtendedDataRecord::new("ACAD");
+            let mut record = ExtendedDataRecord::new("ACAD");
             record.values = vec![
                 XDataValue::String(style.true_type_font.trim().to_string()),
                 XDataValue::Integer32(style.true_type_font_flags),
@@ -1881,8 +2032,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         owner: Handle,
         document: &CadDocument,
     ) -> Result<()> {
-        // Sanitize name: strip control chars and characters forbidden in symbol table names
-        let name = sanitize_symbol_name(appid.name());
+        let name = appid.file_name();
         if name.is_empty() {
             return Ok(());
         }
@@ -1891,7 +2041,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_subclass("AcDbSymbolTableRecord")?;
         self.writer.write_subclass("AcDbRegAppTableRecord")?;
         self.writer.write_string(2, &name)?;
-        self.writer.write_i16(70, 0)?;
+        let mut flags = 0;
+        if appid.xref_dependent {
+            flags |= 0x10;
+        }
+        if appid.xref_resolved {
+            flags |= 0x20;
+        }
+        if appid.xref_reference {
+            flags |= 0x40;
+        }
+        self.writer.write_i16(70, flags)?;
         self.write_table_xdata(document, appid.handle, &[])?;
         Ok(())
     }
@@ -1946,7 +2106,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i16(70, flags)?;
 
         // Postfix / suffix
-        if !dimstyle.dimpost.is_empty() && dimstyle.dimpost != "<>" {
+        if !dimstyle.dimpost.is_empty() {
             self.writer.write_string(3, &dimstyle.dimpost)?;
         }
         if !dimstyle.dimapost.is_empty() {
@@ -2169,8 +2329,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         let mut generated = Vec::new();
         if self.dxf_version < DxfVersion::AC1021 && (block_record.units != 0 || document.object_xdata.get(&block_record.handle).and_then(|data| data.get_record("ACAD")).is_some_and(|record| record.values.iter().any(|value| matches!(value, XDataValue::String(value) if value == "DesignCenter Data")))) {
             // Older files keep the units in ACAD `DesignCenter Data` xdata.
-            let mut units = crate::xdata::ExtendedDataRecord::new("ACAD");
-            units.values = crate::tables::block_record::design_center_units_values(block_record.units);
+            let mut units = ExtendedDataRecord::new("ACAD");
+            units.values = block_record::design_center_units_values(block_record.units);
             generated.push(units);
         }
         self.write_table_xdata(document, block_record.handle, &generated)?;
@@ -2327,7 +2487,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         if block_record.flags.has_attributes {
             flags |= 2; // has attribute definitions
         }
-        if block_record.flags.is_xref {
+        // An overlay needs both the xref bit and the overlay bit, even
+        // when the caller supplied only the latter.
+        let is_xref = block_record.flags.is_xref || block_record.flags.is_xref_overlay;
+        if is_xref {
             flags |= 4; // xref
         }
         if block_record.flags.is_xref_overlay {
@@ -2364,6 +2527,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_subclass("AcDbBlockBegin")?;
         self.writer.write_string(2, block_record.name())?;
         self.writer.write_i16(70, flags)?;
+        if is_xref && block_record.flags.is_xref_unloaded {
+            self.writer.write_i16(71, 1)?;
+        }
         self.writer.write_double(10, block_record.base_point.x)?;
         self.writer.write_double(20, block_record.base_point.y)?;
         self.writer.write_double(30, block_record.base_point.z)?;
@@ -2390,7 +2556,6 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // the next open. Skip the entity loop entirely, leaving only the
         // BLOCK/ENDBLK markers — matching the DWG writer (see
         // `DwgObjectWriter::write_block_entities`).
-        let is_xref = block_record.flags.is_xref || block_record.flags.is_xref_overlay;
         if !is_xref
             && !block_record.is_model_space()
             && !block_record.name().eq_ignore_ascii_case("*Paper_Space")
@@ -2467,7 +2632,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// spot; every other entity gets it here. `Unknown` entities re-emit their
     /// captured bytes verbatim, so they are skipped.
     fn write_entity_with_owner(&mut self, entity: &EntityType, owner: Handle) -> Result<()> {
-        if super::dxf_skips_arch_entity(entity) {
+        if super::dxf_skips_aec_entity(entity, self.dxf_version) {
             return Ok(());
         }
         self.write_entity_body(entity, owner)?;
@@ -2481,7 +2646,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 | EntityType::PolygonMesh(_)
                 | EntityType::AttributeEntity(_)
                 | EntityType::Unknown(_)
-        ) && !arch_written_as_proxy(entity)
+        ) && !aec_written_as_proxy(entity)
         {
             let lofted = match entity {
                 EntityType::Surface(surface) => Some(&surface.surface_data),
@@ -2534,7 +2699,16 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 }
                 self.write_xdata(&data)?;
             } else {
-                self.write_xdata(&entity.common().extended_data)?;
+                let data = &entity.common().extended_data;
+                match entity {
+                    EntityType::Light(_) => self.write_marked_xdata(data, DxfVersion::AC1024)?,
+                    EntityType::Surface(surface)
+                        if matches!(surface.kind, SurfaceKind::Extruded | SurfaceKind::Swept) =>
+                    {
+                        self.write_marked_xdata(data, DxfVersion::AC1021)?
+                    }
+                    _ => self.write_xdata(data)?,
+                }
             }
         }
         Ok(())
@@ -2573,6 +2747,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             EntityType::MultiLeader(e) => self.write_multileader(e, owner),
             EntityType::MLine(e) => self.write_mline(e, owner),
             EntityType::Mesh(e) => self.write_mesh(e, owner),
+            EntityType::RasterImage(e) if e.stored_class.is_some() => {
+                self.write_stored_class_image(e, owner)
+            }
             EntityType::RasterImage(e) => self.write_raster_image(e, owner),
             EntityType::Solid3D(e) => self.write_solid3d(e, owner),
             EntityType::Region(e) => self.write_region(e, owner),
@@ -2595,6 +2772,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
     }
 
+    /// An image of a toolset class has no DXF body: like the other toolset
+    /// entities it goes out as a proxy entity with its cached graphics, and
+    /// is left out without them (see `dxf_skips_aec_entity`).
+    fn write_stored_class_image(&mut self, e: &RasterImage, owner: Handle) -> Result<()> {
+        let Some(class) = e.stored_class.as_deref() else {
+            return Ok(());
+        };
+        if e.common.graphic_data.as_deref().is_none_or(|g| g.is_empty()) {
+            return Ok(());
+        }
+        let mut unknown = UnknownEntity::new(class.dxf_name.clone());
+        unknown.common = e.common.clone();
+        unknown.dwg_type_code = class.type_code;
+        self.write_unknown_entity(&unknown, owner)
+    }
+
     fn write_extended_entity(&mut self, e: &ExtendedEntity, owner: Handle) -> Result<()> {
         if let ExtendedEntityData::Format(value) = &e.data {
             if let Some(raw) = &value.raw_dxf_codes {
@@ -2605,7 +2798,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 return Ok(());
             }
         }
-        if let ExtendedEntityData::Arch(data) = &e.data {
+        if let Some((_, data)) = e.data.toolset_record() {
             if let Some(raw) = &data.raw_dxf_codes {
                 self.writer.write_entity_type(&data.dxf_name)?;
                 self.write_common_entity_data(&e.common, owner)?;
@@ -2614,18 +2807,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 }
                 return Ok(());
             }
-            // A DWG read has no DXF class body. Cached proxy graphics are what
-            // AutoCAD draws for an object whose application is absent, so
-            // emit them as a standard proxy entity. An entity with neither
-            // body nor graphics is omitted; see `dxf_skips_arch_entity`.
+            // A DWG read has no DXF class body. It goes out as a standard
+            // proxy entity: its cached graphics, which are drawn when the
+            // application is absent, and its class-body streams, from which
+            // the application rebuilds the entity. An entity with neither is
+            // omitted; see `dxf_skips_aec_entity`.
             let graphics = e.common.graphic_data.as_deref().unwrap_or_default();
-            if !graphics.is_empty() {
-                let mut unknown = crate::entities::UnknownEntity::new(data.dxf_name.clone());
-                unknown.common = e.common.clone();
-                unknown.dwg_type_code = data.dwg_type_code;
-                return self.write_unknown_entity(&unknown, owner);
+            if graphics.is_empty() && self.toolset_references_missing(e.common.handle, data) {
+                return Ok(());
             }
-            return Ok(());
+            let mut unknown = UnknownEntity::new(data.dxf_name.clone());
+            unknown.common = e.common.clone();
+            unknown.dwg_type_code = data.dwg_type_code;
+            unknown.raw_dwg_data = data.raw_dwg_data.clone();
+            unknown.dwg_handle_bits = data.dwg_handle_bits;
+            unknown.dwg_source_version = data.dwg_source_version;
+            return self.write_unknown_entity(&unknown, owner);
         }
         if let ExtendedEntityData::RegisteredClass(data) = &e.data {
             if data.payload.bit_count != 0 {
@@ -2806,6 +3003,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             ExtendedEntityData::PointCloudEx(data) => {
                 self.write_point_cloud_ex_dxf(data)?;
             }
+            #[expect(clippy::unreachable, reason = "proxies are written by the early return above")]
             ExtendedEntityData::Proxy(_) => unreachable!("written by the early return above"),
             ExtendedEntityData::OleFrame(data) => {
                 self.writer.write_subclass("AcDbOleFrame")?;
@@ -2843,7 +3041,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_i32(90, *address as i32)?;
             }
             ExtendedEntityData::DynamicBlock(data) => {
-                if let crate::objects::DynamicBlockData::AngularConstraintParameterEntity(value) =
+                if let DynamicBlockData::AngularConstraintParameterEntity(value) =
                     data
                 {
                     self.write_dynamic_constraint_dxf(&value.constraint)?;
@@ -2857,7 +3055,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.writer.write_double(140, value.angle)?;
                     self.writer
                         .write_bool(280, value.orientation_on_both_grips)?;
-                    self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+                    self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
                 } else if let Some(cpp_name) = data.entity_cpp_name() {
                     self.writer.write_subclass(cpp_name)?;
                 }
@@ -2866,7 +3064,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.write_semantic_properties(&data.properties)?;
                 self.write_proxy_references_dxf(&data.object_ids)?;
             }
+            #[cfg(feature = "aec")]
+            ExtendedEntityData::Aec(_) => {}
+            #[cfg(feature = "arch")]
             ExtendedEntityData::Arch(_) => {}
+            #[cfg(feature = "mep")]
+            ExtendedEntityData::Mep(_) => {}
+            #[cfg(feature = "civil")]
+            ExtendedEntityData::Civil(_) => {}
+            #[cfg(feature = "mechanical")]
+            ExtendedEntityData::Mechanical(_) => {}
+            #[cfg(feature = "plant")]
+            ExtendedEntityData::Plant(_) => {}
+            #[cfg(feature = "map")]
+            ExtendedEntityData::Map(_) => {}
+            #[cfg(feature = "raster")]
+            ExtendedEntityData::Raster(_) => {}
         }
         Ok(())
     }
@@ -3179,7 +3392,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_string(306, &value.expression_description)?;
         self.writer.write_double(140, value.value)?;
-        self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+        self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
         Ok(())
     }
 
@@ -3193,7 +3406,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i32(91, value.minor)?;
         // Groups 50..55 are angle codes: the reference application stores
         // those matrix elements in degrees.
-        for (index, item) in crate::entities::surface::transpose_matrix(value.transform)
+        for (index, item) in surface::transpose_matrix(value.transform)
             .iter()
             .enumerate()
         {
@@ -3233,10 +3446,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_double(48, value.scale_factor)?;
         self.writer.write_double(49, value.align_angle)?;
         // The reference application repeats 46 and 47 once per element.
-        for item in crate::entities::surface::transpose_matrix(value.sweep_entity_transform) {
+        for item in surface::transpose_matrix(value.sweep_entity_transform) {
             self.writer.write_double(46, item)?;
         }
-        for item in crate::entities::surface::transpose_matrix(value.path_entity_transform) {
+        for item in surface::transpose_matrix(value.path_entity_transform) {
             self.writer.write_double(47, item)?;
         }
         self.writer.write_bool(290, value.has_align_start)?;
@@ -3332,6 +3545,28 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_i32(91, value.operation_minor)?;
                 self.writer.write_double(40, value.major_radius)?;
                 self.writer.write_double(41, value.minor_radius)?;
+            }
+            SolidHistoryOperation::SubentColor(value) => {
+                self.write_solid_history_base_dxf(&value.base)?;
+                self.writer.write_subclass("AcDbShSubentColor")?;
+                self.writer.write_i32(90, value.operation_major)?;
+                self.writer.write_i32(91, value.operation_minor)?;
+                self.writer.write_i32(92, value.ordinal)?;
+                self.writer.write_i32(93, value.operand)?;
+                self.writer.write_bool(290, value.enabled)?;
+                self.writer.write_color(63, value.color)?;
+                if let Some(true_color) = value.color.to_true_color_value() {
+                    self.writer.write_i32(421, true_color)?;
+                }
+            }
+            SolidHistoryOperation::SubentMaterial(value) => {
+                self.write_solid_history_base_dxf(&value.base)?;
+                self.writer.write_subclass("AcDbShSubentMaterial")?;
+                self.writer.write_i32(90, value.operation_major)?;
+                self.writer.write_i32(91, value.operation_minor)?;
+                self.writer.write_i32(92, value.ordinal)?;
+                self.writer.write_i32(93, value.operand)?;
+                self.writer.write_handle(347, value.material)?;
             }
             SolidHistoryOperation::Boolean(value) => {
                 self.write_solid_history_base_dxf(&value.base)?;
@@ -3448,12 +3683,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         &mut self,
         type_code: i32,
         size_code: i32,
-        entity: Option<&crate::entities::EmbeddedEntity>,
+        entity: Option<&EmbeddedEntity>,
     ) -> Result<()> {
         let Some(entity) = entity else {
             return self.writer.write_i32(type_code, 0);
         };
-        if let crate::entities::EmbeddedEntity::Body {
+        if let EmbeddedEntity::Body {
             type_code: body_type,
             acis_data,
         } = entity
@@ -3516,8 +3751,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 }
             }
             DynamicBlockData::ProxyNode(value) => {
+                // AutoCAD refuses a marker of its own class here.
                 self.write_dynamic_eval_dxf(value)?;
-                self.writer.write_subclass("AcDbDynamicBlockProxyNode")?;
             }
             DynamicBlockData::GripLocationComponent(value) => {
                 self.write_dynamic_eval_dxf(&value.eval)?;
@@ -3549,15 +3784,20 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_double(141, value.orientation.y)?;
                 self.writer.write_double(142, value.orientation.z)?;
             }
-            DynamicBlockData::LookupGrip(value)
-            | DynamicBlockData::PolarGrip(value)
+            DynamicBlockData::LookupGrip(value) => {
+                self.write_dynamic_grip_dxf(value)?;
+                // AutoCAD's spelling; its class is AcDbBlockLookupGrip.
+                self.writer.write_subclass("AcDbBlockLookUpGrip")?;
+            }
+            DynamicBlockData::PolarGrip(value)
             | DynamicBlockData::RotationGrip(value)
             | DynamicBlockData::VisibilityGrip(value)
-            | DynamicBlockData::XYGrip(value)
-            | DynamicBlockData::PropertiesTableGrip(value) => {
+            | DynamicBlockData::XYGrip(value) => {
                 self.write_dynamic_grip_dxf(value)?;
                 self.writer.write_subclass(&object.cpp_class_name)?;
             }
+            // AutoCAD refuses a marker of its own class here.
+            DynamicBlockData::PropertiesTableGrip(value) => self.write_dynamic_grip_dxf(value)?,
             DynamicBlockData::AlignmentParameter(value) => {
                 self.write_dynamic_two_point_dxf(&value.parameter)?;
                 self.writer.write_subclass("AcDbBlockAlignmentParameter")?;
@@ -3592,7 +3832,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
             DynamicBlockData::LookupParameter(value) => {
                 self.write_dynamic_one_point_dxf(&value.parameter)?;
-                self.writer.write_subclass("AcDbBlockLookupParameter")?;
+                self.writer.write_subclass("AcDbBlockLookUpParameter")?;
                 self.writer.write_i32(94, value.index)?;
                 self.writer.write_string(303, &value.lookup_name)?;
                 self.writer.write_string(304, &value.lookup_description)?;
@@ -3660,6 +3900,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 }
                 self.writer.write_i16(170, value.value_type)?;
             }
+            #[expect(clippy::unreachable, reason = "visibility parameters return early at the top of the function")]
             DynamicBlockData::VisibilityParameter(_) => unreachable!(),
             DynamicBlockData::AngularConstraintParameter(value) => {
                 self.write_dynamic_constraint_dxf(&value.constraint)?;
@@ -3673,7 +3914,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_double(140, value.angle)?;
                 self.writer
                     .write_bool(280, value.orientation_on_both_grips)?;
-                self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+                self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
             }
             DynamicBlockData::DiametricConstraintParameter(value)
             | DynamicBlockData::RadialConstraintParameter(value) => {
@@ -3683,7 +3924,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer
                     .write_string(306, &value.expression_description)?;
                 self.writer.write_double(140, value.distance)?;
-                self.write_dynamic_value_set_dxf(&value.value_set, 96, 128, 175, 307)?;
+                self.write_dynamic_value_set_dxf(&value.value_set, 96, 141, 175, 307)?;
             }
             DynamicBlockData::AlignedConstraintParameter(value)
             | DynamicBlockData::LinearConstraintParameter(value)
@@ -4104,6 +4345,26 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_string(6, &common.linetype)?;
         }
 
+        // Material (R2007+): the MATERIAL object the entity points at, behind
+        // the linetype as AutoCAD writes it. ByLayer has no group; ByBlock names the
+        // `ByBlock` MATERIAL object (a DWG has a flag for it instead of a handle).
+        if self.dxf_version >= DxfVersion::AC1021 {
+            let handle = match common.material_flags {
+                0b01 => self.byblock_material,
+                0b11 => common.material_handle,
+                _ => None,
+            };
+            if let Some(handle) = handle.filter(|h| {
+                !h.is_null() && (self.valid_handles.is_empty() || self.valid_handles.contains(h))
+            }) {
+                self.writer.write_handle(347, handle)?;
+            }
+            // Shadow display: 0 (casts and receives) has no group.
+            if common.shadow_flags != 0 {
+                self.writer.write_byte(284, common.shadow_flags)?;
+            }
+        }
+
         // Write color only if not ByLayer (default)
         if common.color != Color::ByLayer {
             self.writer.write_color(62, common.color)?;
@@ -4125,7 +4386,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
 
         // Write lineweight if not default
-        if common.line_weight != crate::types::LineWeight::ByLayer {
+        if common.line_weight != LineWeight::ByLayer {
             self.writer.write_i16(370, common.line_weight.value())?;
         }
 
@@ -4185,7 +4446,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// Preserve DXF groups, or convert a DWG-only entity to a standard proxy.
     fn write_unknown_entity(
         &mut self,
-        entity: &crate::entities::UnknownEntity,
+        entity: &UnknownEntity,
         owner: Handle,
     ) -> Result<()> {
         if let Some(ref codes) = entity.raw_dxf_codes {
@@ -4345,7 +4606,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
         self.write_normal(point.normal)?;
         if point.x_axis_angle != 0.0 {
-            self.writer.write_double(50, point.x_axis_angle)?;
+            self.writer
+                .write_double(50, super::degrees(point.x_axis_angle))?;
         }
         Ok(())
     }
@@ -4465,7 +4727,6 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_i16(67, 1)?;
         }
         self.writer.write_string(8, &polyline.common.layer)?;
-
         Ok(())
     }
 
@@ -4529,13 +4790,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             if polyline.common.color != Color::ByLayer {
                 self.writer.write_color(62, polyline.common.color)?;
             }
+            if vertex.line_weight != LineWeight::ByLayer && self.dxf_version >= DxfVersion::AC1015 {
+                self.writer.write_i16(370, vertex.line_weight.value())?;
+            }
             self.writer.write_subclass("AcDbVertex")?;
             self.writer.write_subclass("AcDb2dVertex")?;
             self.writer.write_point3d(10, vertex.location)?;
-            if vertex.start_width != 0.0 {
+            // A vertex without them has the polyline's.
+            if vertex.start_width != polyline.start_width {
                 self.writer.write_double(40, vertex.start_width)?;
             }
-            if vertex.end_width != 0.0 {
+            if vertex.end_width != polyline.end_width {
                 self.writer.write_double(41, vertex.end_width)?;
             }
             if vertex.bulge != 0.0 {
@@ -4562,6 +4827,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_i16(67, 1)?;
         }
         self.writer.write_string(8, &polyline.common.layer)?;
+
+        if polyline.seqend_line_weight != LineWeight::ByLayer && self.dxf_version >= DxfVersion::AC1015 {
+            self.writer.write_i16(370, polyline.seqend_line_weight.value())?;
+        }
 
         Ok(())
     }
@@ -4869,10 +5138,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             |value| (&value.points, &value.knots, &value.weights),
         );
 
+        // AutoCAD computes a spline with fit points anew, always with chord
+        // knots: one with square-root or uniform knots is written without them,
+        // as in its own files.
+        let fit_points = match spline.knot_parameterization {
+            1 | 2 if !control_points.is_empty() => &[][..],
+            _ => &spline.fit_points[..],
+        };
+
         self.writer.write_i16(71, spline.degree as i16)?;
         self.writer.write_i16(72, knots.len() as i16)?;
         self.writer.write_i16(73, control_points.len() as i16)?;
-        self.writer.write_i16(74, spline.fit_points.len() as i16)?;
+        self.writer.write_i16(74, fit_points.len() as i16)?;
 
         // Knot / control-point / fit tolerances (round-trip the stored values).
         self.writer.write_double(42, spline.knot_tolerance)?;
@@ -4902,7 +5179,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
 
         // Fit points
-        for point in &spline.fit_points {
+        for point in fit_points {
             self.writer.write_point3d(11, *point)?;
         }
 
@@ -4970,13 +5247,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
         // Bit 0x80 marks text positioned at a user-defined location; bit
         // 0x20 says the dimension's block is referenced by this dimension
-        // only, which every dimension's own geometry block is.
-        let type_flags = if base.text_user_positioned {
-            type_flags | 0xA0
-        } else {
-            type_flags | 0x20
-        };
-        self.writer.write_i16(70, type_flags)?;
+        // only, which its own geometry block is: a dimension without one
+        // (a dimensional constraint's) does not set it.
+        let user_text = if base.text_user_positioned { 0x80 } else { 0 };
+        let own_block = if base.block_name.is_empty() { 0 } else { 0x20 };
+        self.writer
+            .write_i16(70, type_flags | user_text | own_block)?;
         self.writer.write_double(42, base.actual_measurement)?;
         // R2007+: an always-0 flag, then the two flip-arrow flags.
         if self.dxf_version >= DxfVersion::AC1021 {
@@ -5021,10 +5297,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_subclass("AcDbAlignedDimension")?;
         self.writer.write_point3d(13, dim.first_point)?;
         self.writer.write_point3d(14, dim.second_point)?;
-        if dim.ext_line_rotation.abs() > 1e-12 {
-            self.writer
-                .write_double(52, super::degrees(dim.ext_line_rotation))?;
-        }
+        // No group 52 (the oblique angle): AutoCAD refuses the file with it and
+        // does not write it.
         Ok(())
     }
 
@@ -5036,10 +5310,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_point3d(14, dim.second_point)?;
         // DXF dimension-line rotation is in degrees.
         self.writer.write_double(50, super::degrees(dim.rotation))?;
-        if dim.ext_line_rotation.abs() > 1e-12 {
-            self.writer
-                .write_double(52, super::degrees(dim.ext_line_rotation))?;
-        }
+        // No group 52 (the oblique angle): AutoCAD refuses the file with it and
+        // does not write it.
         self.writer.write_subclass("AcDbRotatedDimension")?;
         Ok(())
     }
@@ -5167,7 +5439,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i16(70, if hatch.is_solid { 1 } else { 0 })?;
 
-        // Associative flag — clear if boundary handles are all missing / invalid
+        // An imported empty list is distinct from a list of invalid handles.
         let effective_associative = hatch.is_associative
             && hatch.paths.iter().any(|p| {
                 if self.valid_handles.is_empty() {
@@ -5178,8 +5450,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                         .any(|h| *h != Handle::NULL && self.valid_handles.contains(h))
                 }
             });
+        let keep_flag = self.empty_hatch_flags.contains(&hatch.common.handle);
         self.writer
-            .write_i16(71, if effective_associative { 1 } else { 0 })?;
+            .write_i16(71, i16::from(effective_associative || keep_flag))?;
 
         // Number of boundary paths
         self.writer.write_i32(91, hatch.paths.len() as i32)?;
@@ -5441,14 +5714,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 // stores ellipse parameters, which is also what DWG stores.
                 self.writer.write_double(
                     50,
-                    super::degrees(crate::entities::hatch::ellipse_param_to_circular_angle(
+                    super::degrees(ellipse_param_to_circular_angle(
                         ellipse.minor_axis_ratio,
                         ellipse.start_angle,
                     )),
                 )?;
                 self.writer.write_double(
                     51,
-                    super::degrees(crate::entities::hatch::ellipse_param_to_circular_angle(
+                    super::degrees(ellipse_param_to_circular_angle(
                         ellipse.minor_axis_ratio,
                         ellipse.end_angle,
                     )),
@@ -5554,7 +5827,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_common_entity_data(&insert.common, owner)?;
         self.writer.write_subclass(insert.subclass_marker())?;
         // Has-attributes flag (group code 66)
-        if insert.has_attributes() {
+        if insert.has_attribute_sequence() {
             self.writer.write_i16(66, 1)?;
         }
         self.writer.write_string(2, &insert.block_name)?;
@@ -5593,8 +5866,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // XDATA precedes the child ATTRIB/SEQEND records.
         self.write_xdata(&insert.common.extended_data)?;
 
-        // Write child ATTRIB entities + SEQEND when attributes are present
-        if insert.has_attributes() {
+        // Write the sequence even if only its terminator remains
+        if insert.has_attribute_sequence() {
             let insert_handle = insert.handle();
             for att in &insert.attributes {
                 if att.common.handle.is_null() {
@@ -5686,7 +5959,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Polyline flags (bit 8 = 3D polyline)
         self.writer.write_i16(70, polyline.flags.to_bits() as i16)?;
         // Curve type of a spline-fit polyline (5 quadratic, 6 cubic).
-        if polyline.smooth_type != crate::entities::polyline3d::SmoothSurfaceType::None {
+        if polyline.smooth_type != polyline3d::SmoothSurfaceType::None {
             self.writer.write_i16(75, polyline.smooth_type.to_value())?;
         }
 
@@ -5719,7 +5992,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
         // SEQEND
         self.writer.write_entity_type("SEQEND")?;
-        let seqend_handle = self.allocate_handle();
+        let seqend_handle = polyline.seqend_handle
+            .filter(|h| !h.is_null())
+            .unwrap_or_else(|| self.allocate_handle());
         self.writer.write_handle(5, seqend_handle)?;
         self.writer.write_handle(330, polyline_handle)?;
         self.writer.write_subclass("AcDbEntity")?;
@@ -5922,6 +6197,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_attribute_text_value(
             multiline,
             &attdef.default_value,
+            attdef.single_line_value.as_deref(),
             attdef.embedded_mtext.as_deref(),
         )?;
 
@@ -5946,8 +6222,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i16(72, attdef.horizontal_alignment.to_value())?;
 
-        // Alignment point (base code 11 → writes 11, 21, 31)
-        self.writer.write_point3d(11, attdef.alignment_point)?;
+        // Alignment point (base code 11 → writes 11, 21, 31), only of a
+        // justified one: AutoCAD takes the elevation from it.
+        if attdef.horizontal_alignment.to_value() != 0 || attdef.vertical_alignment.to_value() != 0 {
+            self.writer.write_point3d(11, attdef.alignment_point)?;
+        }
 
         // Normal
         self.writer.write_point3d(210, attdef.normal)?;
@@ -6068,14 +6347,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         &mut self,
         multiline: bool,
         value: &str,
+        single_line: Option<&str>,
         embedded: Option<&MText>,
     ) -> Result<()> {
-        let value = match embedded {
-            Some(mtext) if multiline => mtext.value.as_str(),
-            _ => value,
-        };
+        // A multiline attribute's group 1 is its single-line value; the
+        // formatted contents go in the embedded object only.
+        let value =
+            attribute_entity::single_line_text(value, single_line, embedded, multiline);
         // Line breaks are encoded by the stream writer (^J/^M in ASCII DXF).
-        self.writer.write_string(1, value)
+        self.writer.write_string(1, &value)
     }
 
     /// Write ATTRIB entity
@@ -6102,6 +6382,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_attribute_text_value(
             multiline,
             &attrib.value,
+            attrib.single_line_value.as_deref(),
             attrib.embedded_mtext.as_deref(),
         )?;
 
@@ -6126,8 +6407,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i16(72, attrib.horizontal_alignment.to_value())?;
 
-        // Alignment point (base code 11 → writes 11, 21, 31)
-        self.writer.write_point3d(11, attrib.alignment_point)?;
+        // Alignment point (base code 11 → writes 11, 21, 31), only of a
+        // justified one: AutoCAD takes the elevation from it.
+        if attrib.horizontal_alignment.to_value() != 0 || attrib.vertical_alignment.to_value() != 0 {
+            self.writer.write_point3d(11, attrib.alignment_point)?;
+        }
 
         // Normal
         self.writer.write_point3d(210, attrib.normal)?;
@@ -6179,6 +6463,31 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    /// The length of `leader`'s arrowhead, which is the length of its hook
+    /// line: DIMASZ times DIMSCALE of its dimension style with its own
+    /// `DSTYLE` overrides; without the style, the size an R13/R14 record
+    /// stored, else DIMASZ of the standard style.
+    fn leader_arrow_size(&self, leader: &Leader) -> f64 {
+        match self
+            .dim_styles
+            .get(&leader.dimension_style.to_uppercase())
+        {
+            Some(style) => {
+                let style = style
+                    .with_overrides(&leader.common.extended_data)
+                    .unwrap_or_else(|| style.clone());
+                let scale = if style.dimscale.is_finite() && style.dimscale != 0.0 {
+                    style.dimscale.abs()
+                } else {
+                    1.0
+                };
+                (style.dimasz * scale).abs()
+            }
+            None if leader.arrow_size > 1e-9 => leader.arrow_size,
+            None => 0.18,
+        }
+    }
+
     /// Write LEADER entity
     fn write_leader(&mut self, leader: &Leader, owner: Handle) -> Result<()> {
         self.writer.write_entity_type("LEADER")?;
@@ -6212,11 +6521,23 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Text width
         self.writer.write_double(41, leader.text_width)?;
 
+        // A hooked leader lists the point its hook starts at before its
+        // last vertex: one arrow (DIMASZ times DIMSCALE, with the leader's
+        // own overrides) back along the horizontal direction.
+        let hook_start = leader.hookline_start(self.leader_arrow_size(leader));
+        let last = leader.vertices.len().saturating_sub(1);
+
         // Number of vertices
-        self.writer.write_i16(76, leader.vertices.len() as i16)?;
+        self.writer.write_i16(
+            76,
+            (leader.vertices.len() + usize::from(hook_start.is_some())) as i16,
+        )?;
 
         // Vertices
-        for vertex in &leader.vertices {
+        for (index, vertex) in leader.vertices.iter().enumerate() {
+            if let Some(start) = hook_start.filter(|_| index == last) {
+                self.writer.write_point3d(10, start)?;
+            }
             self.writer.write_point3d(10, *vertex)?;
         }
 
@@ -6474,7 +6795,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.write_block_visibility_parameter(obj)?
                 }
                 ObjectType::DynamicBlock(obj) => self.write_dynamic_block_object_dxf(obj)?,
-                ObjectType::Associative(obj) => self.write_associative_object_dxf(obj)?,
+                ObjectType::Associative(obj) => {
+                    let r2013 = self.dxf_version >= DxfVersion::AC1027;
+                    self.write_associative_object_dxf(&obj.for_version(document, r2013))?
+                }
                 ObjectType::ClassObject(obj) => self.write_class_object_dxf(obj)?,
                 ObjectType::DataObject(obj) => self.write_data_object_dxf(obj)?,
                 ObjectType::Field(obj) => self.write_field_object_dxf(obj)?,
@@ -6482,13 +6806,37 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 ObjectType::RegisteredClass(obj) => self.write_registered_class_object_dxf(obj)?,
                 ObjectType::DgnLineStyle(obj) => self.write_dgn_line_style_object_dxf(obj)?,
                 ObjectType::ProxyObject(obj) => self.write_proxy_object_dxf(obj)?,
+                #[cfg(feature = "aec")]
+                ObjectType::Aec(obj) => {
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "arch")]
                 ObjectType::Arch(obj) => {
-                    self.write_unknown_object(
-                        &obj.dxf_name,
-                        obj.handle,
-                        obj.owner,
-                        obj.raw_dxf_codes.as_deref(),
-                    )?;
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "mep")]
+                ObjectType::Mep(obj) => {
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "civil")]
+                ObjectType::Civil(obj) => {
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "mechanical")]
+                ObjectType::Mechanical(obj) => {
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "plant")]
+                ObjectType::Plant(obj) => {
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "map")]
+                ObjectType::Map(obj) => {
+                    self.write_toolset_object(obj)?;
+                }
+                #[cfg(feature = "raster")]
+                ObjectType::Raster(obj) => {
+                    self.write_toolset_object(obj)?;
                 }
                 ObjectType::Unknown {
                     type_name,
@@ -6497,6 +6845,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     raw_dxf_codes,
                     ..
                 } => {
+                    if let Some(streams) = super::application_object_streams(document, object, self.dxf_version) {
+                        self.write_proxied_object(*handle, *owner, streams)?;
+                    }
                     self.write_unknown_object(
                         type_name,
                         *handle,
@@ -6852,15 +7203,15 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             let text_bits = text_payload.bit_count as i64;
             if v2010 {
                 self.writer.write_i64(162, text_bits)?;
-                // AutoCAD writes the string stream in its own 311 chunks,
-                // ahead of the data.
-                for chunk in text_payload.data().chunks(127) {
-                    self.writer.write_binary(311, chunk)?;
-                }
-                text_written = true;
             } else {
                 self.writer.write_i32(96, text_bits as i32)?;
             }
+            // R2007 also stores strings in 311 groups before the 93/310
+            // data stream. Only the bit-count codes change in R2010.
+            for chunk in text_payload.data().chunks(127) {
+                self.writer.write_binary(311, chunk)?;
+            }
+            text_written = true;
         }
         if v2010 {
             self.writer.write_i64(161, payload.bit_count as i64)?;
@@ -6869,9 +7220,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
         let mut data = payload.data();
         if !text_written {
-            // No R2007 sample with a non-empty string stream is known; keep
-            // it lossless by appending it after the main data (split again
-            // on read).
+            // Keep the existing fallback for layouts without a string count.
             data.extend_from_slice(&text_payload.data());
         }
         for chunk in data.chunks(127) {
@@ -6978,18 +7327,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// `write_has_predefined`: only plain RENDERSETTINGS carries the R2013+
     /// flag after `display_index` (MENTALRAYRENDERSETTINGS has none there;
     /// RAPIDRT writes it after its own fields). The class version is stored
-    /// the same way as in DWG (see the DWG class-object reader/writer).
+    /// as is in every version, as in DWG.
     fn write_render_settings_dxf(
         &mut self,
         value: &crate::objects::RenderSettings,
         write_has_predefined: bool,
     ) -> Result<()> {
-        let class_version = if write_has_predefined && self.dxf_version >= DxfVersion::AC1027 {
-            value.class_version + 1
-        } else {
-            value.class_version
-        };
-        self.writer.write_i32(90, class_version)?;
+        self.writer.write_i32(90, value.class_version)?;
         self.writer.write_string(1, &value.name)?;
         self.writer.write_bool(290, value.fog_enabled)?;
         self.writer.write_bool(290, value.fog_background_enabled)?;
@@ -7319,6 +7663,22 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 // Autodesk's DXF contract deliberately carries no spatial
                 // index parameters. Hosts rebuild them from drawing entities.
                 self.writer.write_subclass("AcDbSpatialIndex")
+            }
+            Data::VisualLispData(value) => {
+                self.write_class_object_header(object, "vlo_VL")?;
+                self.writer.write_i32(90, value.flags)?;
+                self.writer.write_i32(91, value.text.len() as i32)?;
+                self.writer.write_i32(92, value.values.len() as i32)?;
+                // AutoCAD writes the last value first.
+                for value in value.values.iter().rev() {
+                    use crate::objects::VisualLispValue as Value;
+                    match value {
+                        Value::Real(real) => self.writer.write_double(40, *real)?,
+                        Value::Object(handle) => self.writer.write_handle(340, *handle)?,
+                    }
+                }
+                self.writer.write_string(300, &value.text)?;
+                Ok(())
             }
             Data::LayerFilter(value) => {
                 self.write_class_object_header(object, "AcDbLayerFilter")?;
@@ -7773,6 +8133,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                             }
                             kind => match kind.dxf_handle_code() {
                                 Some(code) => self.writer.write_handle(code, row.handle)?,
+                                #[expect(clippy::unreachable, reason = "the cell types without a handle are matched above")]
                                 None => unreachable!("DATATABLE validated above"),
                             },
                         }
@@ -8015,7 +8376,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     /// Find the root named-objects dictionary by scanning for a Dictionary
     /// with owner == NULL.  Prefers the one with the most entries.
-    fn find_root_dict_handle(objects: &std::collections::HashMap<Handle, ObjectType>) -> Handle {
+    fn find_root_dict_handle(objects: &HashMap<Handle, ObjectType>) -> Handle {
         let mut best = Handle::NULL;
         let mut best_count = 0usize;
         #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
@@ -8042,7 +8403,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// different record from run to run. Without an ACAD_PLOTSTYLENAME
     /// dictionary with default there is no record to point at.
     fn normal_plotstyle_handle(
-        objects: &std::collections::HashMap<Handle, ObjectType>,
+        objects: &HashMap<Handle, ObjectType>,
         root_dict_handle: Handle,
     ) -> Handle {
         let Some(ObjectType::Dictionary(root)) = objects.get(&root_dict_handle) else {
@@ -8528,7 +8889,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// Write a PDF/DWF/DGN underlay definition object.
     fn write_underlay_definition(
         &mut self,
-        def: &crate::objects::UnderlayDefinition,
+        def: &UnderlayDefinition,
     ) -> Result<()> {
         self.writer.write_string(0, def.entity_name())?;
         self.writer.write_handle(5, def.handle)?;
@@ -9135,7 +9496,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_bool(296, d.flip_arrow2)?;
                 self.writer.write_bool(297, d.flip_arrow1)?;
                 self.writer.write_subclass(d.subtype.subclass_marker())?;
-                let mut wp = |code: i32, p: &crate::types::Vector3| -> Result<()> {
+                let mut wp = |code: i32, p: &Vector3| -> Result<()> {
                     // the large part of a jogged dimension's context has a marker of its own
                     if code == 12 && matches!(d.subtype, DimSubtype::RadialLarge { .. }) {
                         self.writer
@@ -10021,6 +10382,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     fn write_spatial_filter(&mut self, obj: &SpatialFilter, document: &CadDocument) -> Result<()> {
         self.writer.write_string(0, "SPATIAL_FILTER")?;
         self.writer.write_handle(5, obj.handle)?;
+        self.write_reactor_group(document.object_reactors(obj.handle).to_vec())?;
         // An inverted clip keeps its drawn boundary in the filter's extension
         // dictionary; without the link that dictionary is left unreferenced.
         self.write_table_entry_xdictionary(obj.handle, document)?;
@@ -10143,7 +10505,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     fn write_dict_with_default(
         &mut self,
         obj: &DictionaryWithDefault,
-        objects: &std::collections::HashMap<Handle, ObjectType>,
+        objects: &HashMap<Handle, ObjectType>,
     ) -> Result<()> {
         self.writer.write_string(0, "ACDBDICTIONARYWDFLT")?;
         self.writer.write_handle(5, obj.handle)?;
@@ -10271,6 +10633,165 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     /// Write an unknown object, preserving raw group codes if available.
+    /// Leaves out of `set` every toolset or application record that only a proxy's DWG body
+    /// carries (an object, or an entity without graphics) when that body
+    /// refers to a record outside `set`, until no such reference remains.
+    fn prune_toolset_proxies(&self, document: &CadDocument, set: &mut HashSet<Handle>) {
+        let target = self.dxf_version;
+        let references = |streams: Option<super::ToolsetStreams>| -> Vec<Handle> {
+            streams.map_or_else(Vec::new, |streams| {
+                streams.object_ids.into_iter().map(|reference| reference.handle).collect()
+            })
+        };
+        let mut carried: Vec<(Handle, Vec<Handle>)> = Vec::new();
+        for (handle, object) in crate::document::in_key_order(&document.objects) {
+            let Some((_, object)) = object.toolset_record() else {
+                if set.contains(handle) && matches!(object, ObjectType::Unknown { raw_dxf_codes: None, .. }) {
+                    carried.push((*handle, references(super::application_object_streams(document, object, target))));
+                }
+                continue;
+            };
+            if object.raw_dxf_codes.is_some() || !set.contains(handle) {
+                continue;
+            }
+            carried.push((
+                *handle,
+                references(super::toolset_streams(
+                    object.raw_dwg_data.as_deref(),
+                    object.raw_dwg_handle_bits,
+                    object.raw_dwg_version,
+                    *handle,
+                    false,
+                    target,
+                )),
+            ));
+        }
+        for entity in document.entities() {
+            let EntityType::Extended(entity) = entity else {
+                continue;
+            };
+            let Some((_, data)) = entity.data.toolset_record() else {
+                continue;
+            };
+            let handle = entity.common.handle;
+            if data.raw_dxf_codes.is_some()
+                || entity.common.graphic_data.as_deref().is_some_and(|g| !g.is_empty())
+                || !set.contains(&handle)
+            {
+                continue;
+            }
+            carried.push((
+                handle,
+                references(super::toolset_streams(
+                    data.raw_dwg_data.as_deref(),
+                    data.dwg_handle_bits,
+                    data.dwg_source_version,
+                    handle,
+                    true,
+                    target,
+                )),
+            ));
+        }
+        loop {
+            let before = set.len();
+            carried.retain(|(handle, references)| {
+                let missing = references
+                    .iter()
+                    .any(|reference| !reference.is_null() && !set.contains(reference));
+                if missing {
+                    set.remove(handle);
+                }
+                !missing
+            });
+            if set.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Whether a graphics-less toolset entity's DWG body refers to records
+    /// this DXF leaves out; such an entity is omitted instead.
+    fn toolset_references_missing(&self, handle: Handle, data: &crate::classes::ToolsetEntity) -> bool {
+        super::toolset_streams(
+            data.raw_dwg_data.as_deref(),
+            data.dwg_handle_bits,
+            data.dwg_source_version,
+            handle,
+            true,
+            self.dxf_version,
+        )
+        .is_none_or(|streams| self.any_missing(&streams.object_ids))
+    }
+
+    fn any_missing(&self, references: &[crate::objects::ProxyObjectReference]) -> bool {
+        !self.valid_handles.is_empty()
+            && references.iter().any(|reference| {
+                !reference.handle.is_null() && !self.valid_handles.contains(&reference.handle)
+            })
+    }
+
+    /// A toolset object: its DXF class body when it has one, else a proxy
+    /// object carrying its DWG class-body streams. One with neither, or
+    /// whose body refers to records this DXF leaves out, is omitted.
+    #[cfg_attr(
+        not(any(feature = "aec", feature = "arch", feature = "mep", feature = "civil", feature = "mechanical", feature = "plant", feature = "map", feature = "raster")),
+        expect(dead_code, reason = "toolset objects exist only with a toolset feature")
+    )]
+    fn write_toolset_object(&mut self, object: &crate::classes::ToolsetObject) -> Result<()> {
+        if let Some(codes) = object.raw_dxf_codes.as_deref() {
+            return self.write_unknown_object(&object.dxf_name, object.handle, object.owner, Some(codes));
+        }
+        let Some(streams) = super::toolset_streams(
+            object.raw_dwg_data.as_deref(),
+            object.raw_dwg_handle_bits,
+            object.raw_dwg_version,
+            object.handle,
+            false,
+            self.dxf_version,
+        ) else {
+            return Ok(());
+        };
+        let streams = super::ToolsetStreams {
+            reactors: object.reactors.clone(),
+            xdictionary_handle: object.xdictionary_handle,
+            ..streams
+        };
+        self.write_proxied_object(object.handle, object.owner, streams)
+    }
+
+    /// A proxy object carrying the class-body streams of a DWG record; one
+    /// whose body refers to records this DXF leaves out is omitted.
+    fn write_proxied_object(&mut self, handle: Handle, owner: Handle, streams: super::ToolsetStreams) -> Result<()> {
+        if self.any_missing(&streams.object_ids) {
+            return Ok(());
+        }
+        let dwg_version = i32::from(
+            crate::io::dwg::dwg_stream_writers::aux_header_writer::dwg_internal_version(streams.source),
+        );
+        let maintenance_version = self
+            .source_dwg_context
+            .filter(|(version, _)| *version == streams.source)
+            .map_or(0, |(_, maintenance)| i32::from(maintenance));
+        let proxy = crate::objects::ProxyObject {
+            handle,
+            owner,
+            reactors: streams.reactors,
+            xdictionary_handle: streams.xdictionary_handle,
+            proxy_id: 499,
+            class_id: i32::from(streams.type_code),
+            dxf_subclass: String::new(),
+            version: (maintenance_version << 16) | dwg_version,
+            dwg_version,
+            maintenance_version,
+            from_dxf: false,
+            payload: streams.payload,
+            text_payload: streams.text_payload,
+            object_ids: streams.object_ids,
+            dxf_data: Vec::new(),
+        };
+        self.write_proxy_object_dxf(&proxy)
+    }
+
     fn write_unknown_object(
         &mut self,
         type_name: &str,
@@ -10326,10 +10847,39 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         if crate::io::dxf::object_has_own_dxf_xdata(object) {
             return Ok(());
         }
-        match document.object_xdata.get(&handle) {
-            Some(xdata) => self.write_xdata(xdata),
-            None => Ok(()),
+        let Some(xdata) = document.object_xdata.get(&handle) else {
+            return Ok(());
+        };
+        match object {
+            ObjectType::VisualStyle(_) => self.write_marked_xdata(xdata, DxfVersion::AC1024),
+            ObjectType::DynamicBlock(node)
+                if matches!(
+                    node.dxf_name.as_str(),
+                    "ACSH_EXTRUSION_CLASS" | "ACSH_SWEEP_CLASS"
+                ) =>
+            {
+                self.write_marked_xdata(xdata, DxfVersion::AC1021)
+            }
+            _ => self.write_xdata(xdata),
         }
+    }
+
+    /// The XDATA of an object whose record changed with the version `new`: from
+    /// then on without the mark of the older form.
+    fn write_marked_xdata(&mut self, xdata: &ExtendedData, new: DxfVersion) -> Result<()> {
+        if self.dxf_version < new {
+            return self.write_xdata(xdata);
+        }
+        let mut data = xdata.clone();
+        if let Some(mut acad) = data.get_record("ACAD").cloned() {
+            crate::xdata::mark_object_version(&mut acad.values, false);
+            if acad.values.is_empty() {
+                data.remove_record("ACAD");
+            } else {
+                data.upsert_record(acad);
+            }
+        }
+        self.write_xdata(&data)
     }
 
     fn write_table_annotative_xdata(
@@ -10348,14 +10898,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         document: &CadDocument,
         handle: Handle,
         annotative: bool,
-        mut generated: Vec<crate::xdata::ExtendedDataRecord>,
+        mut generated: Vec<ExtendedDataRecord>,
     ) -> Result<()> {
         let has_source = document
             .object_xdata
             .get(&handle)
             .is_some_and(|data| data.get_record("AcadAnnotative").is_some());
         if annotative || has_source {
-            let mut record = crate::xdata::ExtendedDataRecord::new("AcadAnnotative");
+            let mut record = ExtendedDataRecord::new("AcadAnnotative");
             record.values = vec![
                 XDataValue::String("AnnotativeData".to_string()),
                 XDataValue::ControlString("{".to_string()),
@@ -10372,7 +10922,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         &mut self,
         document: &CadDocument,
         handle: Handle,
-        generated: &[crate::xdata::ExtendedDataRecord],
+        generated: &[ExtendedDataRecord],
     ) -> Result<()> {
         let mut data = document
             .object_xdata
@@ -10462,7 +11012,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     fn write_mleader_line_breaks(
         &mut self,
-        line: &crate::entities::multileader::LeaderLine,
+        line: &LeaderLine,
     ) -> Result<()> {
         if line.break_infos.is_empty() {
             if !line.break_points.is_empty() {
@@ -10489,7 +11039,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// `300 CONTEXT_DATA{` / `301 }`: they follow the object's scale handle.
     fn write_mleader_context_data(
         &mut self,
-        ctx: &crate::entities::multileader::MultiLeaderAnnotContext,
+        ctx: &MultiLeaderAnnotContext,
     ) -> Result<()> {
         self.writer.write_double(40, ctx.scale_factor)?;
         self.writer.write_point3d(10, ctx.content_base_point)?;
@@ -10609,7 +11159,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// Write MULTILEADER entity
     fn write_multileader(
         &mut self,
-        mleader: &crate::entities::MultiLeader,
+        mleader: &MultiLeader,
         owner: Handle,
     ) -> Result<()> {
         self.writer.write_entity_type("MULTILEADER")?;
@@ -10906,7 +11456,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     /// Write MLINE entity
-    fn write_mline(&mut self, mline: &crate::entities::MLine, owner: Handle) -> Result<()> {
+    fn write_mline(&mut self, mline: &MLine, owner: Handle) -> Result<()> {
         self.writer.write_entity_type("MLINE")?;
         self.write_common_entity_data(&mline.common, owner)?;
         self.writer.write_subclass("AcDbMline")?;
@@ -10976,7 +11526,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     /// Write MESH entity
-    fn write_mesh(&mut self, mesh: &crate::entities::Mesh, owner: Handle) -> Result<()> {
+    fn write_mesh(&mut self, mesh: &Mesh, owner: Handle) -> Result<()> {
         self.writer.write_entity_type("MESH")?;
         self.write_common_entity_data(&mesh.common, owner)?;
         self.writer.write_subclass("AcDbSubDMesh")?;
@@ -11035,7 +11585,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// Write IMAGE (RasterImage) entity
     fn write_raster_image(
         &mut self,
-        image: &crate::entities::RasterImage,
+        image: &RasterImage,
         owner: Handle,
     ) -> Result<()> {
         self.writer.write_entity_type("IMAGE")?;
@@ -11088,12 +11638,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_i16(71, image.clip_boundary.clip_type as i16)?;
 
-        // Number of clip boundary vertices
+        // Clip boundary vertices. A polygon repeats the first at the end, which
+        // a DWG does not: AutoCAD refuses an open one.
+        let vertices = &image.clip_boundary.vertices;
+        let closing = (vertices.len() > 2 && vertices.first() != vertices.last())
+            .then(|| vertices[0]);
         self.writer
-            .write_i32(91, image.clip_boundary.vertices.len() as i32)?;
-
-        // Clip boundary vertices
-        for v in &image.clip_boundary.vertices {
+            .write_i32(91, (vertices.len() + closing.iter().len()) as i32)?;
+        for v in vertices.iter().chain(&closing) {
             self.writer.write_double(14, v.x)?;
             self.writer.write_double(24, v.y)?;
         }
@@ -11199,8 +11751,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_double(41, light.attenuation_start_limit)?;
         self.writer.write_double(42, light.attenuation_end_limit)?;
-        self.writer.write_double(50, light.hotspot_angle)?;
-        self.writer.write_double(51, light.falloff_angle)?;
+        self.writer
+            .write_double(50, super::degrees(light.hotspot_angle))?;
+        self.writer
+            .write_double(51, super::degrees(light.falloff_angle))?;
         self.writer.write_bool(293, light.cast_shadows)?;
         self.writer.write_i16(73, light.shadow_type as i16)?;
         self.writer.write_i32(91, light.shadow_map_size as i32)?;
@@ -11237,7 +11791,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     fn write_surface(&mut self, surface: &Surface, owner: Handle) -> Result<()> {
-        self.writer.write_entity_type(surface.kind.dxf_name())?;
+        // A NURBS surface is a plain one before R2013.
+        let plain = self.dxf_version < DxfVersion::AC1027 && surface.kind == SurfaceKind::Nurb;
+        let kind = if plain {
+            SurfaceKind::Generic
+        } else {
+            surface.kind
+        };
+        self.writer.write_entity_type(kind.dxf_name())?;
         self.write_common_entity_data(&surface.common, owner)?;
         self.writer.write_subclass("AcDbModelerGeometry")?;
         if self.needs_sab() {
@@ -11254,6 +11815,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_i16(72, surface.v_isolines)?;
 
         match &surface.surface_data {
+            _ if plain => {}
             SurfaceData::Generic => {}
             SurfaceData::Plane { .. } => {}
             SurfaceData::Extruded {
@@ -11270,7 +11832,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.writer.write_i32(90, 0)?;
                 }
                 self.writer.write_point3d(10, *sweep_vector)?;
-                for value in &crate::entities::surface::transpose_matrix(*sweep_transform) {
+                for value in &surface::transpose_matrix(*sweep_transform) {
                     self.writer.write_double(40, *value)?;
                 }
                 self.write_surface_sweep_options_dxf(options)?;
@@ -11298,7 +11860,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 path_curve,
             } => {
                 self.writer.write_subclass("AcDbLoftedSurface")?;
-                for value in &crate::entities::surface::transpose_matrix(*loft_transform) {
+                for value in &surface::transpose_matrix(*loft_transform) {
                     self.writer.write_double(40, *value)?;
                 }
                 let resolve_inputs = |embedded: &[EmbeddedEntity], handles: &[Handle]| {
@@ -11368,7 +11930,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_point3d(11, *axis_vector)?;
                 self.writer.write_double(40, *revolve_angle)?;
                 self.writer.write_double(41, *start_angle)?;
-                for value in &crate::entities::surface::transpose_matrix(*entity_transform) {
+                for value in &surface::transpose_matrix(*entity_transform) {
                     self.writer.write_double(42, *value)?;
                 }
                 self.writer.write_double(43, *draft_angle)?;
@@ -11401,10 +11963,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.writer.write_i32(91, 0)?;
                     self.writer.write_i32(90, 0)?;
                 }
-                for value in &crate::entities::surface::transpose_matrix(*sweep_transform) {
+                for value in &surface::transpose_matrix(*sweep_transform) {
                     self.writer.write_double(40, *value)?;
                 }
-                for value in &crate::entities::surface::transpose_matrix(*path_transform) {
+                for value in &surface::transpose_matrix(*path_transform) {
                     self.writer.write_double(41, *value)?;
                 }
                 self.write_surface_sweep_options_dxf(options)?;
@@ -11436,10 +11998,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_double(45, options.twist_angle)?;
         self.writer.write_double(48, options.scale_factor)?;
         self.writer.write_double(49, options.align_angle)?;
-        for value in &crate::entities::surface::transpose_matrix(options.sweep_entity_transform) {
+        for value in &surface::transpose_matrix(options.sweep_entity_transform) {
             self.writer.write_double(46, *value)?;
         }
-        for value in &crate::entities::surface::transpose_matrix(options.path_entity_transform) {
+        for value in &surface::transpose_matrix(options.path_entity_transform) {
             self.writer.write_double(47, *value)?;
         }
         self.writer.write_bool(290, options.is_solid)?;
@@ -11502,10 +12064,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     }
 
     fn write_acis_data(&mut self, acis: &AcisData) -> Result<()> {
+        let older = acis.for_version(self.dxf_version).ok().flatten();
+        let acis = older.as_ref().unwrap_or(acis);
         let converted;
         let data: &str = if acis.sat_data.is_empty() && !acis.sab_data.is_empty() {
             // SAB binary only — convert via SabReader.
-            match crate::entities::acis::SabReader::read(&acis.sab_data) {
+            match acis::SabReader::read(&acis.sab_data) {
                 Ok(doc) => {
                     converted = doc.to_sat_string();
                     &converted
@@ -11598,7 +12162,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_table_custom_data_dxf(&mut self, values: &[table::TableCustomData]) -> Result<()> {
+    fn write_table_custom_data_dxf(&mut self, values: &[TableCustomData]) -> Result<()> {
         self.writer.write_string(301, "CUSTOMDATA")?;
         self.writer.write_string(1, "DATAMAP_BEGIN")?;
         self.writer.write_i32(90, values.len() as i32)?;
@@ -11625,7 +12189,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             .unwrap_or(Handle::NULL)
     }
 
-    fn write_table_content_format_dxf(&mut self, content: &table::CellContent) -> Result<()> {
+    fn write_table_content_format_dxf(&mut self, content: &CellContent) -> Result<()> {
         self.writer.write_string(300, "CONTENTFORMAT")?;
         self.writer.write_string(1, "CONTENTFORMAT_BEGIN")?;
         self.writer.write_i32(90, content.format_override_flags)?;
@@ -11644,7 +12208,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_table_style_content_format_dxf(&mut self, style: &table::CellStyle) -> Result<()> {
+    fn write_table_style_content_format_dxf(&mut self, style: &CellStyle) -> Result<()> {
         self.writer.write_string(300, "CONTENTFORMAT")?;
         self.writer.write_string(1, "CONTENTFORMAT_BEGIN")?;
         self.writer
@@ -11664,7 +12228,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_table_grid_format_dxf(&mut self, edge: u32, border: &table::CellBorder) -> Result<()> {
+    fn write_table_grid_format_dxf(&mut self, edge: u32, border: &CellBorder) -> Result<()> {
         self.writer.write_i32(95, edge as i32)?;
         self.writer.write_string(302, "GRIDFORMAT")?;
         self.writer.write_string(1, "GRIDFORMAT_BEGIN")?;
@@ -11684,12 +12248,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     fn write_table_cell_style_override_dxf(
         &mut self,
-        style: Option<&table::CellStyle>,
-        fallback_type: table::CellStyleType,
+        style: Option<&CellStyle>,
+        empty_type: Option<i32>,
+        fallback_type: CellStyleType,
     ) -> Result<()> {
         self.writer.write_string(1, "TABLEFORMAT_BEGIN")?;
         let Some(style) = style else {
-            self.writer.write_i32(90, fallback_type as i32)?;
+            self.writer
+                .write_i32(90, empty_type.unwrap_or(fallback_type as i32))?;
             self.writer.write_i16(170, 0)?;
             self.writer.write_string(309, "TABLEFORMAT_END")?;
             return Ok(());
@@ -11722,12 +12288,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_string(309, "CELLMARGIN_END")?;
         }
 
-        let mut borders: Vec<(u32, &table::CellBorder)> = Vec::new();
+        let mut borders: Vec<(u32, &CellBorder)> = Vec::new();
         for (edge, border) in [
-            (table::CellEdgeFlags::TOP, &style.top_border),
-            (table::CellEdgeFlags::RIGHT, &style.right_border),
-            (table::CellEdgeFlags::BOTTOM, &style.bottom_border),
-            (table::CellEdgeFlags::LEFT, &style.left_border),
+            (CellEdgeFlags::TOP, &style.top_border),
+            (CellEdgeFlags::RIGHT, &style.right_border),
+            (CellEdgeFlags::BOTTOM, &style.bottom_border),
+            (CellEdgeFlags::LEFT, &style.left_border),
         ] {
             if style.applied_border_edges.contains(edge) {
                 borders.push((edge.grid_line_type(), border));
@@ -11747,7 +12313,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn table_content_has_format(content: &table::CellContent) -> bool {
+    fn table_content_has_format(content: &CellContent) -> bool {
         content.format_override_flags != 0
             || content.format_property_flags != 0
             || content.format_value_data_type != 0
@@ -11762,7 +12328,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             || content.text_height != 0.18
     }
 
-    fn write_table_modern_content_dxf(&mut self, content: &table::CellContent) -> Result<()> {
+    fn write_table_modern_content_dxf(&mut self, content: &CellContent) -> Result<()> {
         self.writer.write_string(302, "CONTENT")?;
         self.writer.write_string(1, "CELLCONTENT_BEGIN")?;
         self.writer.write_i32(90, content.content_type as i32)?;
@@ -11799,7 +12365,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_table_modern_cell_dxf(&mut self, cell: &table::TableCell) -> Result<()> {
+    fn write_table_modern_cell_dxf(&mut self, cell: &TableCell) -> Result<()> {
         self.writer.write_string(300, "CELL")?;
         self.writer.write_string(1, "LINKEDTABLEDATACELL_BEGIN")?;
         self.writer.write_i32(90, cell.state.bits() as i32)?;
@@ -11823,7 +12389,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer
             .write_string(1, "FORMATTEDTABLEDATACELL_BEGIN")?;
         self.writer.write_string(300, "CELLTABLEFORMAT")?;
-        self.write_table_cell_style_override_dxf(cell.style.as_ref(), table::CellStyleType::Cell)?;
+        self.write_table_cell_style_override_dxf(
+            cell.style.as_ref(),
+            cell.empty_style_type,
+            CellStyleType::Cell,
+        )?;
         self.writer
             .write_string(309, "FORMATTEDTABLEDATACELL_END")?;
 
@@ -11871,7 +12441,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_string(300, "COLUMNTABLEFORMAT")?;
             self.write_table_cell_style_override_dxf(
                 column.style.as_ref(),
-                table::CellStyleType::Column,
+                column.empty_style_type,
+                CellStyleType::Column,
             )?;
             self.writer
                 .write_string(309, "FORMATTEDTABLEDATACOLUMN_END")?;
@@ -11895,7 +12466,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             self.writer.write_string(300, "ROWTABLEFORMAT")?;
             self.write_table_cell_style_override_dxf(
                 row.style.as_ref(),
-                table::CellStyleType::Row,
+                row.empty_style_type,
+                CellStyleType::Row,
             )?;
             self.writer.write_string(309, "FORMATTEDTABLEDATAROW_END")?;
             self.writer.write_string(1, "TABLEROW_BEGIN")?;
@@ -11913,7 +12485,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.writer.write_string(300, "TABLEFORMAT")?;
         self.write_table_cell_style_override_dxf(
             table.base_style.as_ref(),
-            table::CellStyleType::FormattedTableData,
+            table.empty_base_style_type,
+            CellStyleType::FormattedTableData,
         )?;
         self.writer
             .write_i32(90, table.merged_ranges.len() as i32)?;
@@ -11932,11 +12505,12 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn legacy_table_override_flags(table: &table::Table) -> (i32, i32, i32, i32) {
+    fn legacy_table_override_flags(
+        table: &table::Table,
+        style: Option<&LegacyTableStyleOverride>,
+    ) -> (i32, i32, i32, i32) {
         (
-            table
-                .legacy_style_override
-                .as_ref()
+            style
                 .map(|value| value.flags)
                 .unwrap_or(table.override_flag as i32),
             table
@@ -11960,13 +12534,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     fn write_legacy_table_override_values_dxf(
         &mut self,
         table: &table::Table,
+        style: Option<&LegacyTableStyleOverride>,
         flags: (i32, i32, i32, i32),
     ) -> Result<()> {
-        let default_style = table::LegacyTableStyleOverride::default();
-        let style = table
-            .legacy_style_override
-            .as_ref()
-            .unwrap_or(&default_style);
+        let default_style = LegacyTableStyleOverride::default();
+        let style = style.unwrap_or(&default_style);
         let style_flags = flags.0;
         if style_flags & 0x0001 != 0 {
             self.writer
@@ -12061,7 +12633,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
 
         let color_codes = [64, 65, 66, 63, 68, 69];
-        let default_colors = table::LegacyBorderOverrides::<Color>::default();
+        let default_colors = LegacyBorderOverrides::<Color>::default();
         let colors = table
             .legacy_border_colors
             .as_ref()
@@ -12077,7 +12649,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
         }
 
-        let default_weights = table::LegacyBorderOverrides::<LineWeight>::default();
+        let default_weights = LegacyBorderOverrides::<LineWeight>::default();
         let weights = table
             .legacy_border_line_weights
             .as_ref()
@@ -12086,7 +12658,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         for bit in 0..18 {
             if flags.2 & (1 << bit) != 0 {
                 self.writer.write_i16(
-                    274 + (bit % 6) as i32,
+                    274 + (bit % 6),
                     weights
                         .values
                         .get(index)
@@ -12098,7 +12670,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             }
         }
 
-        let default_visibility = table::LegacyBorderOverrides::<bool>::default();
+        let default_visibility = LegacyBorderOverrides::<bool>::default();
         let visibility = table
             .legacy_border_visibility
             .as_ref()
@@ -12107,7 +12679,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         for bit in 0..18 {
             if flags.3 & (1 << bit) != 0 {
                 self.writer.write_bool(
-                    284 + (bit % 6) as i32,
+                    284 + (bit % 6),
                     visibility.values.get(index).copied().unwrap_or(true),
                 )?;
                 index += 1;
@@ -12161,12 +12733,18 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // Number of columns
         self.writer.write_i32(92, table.columns.len() as i32)?;
 
-        let override_flags = Self::legacy_table_override_flags(table);
+        let style_override = table.older_style_override();
+        let override_flags =
+            Self::legacy_table_override_flags(table, style_override.as_ref());
         self.writer.write_i32(93, override_flags.0)?;
         self.writer.write_i32(94, override_flags.1)?;
         self.writer.write_i32(95, override_flags.2)?;
         self.writer.write_i32(96, override_flags.3)?;
-        self.write_legacy_table_override_values_dxf(table, override_flags)?;
+        self.write_legacy_table_override_values_dxf(
+            table,
+            style_override.as_ref(),
+            override_flags,
+        )?;
 
         // Row heights
         for row in &table.rows {
@@ -12190,10 +12768,34 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         let legacy = self.dxf_version < DxfVersion::AC1024;
         for (row_index, row) in table.rows.iter().enumerate() {
             for (column_index, cell) in row.cells.iter().enumerate() {
-                let legacy_cell = legacy
+                // From R2010 on the overrides of a cell's content, row, column
+                // and table have no place of their own in these groups either,
+                // so they are written as the cell's.
+                let stored = cell.style.as_ref().is_some_and(|s| s.has_legacy_word());
+                let layout = (legacy || !stored)
                     .then(|| table.legacy_layout_cell(row_index, column_index))
                     .flatten();
-                let cell = legacy_cell.as_deref().unwrap_or(cell);
+                let layout = if legacy {
+                    layout
+                } else {
+                    layout.and_then(|older| {
+                        let placement = |c: &TableCell| (c.rotation, c.block_scale, c.auto_fit);
+                        let styled = older
+                            .style
+                            .as_ref()
+                            .is_some_and(|s| s.legacy_override_bits && s.override_flags != 0);
+                        if !styled && placement(&older) == placement(cell) {
+                            return None;
+                        }
+                        let mut cell = cell.clone();
+                        (cell.rotation, cell.block_scale, cell.auto_fit) = placement(&older);
+                        if styled {
+                            cell.style = older.style.clone();
+                        }
+                        Some(Cow::Owned(cell))
+                    })
+                };
+                let cell = layout.as_deref().unwrap_or(cell);
                 let merged_range = index
                     .first(row_index, column_index)
                     .and_then(|i| merged_ranges.get(i));
@@ -12209,7 +12811,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     fn write_table_cell(
         &mut self,
         cell: &TableCell,
-        merged_range: Option<&table::CellRange>,
+        merged_range: Option<&CellRange>,
         merged: bool,
     ) -> Result<()> {
         // Cell type
@@ -12240,7 +12842,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // layout and its style holds the legacy word.
         let legacy = self.dxf_version < DxfVersion::AC1024;
         let overrides = cell.style.as_ref().map_or(0, |s| {
-            if legacy {
+            if legacy || s.legacy_override_bits {
                 s.legacy_override_flags()
             } else {
                 s.property_override_bits()
@@ -12258,13 +12860,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
         // Rotation
         self.writer.write_double(145, cell.rotation)?;
-        if cell.cell_type == crate::entities::table::CellType::Block {
+        if cell.cell_type == CellType::Block {
             self.writer.write_double(144, cell.block_scale)?;
         }
 
         // ACAD_TABLE stores one effective content item per legacy cell.
         if let Some(content) = cell.contents.first() {
-            if cell.cell_type == crate::entities::table::CellType::Text {
+            if cell.cell_type == CellType::Text {
                 if let Some(handle) = content.field_handle {
                     self.writer.write_handle(344, handle)?;
                 } else if self.dxf_version < DxfVersion::AC1021
@@ -12331,8 +12933,14 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             if f & 0x08 != 0 {
                 self.write_table_cell_color(64, style.content_color)?;
             }
-            if f & 0x10 != 0 && !style.text_style_name.is_empty() {
-                self.writer.write_string(7, &style.text_style_name)?;
+            if f & 0x10 != 0 {
+                let named = style.text_style_handle;
+                let name = Some(&style.text_style_name)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| self.text_style_names.get(&named?));
+                if let Some(name) = name {
+                    self.writer.write_string(7, name)?;
+                }
             }
             if f & 0x20 != 0 {
                 self.writer.write_double(140, style.text_height)?;
@@ -12577,7 +13185,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         if self.dxf_version >= DxfVersion::AC1024 {
             self.writer.write_bool(
                 290,
-                wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside,
+                wipeout.clip_mode == WipeoutClipMode::Inside,
             )?;
         }
 
@@ -12587,7 +13195,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         // A polygonal clip boundary is a closed ring: the reference DXF repeats
         // the first point as the last and counts it in 91. An unclosed ring
         // leaves the reader short of a point and the drawing is discarded.
-        let ring_is_closed = wipeout.clip_type == crate::entities::WipeoutClipType::Polygonal
+        let ring_is_closed = wipeout.clip_type == WipeoutClipType::Polygonal
             && wipeout.clip_boundary_vertices.len() >= 3
             && wipeout.clip_boundary_vertices.first() != wipeout.clip_boundary_vertices.last();
 
@@ -12748,8 +13356,6 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
 
     /// Write PolygonMesh entity (POLYLINE with flag bit 16)
     fn write_polygon_mesh(&mut self, mesh: &PolygonMeshEntity, owner: Handle) -> Result<()> {
-        use crate::entities::polygon_mesh::PolygonMeshFlags;
-
         self.writer.write_entity_type("POLYLINE")?;
         self.write_common_entity_data(&mesh.common, owner)?;
         self.writer.write_subclass("AcDbPolygonMesh")?;
@@ -12803,7 +13409,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         }
 
         // Write SEQEND
-        let seqend_handle = self.allocate_handle();
+        let seqend_handle = mesh
+            .seqend_handle
+            .filter(|h| !h.is_null())
+            .unwrap_or_else(|| self.allocate_handle());
         self.writer.write_entity_type("SEQEND")?;
         self.writer.write_handle(5, seqend_handle)?;
         self.writer.write_handle(330, mesh_handle)?;
@@ -12826,9 +13435,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             // Convert SAT text to SAB binary via SatDocument.
             // Strip non-geometry entities (attributes, refinement, etc.)
             // which cause ACIS "NOT THAT KIND OF CLASS" errors in SAB.
-            if let Ok(mut sat_doc) = crate::entities::acis::SatDocument::parse(&acis.sat_data) {
+            if let Ok(mut sat_doc) = acis::SatDocument::parse(&acis.sat_data) {
                 sat_doc.strip_for_sab();
-                let sab = crate::entities::acis::SabWriter::write(&sat_doc);
+                let sab = acis::SabWriter::write(&sat_doc);
                 self.sab_entries.push((entity_handle, sab));
             }
         }
@@ -13075,6 +13684,10 @@ fn get_boundary_path_bits(flags: &BoundaryPathFlags) -> u32 {
     flags.bits()
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "every cut is next to an ASCII `@`, digit or space"
+)]
 fn wrap_sat_line(line: &str) -> Vec<&str> {
     const LIMIT: usize = 240;
     let bytes = line.as_bytes();
@@ -13110,11 +13723,11 @@ fn wrap_sat_line(line: &str) -> Vec<&str> {
 
 /// An Arch entity read from DWG (no DXF class body) with proxy graphics is
 /// written through `write_unknown_entity`, which writes its XDATA itself.
-fn arch_written_as_proxy(entity: &EntityType) -> bool {
+fn aec_written_as_proxy(entity: &EntityType) -> bool {
     let EntityType::Extended(e) = entity else {
         return false;
     };
-    let ExtendedEntityData::Arch(data) = &e.data else {
+    let Some((_, data)) = e.data.toolset_record() else {
         return false;
     };
     data.raw_dxf_codes.is_none()

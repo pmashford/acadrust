@@ -26,12 +26,12 @@ fn spans(value: &str, attachment: AttachmentPoint, width: f64) -> ([f64; 2], [f6
     let mask = scene
         .fills
         .iter()
-        .flat_map(|fill| fill.triangles.iter().map(|p| p.x as f64))
+        .flat_map(|fill| fill.triangles.iter().map(|p| p.x))
         .collect();
     let ink = scene
         .strokes
         .iter()
-        .flat_map(|stroke| stroke.points.iter().map(|p| p.x as f64))
+        .flat_map(|stroke| stroke.points.iter().map(|p| p.x))
         .collect();
     (span(mask), span(ink))
 }

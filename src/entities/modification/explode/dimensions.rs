@@ -1,11 +1,8 @@
 use super::*;
-use crate::tables::DimStyle;
-use std::borrow::Cow;
-use crate::types::{Color, LineWeight};
 
 /// The factor DIMSCALE puts on a style's sizes. 0 asks for the scale to be
 /// worked out, which in model space is 1.
-pub(super) fn dimension_scale(style: &DimStyle) -> f64 {
+pub(crate) fn dimension_scale(style: &DimStyle) -> f64 {
     if style.dimscale.is_finite() && style.dimscale != 0.0 {
         style.dimscale.abs()
     } else {
@@ -72,12 +69,12 @@ pub(super) fn format_dimension_value(dim: &Dimension, style: &DimStyle) -> Strin
         return text;
     }
     let postfix = &style.dimpost;
-    // A prefix given in DIMPOST takes the place of the radius or diameter sign.
-    let prefixed = postfix.find("<>").is_some_and(|at| at > 0);
-    if !prefixed {
+    // ACAD signs a radius or diameter only when DIMPOST holds no `<>`: an
+    // empty DIMPOST gives `R5`, a DIMPOST of `<>` gives `5`.
+    if !postfix.contains("<>") {
         match dim {
             Dimension::Radius(_) | Dimension::LargeRadial(_) => text.insert(0, 'R'),
-            Dimension::Diameter(_) => text.insert(0, '\u{d8}'),
+            Dimension::Diameter(_) => text.insert(0, '\u{2205}'),
             _ => {}
         }
     }
@@ -263,59 +260,31 @@ pub(crate) fn explode_dimension_with_style(
     dim: &Dimension,
     style: Option<&DimStyle>,
 ) -> Vec<EntityType> {
-    let style = effective_style(dim, style);
-    explode_resolved(dim, style.as_deref(), &mut |_| None)
+    explode_dimension_measured(dim, style, &mut |_| None)
 }
 
 /// Measures the ink of a dimension's text, laid out unturned: its width and
 /// height. `None` when the caller has no fonts to measure with.
-pub(crate) type TextInk<'a> = &'a mut dyn FnMut(&crate::entities::MText) -> Option<(f64, f64)>;
+pub(crate) type TextInk<'a> = &'a mut dyn FnMut(&MText) -> Option<(f64, f64)>;
 
-/// The style a dimension is drawn with: what it overrides (its `DSTYLE`
-/// extended data) on top of the style it names. Borrowed when there is
-/// nothing to merge.
-fn effective_style<'a>(dim: &Dimension, style: Option<&'a DimStyle>) -> Option<Cow<'a, DimStyle>> {
-    let xdata = &dim.base().common.extended_data;
-    match style {
-        Some(style) => Some(style.with_overrides(xdata).map_or(Cow::Borrowed(style), Cow::Owned)),
-        None => {
-            xdata.get_record("ACAD")?;
-            DimStyle::standard().with_overrides(xdata).map(Cow::Owned)
-        }
-    }
-}
-
-/// Explode a dimension with the style its document gives it.
-pub(crate) fn explode_dimension_in(doc: &crate::document::CadDocument, dim: &Dimension) -> Vec<EntityType> {
-    explode_dimension_measured(doc, dim, &mut |_| None)
-}
-
-/// [`explode_dimension_in`], with the dimension line broken for the text as
-/// `ink` measures it.
+/// [`explode_dimension_with_style`], with the dimension line broken for the
+/// text as `ink` measures it.
 pub(crate) fn explode_dimension_measured(
-    doc: &crate::document::CadDocument,
     dim: &Dimension,
+    style: Option<&DimStyle>,
     ink: TextInk<'_>,
 ) -> Vec<EntityType> {
-    let named = doc.dim_styles.get(&dim.base().style_name);
-    let mut style = effective_style(dim, named);
-    // An overridden DIMTXSTY is a handle; text takes its style by name.
-    if let Some(Cow::Owned(own)) = &mut style {
-        let handle = own.dimtxsty_handle;
-        if !handle.is_null() && named.map_or(true, |named| named.dimtxsty_handle != handle) {
-            if let Some(text_style) = doc.text_styles.iter().find(|s| s.handle == handle) {
-                own.dimtxsty = text_style.name.clone();
-            }
-        }
-    }
-    explode_resolved(dim, style.as_deref(), ink)
-}
-
-fn explode_resolved(dim: &Dimension, style: Option<&DimStyle>, ink: TextInk<'_>) -> Vec<EntityType> {
     // Simplified decomposition: produce extension lines, dimension line,
     // and a text entity with the measurement value.
     let base = dim.base();
     let common = &base.common;
+    // What this one dimension overrides (its `DSTYLE` extended data) wins
+    // over the style it names.
+    let overridden = style
+        .cloned()
+        .unwrap_or_else(DimStyle::standard)
+        .with_overrides(&common.extended_data);
+    let style = overridden.as_ref().or(style);
 
     // DIMCLRE, DIMCLRD and DIMCLRT, and DIMLWE and DIMLWD; ByBlock is the
     // dimension's own colour or lineweight.
@@ -324,14 +293,22 @@ fn explode_resolved(dim: &Dimension, style: Option<&DimStyle>, ink: TextInk<'_>)
             .map(|style| exact(style).unwrap_or_else(|| Color::from_index(index(style))))
             .filter(|color| *color != Color::ByBlock)
     };
-    let part = |color: Option<Color>, weight: fn(&DimStyle) -> i16| {
+    // DIMLTYPE, DIMLTEX1 and DIMLTEX2 are handles: the part carries the
+    // handle, and the caller that has the drawing names the linetype.
+    let part = |color: Option<Color>,
+                weight: fn(&DimStyle) -> i16,
+                linetype: fn(&DimStyle) -> Handle| {
         let weight = style
             .map(|style| LineWeight::from_value(weight(style)))
             .filter(|weight| *weight != LineWeight::ByBlock);
-        if color.is_none() && weight.is_none() {
+        let linetype = style.map(linetype).filter(|handle| !handle.is_null());
+        if color.is_none() && weight.is_none() && linetype.is_none() {
             return None;
         }
         let mut own = common.clone();
+        if let Some(linetype) = linetype {
+            in_linetype(&mut own, linetype);
+        }
         if let Some(color) = color {
             own.color = color;
             own.color_name = None;
@@ -342,9 +319,16 @@ fn explode_resolved(dim: &Dimension, style: Option<&DimStyle>, ink: TextInk<'_>)
         }
         Some(own)
     };
-    let extension_part = part(coloured(|s| s.dimclre, |s| s.dimclre_true_color), |s| s.dimlwe);
-    let extension_common = extension_part.as_ref().unwrap_or(common);
-    let line_part = part(coloured(|s| s.dimclrd, |s| s.dimclrd_true_color), |s| s.dimlwd);
+    let extension_colour = coloured(|s| s.dimclre, |s| s.dimclre_true_color);
+    let first_extension_part = part(extension_colour, |s| s.dimlwe, |s| s.dimltex1_handle);
+    let first_extension_common = first_extension_part.as_ref().unwrap_or(common);
+    let second_extension_part = part(extension_colour, |s| s.dimlwe, |s| s.dimltex2_handle);
+    let second_extension_common = second_extension_part.as_ref().unwrap_or(common);
+    let line_part = part(
+        coloured(|s| s.dimclrd, |s| s.dimclrd_true_color),
+        |s| s.dimlwd,
+        |s| s.dimltex_handle,
+    );
     let line_common = line_part.as_ref().unwrap_or(common);
     let text_colour = coloured(|s| s.dimclrt, |s| s.dimclrt_true_color);
 
@@ -365,6 +349,7 @@ fn explode_resolved(dim: &Dimension, style: Option<&DimStyle>, ink: TextInk<'_>)
     if !base.text_user_positioned {
         text_middle_point = default_dimension_text_point(dim);
     }
+
     // DIMTAD: text nobody has placed sits clear of the dimension line, and the
     // line runs unbroken under it, and between the two halves of text split
     // by `\X`.
@@ -417,12 +402,12 @@ fn explode_resolved(dim: &Dimension, style: Option<&DimStyle>, ink: TextInk<'_>)
                 if !style.dimse1 {
                     let (start, end) =
                         dimension_extension_points(d.first_point, first_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
+                    result.push(line_entity(start, end, 0.0, base.normal, first_extension_common));
                 }
                 if !style.dimse2 {
                     let (start, end) =
                         dimension_extension_points(d.second_point, second_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
+                    result.push(line_entity(start, end, 0.0, base.normal, second_extension_common));
                 }
                 if !style.dimsd1 || !style.dimsd2 {
                     for (start, end) in styled_dimension_line_segments(
@@ -477,12 +462,12 @@ fn explode_resolved(dim: &Dimension, style: Option<&DimStyle>, ink: TextInk<'_>)
                 if !style.dimse1 {
                     let (start, end) =
                         dimension_extension_points(d.first_point, first_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
+                    result.push(line_entity(start, end, 0.0, base.normal, first_extension_common));
                 }
                 if !style.dimse2 {
                     let (start, end) =
                         dimension_extension_points(d.second_point, second_on_line, style);
-                    result.push(line_entity(start, end, 0.0, base.normal, extension_common));
+                    result.push(line_entity(start, end, 0.0, base.normal, second_extension_common));
                 }
                 if !style.dimsd1 || !style.dimsd2 {
                     for (start, end) in styled_dimension_line_segments(

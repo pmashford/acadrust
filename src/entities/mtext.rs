@@ -252,9 +252,9 @@ pub struct MText {
     /// Background fill transparency (BL 441).
     pub background_transparency: i32,
     /// Set when this MTEXT was read from an R2018 DWG whose frame-only record (background
-    /// flags 0x10) carries the fill properties (scale, color, transparency). Such a record
-    /// is written back in the same layout; a new frame-only MTEXT keeps the AutoCAD layout,
-    /// which has no fill properties for a frame alone. Not a DXF property.
+    /// flags 0x10) carries the fill properties (scale, color, transparency), as AutoCAD's do
+    /// from maintenance version 2 on. Such a record is always written with them. Not a DXF
+    /// property.
     pub frame_fill_properties: bool,
     /// Whether this MTEXT is annotative (R2018+). When `false`, the DWG stores
     /// a block of redundant fields followed by column data.
@@ -335,11 +335,11 @@ impl Default for MText {
 }
 
 impl Entity for MText {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 

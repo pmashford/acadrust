@@ -14,9 +14,10 @@
 //!   application samples the surface), so their asserts are structural
 //!   only; the sampled chain is written by `add_surface_profile_with_chain`
 //!   (tests/civil_write_surface_profile_chains.rs).
+#![cfg(feature = "civil")]
 
-use acadrust::classes::arch::ArchEntityData;
-use acadrust::classes::civil::{
+use acadrust::classes::ToolsetEntity;
+use acadrust::classes::aec::civil::{
     add_alignment, add_alignment_of_kind, add_alignment_with_best_fit_regression, add_alignment_with_curves, add_curb_return, add_curb_return_with, add_curb_return_with_profile, add_design_speeds, add_offset_alignment, add_offset_alignment_with_widenings, add_offset_profile, add_profile, add_profile_entities, add_profile_with_curves, add_station_equations, add_surface_profile, add_tin_surface, ensure_civil, display_station, AlignmentElement, AlignmentElementKind, AlignmentKind, BestFitPoint, BestFitRegression, AlignmentPiece, AlignmentType, CurbReturnCurve, CurbReturnProfile, DesignSpeed, ProfileEntity, ProfilePiece, StationEquation, VertexCurve, VerticalCurve, Widening,
 };
 use acadrust::entities::{EntityType, ExtendedEntityData};
@@ -24,6 +25,20 @@ use acadrust::io::dwg::{DwgReader, DwgWriter};
 use acadrust::types::{DxfVersion, Handle, Vector2};
 use acadrust::CadDocument;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The codec builds no surfaces: the tests' engine (see `support/surface_engine.rs`).
+mod engine_support {
+    pub use acadrust::classes::aec::civil::{GridNodes, MergeKeep, Overlay, SurfaceEngine, TinBoundaryType, TinCrossingElevation, TinDefinition, TinOperation, Triangulation};
+    pub use acadrust::types::{Vector2, Vector3};
+    pub mod engine {
+        use super::*;
+        include!("support/surface_engine.rs");
+    }
+}
+
+fn surface_engine() {
+    acadrust::classes::aec::civil::set_surface_engine(&engine_support::engine::TEST_ENGINE);
+}
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,10 +50,10 @@ fn drawing() -> CadDocument {
     doc
 }
 
-fn arch(doc: &CadDocument, h: Handle) -> ArchEntityData {
+fn arch(doc: &CadDocument, h: Handle) -> ToolsetEntity {
     match doc.get_entity(h) {
         Some(EntityType::Extended(x)) => match &x.data {
-            ExtendedEntityData::Arch(a) => a.clone(),
+            ExtendedEntityData::Civil(a) => a.clone(),
             _ => panic!("not an arch entity"),
         },
         _ => panic!("entity missing"),
@@ -59,6 +74,7 @@ fn roundtrip(doc: &CadDocument, tag: &str) -> CadDocument {
 ///    kind (centerline, utility, rail).
 #[test]
 fn rt_align_siteless_curves_and_kinds_round_trip() {
+    surface_engine();
     use AlignmentElementKind::{FixedLine, FreeArc, FreeSpiralCurveSpiral};
     let mut doc = drawing();
     let v = [Vector2::new(0.0, 0.0), Vector2::new(100.0, 0.0), Vector2::new(200.0, 50.0), Vector2::new(300.0, -50.0)];
@@ -90,7 +106,7 @@ fn rt_align_siteless_curves_and_kinds_round_trip() {
     let elements = a.alignment_elements().unwrap();
     assert_eq!(elements.iter().map(|e| (e.id, e.previous, e.next)).collect::<Vec<_>>(), [(1, 0, 4), (2, 4, 5), (3, 5, 0), (4, 1, 2), (5, 2, 3)]);
     assert_eq!(elements[3].kind, FreeArc { radius: arc_r });
-    assert_eq!(elements[4].kind, FreeSpiralCurveSpiral { spiral_in: 20.0, radius: 50.0, spiral_out: 20.0, shape: acadrust::classes::civil::SpiralShape::Clothoid });
+    assert_eq!(elements[4].kind, FreeSpiralCurveSpiral { spiral_in: 20.0, radius: 50.0, spiral_out: 20.0, shape: acadrust::classes::aec::civil::SpiralShape::Clothoid });
     let pieces = a.alignment_pieces();
     assert_eq!(pieces.iter().map(|p| p.0).collect::<Vec<_>>(), [
         AlignmentPiece::Line,
@@ -119,6 +135,7 @@ fn rt_align_siteless_curves_and_kinds_round_trip() {
 ///    and 3 by a version-4 GUID.
 #[test]
 fn rt_align_anchors_speeds_and_equations_round_trip() {
+    surface_engine();
     let mut doc = drawing();
     let v = [Vector2::new(0.0, 0.0), Vector2::new(100.0, 0.0), Vector2::new(200.0, 50.0)];
     let a = add_alignment_with_curves(&mut doc, "AL1", &v, &[VertexCurve::Arc(169.4427190999918)], None).unwrap();
@@ -174,6 +191,7 @@ fn rt_align_anchors_speeds_and_equations_round_trip() {
 ///    boundaries it crosses.
 #[test]
 fn rt_align_offset_and_widenings_round_trip() {
+    surface_engine();
     let v = [Vector2::new(0.0, 0.0), Vector2::new(100.0, 0.0), Vector2::new(200.0, 50.0)];
     let arc_r = 169.4427190999918;
 
@@ -284,13 +302,14 @@ fn rt_align_offset_and_widenings_round_trip() {
 ///    spiral-curve-spiral between two siteless roads.
 #[test]
 fn rt_align_curb_returns_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     let mut doc = drawing();
     let a = add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(200.0, 0.0)], None).unwrap();
     let b = add_alignment(&mut doc, "AL2", &[v(100.0, -100.0), v(100.0, 100.0)], None).unwrap();
     let one = add_curb_return(&mut doc, "CR1", a, -10.0, b, -10.0, true, 10.0, (5.0, 5.0), None).unwrap();
     let three = add_curb_return_with(&mut doc, "CR2", a, -10.0, b, -10.0, true, CurbReturnCurve::ThreeCentered { first: (25.0, 6.0), middle: 10.0, last: (25.0, 6.0) }, (5.0, 5.0), None).unwrap();
-    let scs = add_curb_return_with(&mut doc, "CR3", a, -10.0, b, -10.0, true, CurbReturnCurve::SpiralCurveSpiral { spiral_in: 6.0, radius: 10.0, spiral_out: 6.0, shape: acadrust::classes::civil::SpiralShape::Clothoid }, (5.0, 5.0), None).unwrap();
+    let scs = add_curb_return_with(&mut doc, "CR3", a, -10.0, b, -10.0, true, CurbReturnCurve::SpiralCurveSpiral { spiral_in: 6.0, radius: 10.0, spiral_out: 6.0, shape: acadrust::classes::aec::civil::SpiralShape::Clothoid }, (5.0, 5.0), None).unwrap();
     let back = roundtrip(&doc, "curb");
 
     // One arc: a connected alignment of line, free arc (the given radius),
@@ -319,7 +338,7 @@ fn rt_align_curb_returns_round_trip() {
     let kinds: Vec<AlignmentPiece> = r.alignment_pieces().iter().map(|p| p.0).collect();
     assert_eq!(kinds, [AlignmentPiece::Line, AlignmentPiece::Spiral, AlignmentPiece::Curve, AlignmentPiece::Spiral, AlignmentPiece::Line]);
     match (&elements[2].kind, &elements[4].kind) {
-        (AlignmentElementKind::SpiralIn { length, radius, shape: acadrust::classes::civil::SpiralShape::Clothoid, .. }, AlignmentElementKind::SpiralOut { length: out, radius: r_out, shape: acadrust::classes::civil::SpiralShape::Clothoid, .. }) => {
+        (AlignmentElementKind::SpiralIn { length, radius, shape: acadrust::classes::aec::civil::SpiralShape::Clothoid, .. }, AlignmentElementKind::SpiralOut { length: out, radius: r_out, shape: acadrust::classes::aec::civil::SpiralShape::Clothoid, .. }) => {
             assert_eq!((length, radius), (&6.0, &10.0));
             assert_eq!((out, r_out), (&6.0, &10.0));
         }
@@ -342,6 +361,7 @@ fn rt_align_curb_returns_round_trip() {
 ///     drawing origin).
 #[test]
 fn rt_align_curb_return_quadrant_profiles_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     let mut doc = drawing();
     // The crossing roads (perpendicular, so the curb return's arc is the
@@ -357,7 +377,7 @@ fn rt_align_curb_return_quadrant_profiles_round_trip() {
         add_offset_profile(doc, p, off, format!("OP{tag}").as_str(), slope, None).unwrap()
     };
     let wide_l = lane(&mut doc, a, pa, -10.0, "-SS-L10");
-    let wide_r = lane(&mut doc, a, pa, 10.0, "-SS-R10");
+    lane(&mut doc, a, pa, 10.0, "-SS-R10");
     let wide_d = lane(&mut doc, a, pa, 3.5, "-SS-R3.5");
     let thru_l = lane(&mut doc, b, pb, -3.0, "-FS-L3");
     let thru_r = lane(&mut doc, b, pb, 3.0, "-FS-R3");
@@ -460,7 +480,7 @@ fn rt_align_curb_return_quadrant_profiles_round_trip() {
 fn profile_by_name(doc: &CadDocument, name: &str) -> Handle {
     for e in doc.entities() {
         if let EntityType::Extended(x) = e {
-            if let ExtendedEntityData::Arch(a) = &x.data {
+            if let ExtendedEntityData::Civil(a) = &x.data {
                 if a.dxf_name == "AECC_PROFILE" && a.profile_name().as_deref() == Some(name) {
                     return x.common.handle;
                 }
@@ -475,6 +495,7 @@ fn profile_by_name(doc: &CadDocument, name: &str) -> Handle {
 ///    parabola.
 #[test]
 fn rt_align_layout_profiles_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     let mut doc = drawing();
     let al = add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(300.0, 0.0)], None).unwrap();
@@ -552,6 +573,7 @@ fn rt_align_layout_profiles_round_trip() {
 ///    floating parabolas, floating and free tangents.
 #[test]
 fn rt_align_profile_entities_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     let mut doc = drawing();
     let al = add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(200.0, 0.0)], None).unwrap();
@@ -604,6 +626,7 @@ fn rt_align_profile_entities_round_trip() {
 ///    tests/civil_write_surface_profile_chains.rs).
 #[test]
 fn rt_align_surface_profile_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     let mut doc = drawing();
     let al = add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
@@ -632,6 +655,7 @@ fn rt_align_surface_profile_round_trip() {
 ///    offset alignment's elements change.
 #[test]
 fn rt_align_offset_profile_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     let mut doc = drawing();
     let al = add_alignment_with_curves(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0), v(200.0, 50.0)], &[VertexCurve::Arc(80.0)], None).unwrap();
@@ -679,6 +703,7 @@ fn rt_align_offset_profile_round_trip() {
 /// "Right (1)" (execute_civil_code `Alignment.Name`, 2026-11-23).
 #[test]
 fn an_app_written_alignments_name_is_not_its_created_by_name() {
+    surface_engine();
     // The application's tutorial drawing, from `ACADRUST_CIVIL_TUTORIALS_DIR`.
     let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
     let path = std::path::Path::new(&dir).join("Sections-Project-Objects.dwg");
@@ -690,7 +715,7 @@ fn an_app_written_alignments_name_is_not_its_created_by_name() {
         .entities()
         .filter_map(|e| match e {
             EntityType::Extended(x) => match &x.data {
-                ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_ALIGNMENT" => a.alignment_name(),
+                ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_ALIGNMENT" => a.alignment_name(),
                 _ => None,
             },
             _ => None,
@@ -707,6 +732,7 @@ fn an_app_written_alignments_name_is_not_its_created_by_name() {
 /// `real_superelevation` in `alignment.rs`).
 #[test]
 fn the_parameterless_offsets_decode_and_the_real_form_stays_refused() {
+    surface_engine();
     let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
     let path = std::path::Path::new(&dir).join("Sections-Project-Objects.dwg");
     if !path.exists() {
@@ -717,7 +743,7 @@ fn the_parameterless_offsets_decode_and_the_real_form_stays_refused() {
         .entities()
         .filter_map(|e| match e {
             EntityType::Extended(x) => match &x.data {
-                ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_ALIGNMENT" => {
+                ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_ALIGNMENT" => {
                     a.alignment_name().map(|n| (n, a.alignment_type()))
                 }
                 _ => None,
@@ -742,6 +768,7 @@ fn the_parameterless_offsets_decode_and_the_real_form_stays_refused() {
 ///     one ramp joining the two regions' offsets.
 #[test]
 fn rt_align_transitions_over_arcs_round_trip() {
+    surface_engine();
     let v = Vector2::new;
     // A parent with two 90-degree fillet arcs of radius 50: the solved
     // spans run line 0..50, arc 50..128.5398, line ..150, arc ..228.5398,
@@ -752,7 +779,7 @@ fn rt_align_transitions_over_arcs_round_trip() {
     let back = roundtrip(&doc, "transitions_over_arcs_parent");
     let spans = match back.get_entity(p) {
         Some(EntityType::Extended(x)) => match &x.data {
-            ExtendedEntityData::Arch(a) => a.alignment_pieces_with_curvature(),
+            ExtendedEntityData::Civil(a) => a.alignment_pieces_with_curvature(),
             _ => panic!("not an arch entity"),
         },
         _ => panic!("parent missing"),
@@ -782,7 +809,7 @@ fn rt_align_transitions_over_arcs_round_trip() {
     let back = roundtrip(&doc, "transitions_over_arcs_shared");
     let (o, elements) = match back.get_entity(off) {
         Some(EntityType::Extended(x)) => match &x.data {
-            ExtendedEntityData::Arch(a) => (a.alignment_offset_parameters().expect("decodes"), a.alignment_elements().unwrap()),
+            ExtendedEntityData::Civil(a) => (a.alignment_offset_parameters().expect("decodes"), a.alignment_elements().unwrap()),
             _ => panic!("not an arch entity"),
         },
         _ => panic!("offset missing"),
@@ -811,7 +838,7 @@ fn rt_align_transitions_over_arcs_round_trip() {
     let crossing = &piece(o.transitions[1].element).kind;
     let AlignmentElementKind::Points { points } = crossing else { panic!() };
     let (first, last) = (points[0], points[points.len() - 1]);
-    let region_piece = |region: &acadrust::classes::civil::OffsetRegion, first_point: bool| {
+    let region_piece = |region: &acadrust::classes::aec::civil::OffsetRegion, first_point: bool| {
         let id = if first_point { region.first_element } else { region.last_element };
         match &piece(id).kind {
             AlignmentElementKind::FixedLine { start, end } => if first_point { *start } else { *end },
@@ -843,6 +870,7 @@ fn station_chain(elements: &[AlignmentElement]) -> Vec<AlignmentElementKind> {
 ///    replace the segment between their end vertices, which gets no line.
 #[test]
 fn rt_align_spanning_arcs_round_trip() {
+    surface_engine();
     use AlignmentElementKind::{FixedArc, FixedLine, FreeArc};
     let v = Vector2::new;
     let mut doc = drawing();
@@ -923,6 +951,7 @@ fn rt_align_spanning_arcs_round_trip() {
 /// ending stations, come back bit-exact.
 #[test]
 fn rt_align_the_oracle_fixed_arcs_rebuild_station_exact() {
+    surface_engine();
     let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
     let path = std::path::Path::new(&dir).join("Sections-Project-Objects.dwg");
     if !path.exists() {
@@ -933,7 +962,7 @@ fn rt_align_the_oracle_fixed_arcs_rebuild_station_exact() {
         .entities()
         .filter_map(|e| match e {
             EntityType::Extended(x) => match &x.data {
-                ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_ALIGNMENT" => Some(a.clone()),
+                ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_ALIGNMENT" => Some(a.clone()),
                 _ => None,
             },
             _ => None,
@@ -948,7 +977,7 @@ fn rt_align_the_oracle_fixed_arcs_rebuild_station_exact() {
         // vertices are the written lines' ends; the one curve spans the
         // segment between them (a free arc fitted between two lines that
         // do not share a vertex, or a fixed arc through its three points).
-        let lines: Vec<(acadrust::types::Vector2, acadrust::types::Vector2)> = elements
+        let lines: Vec<(Vector2, Vector2)> = elements
             .iter()
             .filter_map(|e| match &e.kind {
                 AlignmentElementKind::FixedLine { start, end } => Some((*start, *end)),
@@ -985,7 +1014,7 @@ fn rt_align_the_oracle_fixed_arcs_rebuild_station_exact() {
                 assert_eq!(rp.y.to_bits(), op.y.to_bits(), "polyline y bit-exact");
             }
         }
-        let length = |run: &[Vec<acadrust::types::Vector2>]| -> f64 { run[0].windows(2).map(|w| w[0].distance(&w[1])).sum() };
+        let length = |run: &[Vec<Vector2>]| -> f64 { run[0].windows(2).map(|w| w[0].distance(&w[1])).sum() };
         assert_eq!(length(&run).to_bits(), length(oracle_run).to_bits(), "ending station bit-exact");
     }
 }
@@ -1008,6 +1037,7 @@ fn rt_align_the_oracle_fixed_arcs_rebuild_station_exact() {
 ///     ..1685.3610314359485..1760.3610314359485..1995.7103622345194.
 #[test]
 fn rt_align_the_best_fit_tail_rebuilds_live_station_exact() {
+    surface_engine();
     let v = Vector2::new;
     // Align-4.dwg's decoded record (the #683 fixtures pin the same values
     // bit-exact): three stored lines, a free arc, a spiral-curve-spiral,
@@ -1139,6 +1169,7 @@ fn rt_align_the_best_fit_tail_rebuilds_live_station_exact() {
 ///     path a gap, so it is refused.
 #[test]
 fn rt_align_the_best_fit_replay_refuses_the_unclosable_and_out_of_bounds_forms() {
+    surface_engine();
     let v = Vector2::new;
     let regression = |radius: f64| BestFitRegression {
         radius,

@@ -91,6 +91,59 @@ fn common(c: &EntityCommon, u: &mut HandleUsage) -> Result<()> {
     u.optional(c.plotstyle_handle);
     xdata(&c.extended_data, u)
 }
+fn mtext(v: &MText, u: &mut HandleUsage) -> Result<()> {
+    let MText {
+        common: _,
+        value: _,
+        insertion_point: _,
+        height: _,
+        rectangle_width: _,
+        rectangle_height: _,
+        rotation: _,
+        dwg_x_direction: _,
+        style: _,
+        attachment_point: _,
+        drawing_direction: _,
+        line_spacing_factor: _,
+        line_spacing_style: _,
+        normal: _,
+        background_fill_flags: _,
+        background_scale: _,
+        background_color: _,
+        background_transparency: _,
+        frame_fill_properties: _,
+        is_annotative: _,
+        column_data: _,
+        extents_width: _,
+        extents_height: _,
+    } = v;
+    u.text(&v.value, "MText.value")?;
+    Ok(())
+}
+
+// Embedded MTEXT has no independent document record. Protect any numeric
+// identity it carries and inspect its common/text fields like ordinary MTEXT.
+fn multiline_attribute(
+    embedded: Option<&MText>,
+    is_multiline: bool,
+    flag: MTextFlag,
+    u: &mut HandleUsage,
+    path: &str,
+) -> Result<()> {
+    if embedded.is_none() && !is_multiline && flag == MTextFlag::SingleLine {
+        return Ok(());
+    }
+    let Some(text) = embedded.filter(|_| is_multiline && flag != MTextFlag::SingleLine) else {
+        return Err(u.unsupported(path));
+    };
+    let parent = u.prefix.clone();
+    u.prefix = format!("{parent}{path}.embedded_mtext.");
+    u.protect(text.common.handle);
+    let result = common(&text.common, u).and_then(|_| mtext(text, u));
+    u.prefix = parent;
+    result
+}
+
 fn attribute(v: &AttributeEntity, u: &mut HandleUsage, inline: bool) -> Result<()> {
     let AttributeEntity {
         common: _,
@@ -123,8 +176,15 @@ fn attribute(v: &AttributeEntity, u: &mut HandleUsage, inline: bool) -> Result<(
         u.primary(v.common.handle, "common.handle")?;
     }
     common(&v.common, u)?;
-    if v.embedded_mtext.is_some() || v.is_multiline || v.mtext_flag != MTextFlag::SingleLine {
-        return Err(u.unsupported("attribute.multiline"));
+    multiline_attribute(
+        v.embedded_mtext.as_deref(),
+        v.is_multiline,
+        v.mtext_flag,
+        u,
+        "attribute.multiline",
+    )?;
+    if let Some(value) = &v.single_line_value {
+        u.text(value, "attribute.single_line_value")?;
     }
     u.protect(v.attdef_handle);
     u.text(&v.value, "attribute.value")
@@ -359,6 +419,7 @@ pub(super) fn visit(e: &EntityType, u: &mut HandleUsage) -> Result<()> {
                 normal: _,
                 vertices: _,
                 seqend_handle: _,
+                seqend_line_weight: _,
             } = v;
             for (index, p) in v.vertices.iter().enumerate() {
                 if !p.handle.is_null() {
@@ -385,7 +446,11 @@ pub(super) fn visit(e: &EntityType, u: &mut HandleUsage) -> Result<()> {
                 elevation: _,
                 normal: _,
                 vertices: _,
+                seqend_handle: _,
             } = v;
+            if let Some(h) = v.seqend_handle.filter(|h| !h.is_null()) {
+                u.primary(h, "polyline3d.seqend_handle")?;
+            }
             for (index, p) in v.vertices.iter().enumerate() {
                 let Vertex3DPolyline {
                     handle: _,
@@ -430,32 +495,7 @@ pub(super) fn visit(e: &EntityType, u: &mut HandleUsage) -> Result<()> {
             u.text(&v.value, "Text.value")?;
         }
         EntityType::MText(v) => {
-            let MText {
-                common: _,
-                value: _,
-                insertion_point: _,
-                height: _,
-                rectangle_width: _,
-                rectangle_height: _,
-                rotation: _,
-                dwg_x_direction: _,
-                style: _,
-                attachment_point: _,
-                drawing_direction: _,
-                line_spacing_factor: _,
-                line_spacing_style: _,
-                normal: _,
-                background_fill_flags: _,
-                background_scale: _,
-                background_color: _,
-                background_transparency: _,
-                frame_fill_properties: _,
-                is_annotative: _,
-                column_data: _,
-                extents_width: _,
-                extents_height: _,
-            } = v.as_ref();
-            u.text(&v.value, "MText.value")?;
+            mtext(v, u)?;
         }
         EntityType::Dimension(v) => {
             dimension(v, u)?;
@@ -612,9 +652,15 @@ pub(super) fn visit(e: &EntityType, u: &mut HandleUsage) -> Result<()> {
                 single_line_value: _,
                 lock_position: _,
             } = v;
-            if v.embedded_mtext.is_some() || v.is_multiline || v.mtext_flag != MTextFlag::SingleLine
-            {
-                return Err(u.unsupported("attdef.multiline"));
+            multiline_attribute(
+                v.embedded_mtext.as_deref(),
+                v.is_multiline,
+                v.mtext_flag,
+                u,
+                "attdef.multiline",
+            )?;
+            if let Some(value) = &v.single_line_value {
+                u.text(value, "attdef.single_line_value")?;
             }
             u.text(&v.default_value, "attdef.default_value")?;
         }
@@ -832,6 +878,7 @@ const _: fn(&Vertex2D) = |v| {
         curve_tangent: _,
         id: _,
         handle: _,
+        line_weight: _,
     } = v;
 };
 const _: fn(&Vertex3D) = |v| {
@@ -883,7 +930,10 @@ const _: fn(&ViewportStatusFlags) = |v| {
 };
 
 #[cfg(test)]
-#[expect(clippy::field_reassign_with_default, reason = "each case mutates one field of a default value on its own")]
+#[expect(
+    clippy::field_reassign_with_default,
+    reason = "each case mutates one field of a default value on its own"
+)]
 mod slot_tests {
     use super::*;
     #[test]
@@ -1015,7 +1065,7 @@ mod refusal_tests {
             EntityType::Region(Region::default()),
             EntityType::Body(Body::default()),
             EntityType::Surface(Box::new(Surface::new(SurfaceKind::Generic))),
-            EntityType::Table(Box::new(crate::entities::Table::new(
+            EntityType::Table(Box::new(Table::new(
                 crate::types::Vector3::ZERO,
                 1,
                 1,
@@ -1026,7 +1076,7 @@ mod refusal_tests {
             EntityType::Shape(Shape::default()),
             EntityType::Underlay(Underlay::default()),
             EntityType::Ole2Frame(Box::default()),
-            EntityType::PolygonMesh(crate::entities::polygon_mesh::PolygonMesh::default()),
+            EntityType::PolygonMesh(polygon_mesh::PolygonMesh::default()),
             EntityType::Light(Box::default()),
             EntityType::SectionSymbol(SectionSymbol::default()),
             EntityType::ViewBorder(ViewBorder::default()),
@@ -1052,7 +1102,10 @@ mod refusal_tests {
 }
 
 #[cfg(test)]
-#[expect(clippy::field_reassign_with_default, reason = "each case mutates one field of a default value on its own")]
+#[expect(
+    clippy::field_reassign_with_default,
+    reason = "each case mutates one field of a default value on its own"
+)]
 mod positive_tests {
     use super::*;
     #[test]
@@ -1156,7 +1209,10 @@ mod positive_tests {
 }
 
 #[cfg(test)]
-#[expect(clippy::field_reassign_with_default, reason = "each case mutates one field of a default value on its own")]
+#[expect(
+    clippy::field_reassign_with_default,
+    reason = "each case mutates one field of a default value on its own"
+)]
 mod remaining_slot_tests {
     use super::*;
     #[test]

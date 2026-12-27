@@ -390,13 +390,15 @@ impl DxfReader {
         renumber_proxy_classes(&mut document, &file_classes);
         add_referenced_missing_layers(&mut document);
         document.resolve_references();
+        resolve_table_xrefs(&mut document);
         // Must follow `resolve_references`: handle-less legacy table records
         // (R12 STYLE entries) only receive their handles there, so running this
         // earlier would resolve every reference to a null handle.
         rewire_stale_text_style_references(&mut document);
+        drop_leader_hook_vertices(&mut document);
         rewire_dangling_layout_block_records(&mut document);
         if document.version < crate::types::DxfVersion::AC1032 {
-            super::multiline_attributes::merge(&mut document);
+            super::multiline_attributes::merge(&mut document, false);
         }
         document.ensure_model_layout();
         if document.version == crate::types::DxfVersion::AC1009 {
@@ -431,6 +433,36 @@ impl DxfReader {
         // subentities already reference them; rebuild the ids so the
         // references survive a re-encode to R2010+ formats.
         document.restore_constraint_vertex_ids();
+        // An annotative object saved down to an older format is stored as
+        // one copy per scale; rebuild it as AutoCAD does on open.
+        crate::io::recompose_annotative_objects(&mut document, &[]);
+        // Remember group 71 independently of the per-path source counts.
+        // A later edit must not turn a newly emptied list into a source fact.
+        document.source_hatch_links = document
+            .entities()
+            .filter_map(|entity| {
+                let EntityType::Hatch(hatch) = entity else {
+                    return None;
+                };
+                if hatch.is_mpolygon
+                    || !hatch.is_associative
+                    || hatch.paths.is_empty()
+                    || hatch.paths.iter().any(|p| !p.boundary_handles.is_empty())
+                {
+                    return None;
+                }
+                Some((
+                    hatch.common.handle,
+                    crate::document::SourceHatchLinks {
+                        paths: vec![Vec::new(); hatch.paths.len()],
+                        missing: Default::default(),
+                    },
+                ))
+            })
+            .collect();
+        // An R14 hatch is an INSERT of a block with its definition in the
+        // INSERT's XDATA; AutoCAD opens it as a HATCH.
+        crate::io::convert_r14_hatches(&mut document);
 
         source_records = source_records.saturating_add(skipped_source_records);
         crate::objects::restore_table_entity_roundtrip(&mut document, &mut diagnostics);
@@ -723,6 +755,42 @@ impl DxfReader {
             }
         }
         Ok(())
+    }
+}
+
+/// DXF stores a dependency flag and a qualified name, but no block pointer.
+/// Look up the host's alias after reading BLOCKS and repairing handles.
+fn resolve_table_xrefs(document: &mut CadDocument) {
+    let blocks = &document.block_records;
+    let resolve = |name: &str| {
+        // For a nested reference the complete prefix must name a block.
+        let Some((prefix, suffix)) = name.rsplit_once('|') else {
+            return Handle::NULL;
+        };
+        if prefix.is_empty() || suffix.is_empty() {
+            return Handle::NULL;
+        }
+        blocks
+            .get(prefix)
+            .filter(|b| b.flags.is_xref || b.flags.is_xref_overlay)
+            .map_or(Handle::NULL, |b| b.handle)
+    };
+
+    for layer in document
+        .layers
+        .iter_mut()
+        .filter(|l| l.flags.xref_dependent)
+    {
+        layer.xref_block_record_handle = resolve(&layer.name);
+    }
+    for line in document.line_types.iter_mut().filter(|l| l.xref_dependent) {
+        line.xref_block_record_handle = resolve(&line.name);
+    }
+    for style in document.text_styles.iter_mut().filter(|s| s.xref_dependent) {
+        style.xref_block_record_handle = resolve(&style.name);
+    }
+    for app in document.app_ids.iter_mut().filter(|app| app.xref_dependent) {
+        app.xref_block_record_handle = resolve(&app.name);
     }
 }
 
@@ -1034,6 +1102,73 @@ fn add_referenced_missing_layers(document: &mut CadDocument) {
     }
     for name in missing {
         document.layers.add_missing(crate::tables::Layer::new(name));
+    }
+}
+
+/// Takes the point a hook line starts at out of the vertices of the hooked
+/// leaders of a DXF drawing.
+///
+/// AutoCAD writes a LEADER with a hook (group 75 is 1) with that point as
+/// one more vertex before the last. DWG has no such vertex and the model
+/// follows DWG ([`Leader::vertices`](crate::entities::Leader)). The vertex
+/// before the last is taken for that point when the last two vertices lie
+/// along the horizontal direction and are one arrow apart: DIMASZ times
+/// DIMSCALE of the leader's dimension style with its `DSTYLE` overrides,
+/// which is how long AutoCAD draws a hook. A file of another writer that
+/// sets the flag and lists the leader's own vertices only keeps them, unless
+/// its last segment happens to be exactly that long and that way.
+///
+/// Runs after the whole file is read: the styles need not come before the
+/// entities.
+fn drop_leader_hook_vertices(document: &mut CadDocument) {
+    use crate::entities::leader::LeaderPathType;
+    let mut hooked: Vec<(Handle, f64)> = Vec::new();
+    for entity in document.entities() {
+        let EntityType::Leader(leader) = entity else {
+            continue;
+        };
+        if !leader.hookline_enabled
+            || leader.path_type != LeaderPathType::StraightLine
+            || leader.vertices.len() < 3
+        {
+            continue;
+        }
+        let Some(style) = document.dim_styles.get(&leader.dimension_style) else {
+            continue;
+        };
+        let overridden = style.with_overrides(&leader.common.extended_data);
+        let style = overridden.as_ref().unwrap_or(style);
+        // DIMSCALE 0 scales by the layout: no factor is known here.
+        let scale = if style.dimscale.is_finite() && style.dimscale != 0.0 {
+            style.dimscale.abs()
+        } else {
+            1.0
+        };
+        hooked.push((leader.common.handle, (style.dimasz * scale).abs()));
+    }
+    if hooked.is_empty() {
+        return;
+    }
+    let sizes: HashMap<Handle, f64> = hooked.into_iter().collect();
+    for entity in document.entities_mut_keep_raw() {
+        let EntityType::Leader(leader) = entity else {
+            continue;
+        };
+        let Some(&arrow) = sizes.get(&leader.common.handle) else {
+            continue;
+        };
+        let count = leader.vertices.len();
+        if count < 3 || !(arrow.is_finite() && arrow > 1e-12) {
+            continue;
+        }
+        let hook = leader.vertices[count - 1] - leader.vertices[count - 2];
+        let along = leader.horizontal_direction;
+        let (length, axis) = (hook.length(), along.length());
+        // What a coordinate loses as text, and no more.
+        let one_arrow = (length - arrow).abs() <= 1e-6 * arrow;
+        if one_arrow && axis > 1e-12 && hook.cross(&along).length() <= 1e-6 * length * axis {
+            leader.vertices.remove(count - 2);
+        }
     }
 }
 

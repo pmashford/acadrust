@@ -58,13 +58,11 @@ fn heavy(bulge: f64, width: f64) -> EntityType {
     EntityType::Polyline2D(poly)
 }
 
-fn scene(entity: EntityType, fill_mode: bool, as_bricscad: bool) -> Scene {
+fn scene(entity: EntityType, fill_mode: bool) -> Scene {
     let mut doc = document();
     doc.header.fill_mode = fill_mode;
     doc.add_entity(entity).unwrap();
-    let mut options = CompileOptions::default();
-    options.as_bricscad = as_bricscad;
-    compile(&doc, &options)
+    compile(&doc, &CompileOptions::default())
 }
 
 /// The strokes of the linetype's text: its boxes, not the dashes.
@@ -101,80 +99,68 @@ fn covered(scene: &Scene, point: Vector3) -> bool {
 
 #[test]
 fn a_constant_width_keeps_the_text() {
-    for bricscad in [false, true] {
-        assert_same_marks(
-            &scene(lw(0.0, 0.8, &[]), true, bricscad),
-            &scene(lw(0.0, 0.0, &[]), true, bricscad),
-        );
-    }
+    assert_same_marks(
+        &scene(lw(0.0, 0.8, &[]), true),
+        &scene(lw(0.0, 0.0, &[]), true),
+    );
 }
 
 #[test]
 fn vertex_widths_keep_the_text() {
-    for bricscad in [false, true] {
-        let thin = scene(lw(0.0, 0.0, &[]), true, bricscad);
-        let even = [(0.8, 0.8); 3];
-        assert_same_marks(&scene(lw(0.0, 0.0, &even), true, bricscad), &thin);
-        let tapered = [(0.8, 1.5), (1.5, 0.4), (0.4, 0.4)];
-        assert_same_marks(&scene(lw(0.0, 0.0, &tapered), true, bricscad), &thin);
-    }
+    let thin = scene(lw(0.0, 0.0, &[]), true);
+    let even = [(0.8, 0.8); 3];
+    assert_same_marks(&scene(lw(0.0, 0.0, &even), true), &thin);
+    let tapered = [(0.8, 1.5), (1.5, 0.4), (0.4, 0.4)];
+    assert_same_marks(&scene(lw(0.0, 0.0, &tapered), true), &thin);
 }
 
 #[test]
 fn a_bulge_keeps_the_text() {
-    for bricscad in [false, true] {
-        assert_same_marks(
-            &scene(lw(0.4, 0.8, &[]), true, bricscad),
-            &scene(lw(0.4, 0.0, &[]), true, bricscad),
-        );
-    }
+    assert_same_marks(
+        &scene(lw(0.4, 0.8, &[]), true),
+        &scene(lw(0.4, 0.0, &[]), true),
+    );
 }
 
 #[test]
 fn a_heavy_polyline_keeps_the_text() {
-    for bricscad in [false, true] {
-        for bulge in [0.0, 0.4] {
-            assert_same_marks(
-                &scene(heavy(bulge, 0.8), true, bricscad),
-                &scene(heavy(bulge, 0.0), true, bricscad),
-            );
-        }
+    for bulge in [0.0, 0.4] {
+        assert_same_marks(
+            &scene(heavy(bulge, 0.8), true),
+            &scene(heavy(bulge, 0.0), true),
+        );
     }
 }
 
 #[test]
 fn fill_mode_off_draws_the_text_once() {
-    for bricscad in [false, true] {
-        let thin = scene(lw(0.0, 0.0, &[]), false, bricscad);
-        assert_same_marks(&scene(lw(0.0, 0.8, &[]), false, bricscad), &thin);
-        assert_same_marks(&scene(heavy(0.0, 0.8), false, bricscad), &scene(heavy(0.0, 0.0), false, bricscad));
-    }
+    let thin = scene(lw(0.0, 0.0, &[]), false);
+    assert_same_marks(&scene(lw(0.0, 0.8, &[]), false), &thin);
+    assert_same_marks(&scene(heavy(0.0, 0.8), false), &scene(heavy(0.0, 0.0), false));
 }
 
 #[test]
 fn the_band_is_cut_where_the_thin_polyline_has_gaps() {
-    for bricscad in [false, true] {
-        for (wide, thin) in [
-            (lw(0.0, 0.8, &[]), lw(0.0, 0.0, &[])),
-            (heavy(0.0, 0.8), heavy(0.0, 0.0)),
-        ] {
-            let wide = scene(wide, true, bricscad);
-            let thin = scene(thin, true, bricscad);
-            let dashes: Vec<_> = thin
-                .strokes
-                .iter()
-                .filter(|stroke| stroke.points.len() == 2)
-                .map(|stroke| (stroke.points[0], stroke.points[1]))
-                .collect();
-            assert!(dashes.len() >= 5);
-            for &(start, end) in &dashes {
-                assert!(covered(&wide, (start + end) * 0.5), "a dash at {start:?}");
-            }
-            for pair in dashes.windows(2) {
-                let (end, next) = (pair[0].1, pair[1].0);
-                if (next - end).length() > 1.0 {
-                    assert!(!covered(&wide, (end + next) * 0.5), "a gap at {end:?}");
-                }
+    for (wide, thin) in [
+        (lw(0.0, 0.8, &[]), lw(0.0, 0.0, &[])),
+        (heavy(0.0, 0.8), heavy(0.0, 0.0)),
+    ] {
+        let wide = scene(wide, true);
+        let thin = scene(thin, true);
+        let dashes: Vec<_> = thin
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.points.len() == 2)
+            .map(|stroke| (stroke.points[0], stroke.points[1]))
+            .collect();
+        assert!(dashes.len() >= 5);
+        for &(start, end) in &dashes {
+            assert!(covered(&wide, (start + end) * 0.5), "a dash at {start:?}");
+        }
+        for pair in dashes.windows(2) {
+            let (end, next) = (pair[0].1, pair[1].0);
+            if (next - end).length() > 1.0 {
+                assert!(!covered(&wide, (end + next) * 0.5), "a gap at {end:?}");
             }
         }
     }
@@ -184,20 +170,45 @@ fn the_band_is_cut_where_the_thin_polyline_has_gaps() {
 /// its fills before its strokes, so the text is not under the band.
 #[test]
 fn the_text_is_not_ranked_before_the_band() {
-    for bricscad in [false, true] {
-        let wide = scene(lw(0.0, 0.8, &[]), true, bricscad);
-        let band = wide.fills.iter().map(|fill| fill.order).max().unwrap();
-        assert!(!wide.strokes.is_empty());
-        assert!(wide.strokes.iter().all(|stroke| stroke.order >= band));
-    }
+    let wide = scene(lw(0.0, 0.8, &[]), true);
+    let band = wide.fills.iter().map(|fill| fill.order).max().unwrap();
+    assert!(!wide.strokes.is_empty());
+    assert!(wide.strokes.iter().all(|stroke| stroke.order >= band));
 }
 
 /// An arrow drawn as a polyline: its first segment has no width.
 #[test]
 fn a_first_segment_without_width_does_not_lose_the_rest() {
-    for bricscad in [false, true] {
-        let arrow = [(0.0, 0.0), (2.0, 0.0), (0.0, 0.0)];
-        let wide = scene(lw(0.0, 0.0, &arrow), true, bricscad);
-        assert!(covered(&wide, Vector3::new(47.0, 16.0, 0.0)));
+    let arrow = [(0.0, 0.0), (2.0, 0.0), (0.0, 0.0)];
+    let wide = scene(lw(0.0, 0.0, &arrow), true);
+    assert!(covered(&wide, Vector3::new(47.0, 16.0, 0.0)));
+}
+
+/// An arrow drawn from its head: each dash is as wide as the polyline is at
+/// its own place, not as wide as at the start.
+#[test]
+fn a_dash_takes_the_width_at_its_place() {
+    let arrow = [(2.0, 0.0), (0.0, 0.0), (0.0, 0.0)];
+    let wide = scene(lw(0.0, 0.0, &arrow), true);
+    assert!(covered(&wide, Vector3::new(1.0, 0.8, 0.0)), "the head");
+    assert!(covered(&wide, Vector3::new(23.0, 0.3, 0.0)), "a later dash");
+    assert!(!covered(&wide, Vector3::new(23.0, 0.8, 0.0)), "too wide");
+    assert!(!covered(&wide, Vector3::new(47.5, 6.0, 0.0)), "no width");
+    assert!(!covered(&wide, Vector3::new(8.0, 0.3, 0.0)), "a gap");
+}
+
+/// The width goes on tapering inside one dash.
+#[test]
+fn a_heavy_polyline_tapers_along_a_dash() {
+    let mut poly = Polyline2D::new();
+    for &(x, y) in &POINTS {
+        poly.add_vertex(Vertex2D::new(Vector3::new(x, y, 0.0)));
     }
+    poly.vertices[0].start_width = 1.0;
+    poly.vertices[0].end_width = 5.7;
+    poly.common.linetype = "MAIN".to_string();
+    let wide = scene(EntityType::Polyline2D(poly), true);
+    // Both on the dash from 40 to 46, 5.1 and 5.5 wide there.
+    assert!(covered(&wide, Vector3::new(45.0, 2.65, 0.0)));
+    assert!(!covered(&wide, Vector3::new(41.0, 2.65, 0.0)));
 }

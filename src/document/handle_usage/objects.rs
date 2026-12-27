@@ -124,7 +124,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
                 } => {}
             }
         }
-        ObjectContextKind::HatchScale(h) => super::entities::hatch_context(h, u),
+        ObjectContextKind::HatchScale(h) => entities::hatch_context(h, u),
         ObjectContextKind::HatchView(h) => {
             let HatchViewContext {
                 hatch: _,
@@ -134,7 +134,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
                 evaluate_hatch: _,
             } = h;
             u.protect(h.view);
-            super::entities::hatch_context(&h.hatch, u);
+            entities::hatch_context(&h.hatch, u);
         }
         ObjectContextKind::Opaque
         | ObjectContextKind::MLeader(_)
@@ -144,7 +144,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
     }
     Ok(())
 }
-fn xrecord(v: &XRecord, u: &mut HandleUsage) -> Result<()> {
+pub(super) fn xrecord(v: &XRecord, u: &mut HandleUsage) -> Result<()> {
     if !v.entries_complete {
         return Err(u.unsupported("xrecord.entries_complete"));
     }
@@ -488,6 +488,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                     data_type: _,
                     unit_type: _,
                     format_string: _,
+                    rotation: _,
                     left_border: _,
                     right_border: _,
                     top_border: _,
@@ -704,6 +705,15 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                 AssociativeData::AsmBodyActionParam(_) => {
                     return Err(u.unsupported("associative.AsmBodyActionParam"))
                 }
+                AssociativeData::TrimmingPathActionParam(_) => {
+                    return Err(u.unsupported("associative.TrimmingPathActionParam"))
+                }
+                AssociativeData::TrimmingBodyActionParam(_) => {
+                    return Err(u.unsupported("associative.TrimmingBodyActionParam"))
+                }
+                AssociativeData::ImpliedSurfaceActionBody(_) => {
+                    return Err(u.unsupported("associative.ImpliedSurfaceActionBody"))
+                }
                 AssociativeData::ArrayParameters(_) => {
                     return Err(u.unsupported("associative.ArrayParameters"))
                 }
@@ -762,7 +772,22 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
         ObjectType::RegisteredClass(_) => return Err(u.unsupported("object.RegisteredClass")),
         ObjectType::DgnLineStyle(_) => return Err(u.unsupported("object.DgnLineStyle")),
         ObjectType::ProxyObject(_) => return Err(u.unsupported("object.ProxyObject")),
+        #[cfg(feature = "aec")]
+        ObjectType::Aec(_) => return Err(u.unsupported("object.Aec")),
+        #[cfg(feature = "arch")]
         ObjectType::Arch(_) => return Err(u.unsupported("object.Arch")),
+        #[cfg(feature = "mep")]
+        ObjectType::Mep(_) => return Err(u.unsupported("object.Mep")),
+        #[cfg(feature = "civil")]
+        ObjectType::Civil(_) => return Err(u.unsupported("object.Civil")),
+        #[cfg(feature = "mechanical")]
+        ObjectType::Mechanical(_) => return Err(u.unsupported("object.Mechanical")),
+        #[cfg(feature = "plant")]
+        ObjectType::Plant(_) => return Err(u.unsupported("object.Plant")),
+        #[cfg(feature = "map")]
+        ObjectType::Map(_) => return Err(u.unsupported("object.Map")),
+        #[cfg(feature = "raster")]
+        ObjectType::Raster(_) => return Err(u.unsupported("object.Raster")),
         ObjectType::Unknown { .. } => return Err(u.unsupported("object.Unknown")),
     }
     Ok(())
@@ -831,6 +856,7 @@ const _: fn(&TableCellBorder) = |v| {
         color: _,
         is_invisible: _,
         double_line_spacing: _,
+        line_type: _,
     } = v;
 };
 
@@ -1239,7 +1265,7 @@ mod slot_tests {
                     90,
                     XRecordValue::Handle(Handle::new(HIGH)),
                 )),
-                _ => unreachable!(),
+                _ => panic!("no case {case}"),
             }
             let mut u = HandleUsage::new();
             assert!(visit(v.handle, &ObjectType::XRecord(v), &mut u).is_err());
@@ -1362,7 +1388,14 @@ mod refusal_tests {
                 },
             }),
             ObjectType::ProxyObject(Box::new(ProxyObject::default())),
-            ObjectType::Arch(crate::classes::arch::ArchObject::new(
+            #[cfg(feature = "aec")]
+            ObjectType::Aec(crate::classes::ToolsetObject::new(
+                "PROBE",
+                Handle::NULL,
+                Handle::NULL,
+            )),
+            #[cfg(feature = "arch")]
+            ObjectType::Arch(crate::classes::ToolsetObject::new(
                 "PROBE",
                 Handle::NULL,
                 Handle::NULL,

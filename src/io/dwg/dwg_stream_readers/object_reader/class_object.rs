@@ -15,21 +15,13 @@ fn count(value: i32, reader: &DwgMergedReader) -> usize {
 /// consuming a bit there shifted every following field) nor for
 /// RAPIDRTRENDERSETTINGS, which stores the flag after its own fields.
 ///
-/// Only plain RENDERSETTINGS stores its class version one higher from R2013
-/// on (the same objects that carry the flag); MENTALRAYRENDERSETTINGS and
-/// RAPIDRTRENDERSETTINGS keep the stored value in every version.
-fn read_render_settings(
-    reader: &mut DwgMergedReader,
-    rapid_rt: bool,
-    read_predefined_bit: bool,
-) -> RenderSettings {
+/// Every one of them keeps the stored class version in every file version:
+/// the reference application stores 2 for RENDERSETTINGS, MENTALRAYRENDERSETTINGS
+/// and RAPIDRTRENDERSETTINGS alike, from R2000 through R2018.
+fn read_render_settings(reader: &mut DwgMergedReader, read_predefined_bit: bool) -> RenderSettings {
     let stored_version = reader.read_bit_long();
     RenderSettings {
-        class_version: if !rapid_rt && read_predefined_bit {
-            stored_version - 1
-        } else {
-            stored_version
-        },
+        class_version: stored_version,
         name: reader.read_variable_text(),
         fog_enabled: reader.read_bit(),
         fog_background_enabled: reader.read_bit(),
@@ -482,6 +474,30 @@ pub fn read_class_object_data(
         // re-written object made ACAD reject the drawing (issue #80). Leave it
         // to the opaque path, which carries the record through verbatim.
         "SPATIAL_INDEX" => return None,
+        "VLO-VL" => {
+            let flags = reader.read_bit_long();
+            let length = reader.read_bit_long().max(0) as usize;
+            let mut values = Vec::new();
+            for _ in 0..count(reader.read_bit_long(), reader) {
+                values.push(match reader.read_byte() {
+                    1 => VisualLispValue::Object(Handle::from(reader.read_handle())),
+                    2 => VisualLispValue::Real(reader.read_bit_double()),
+                    // Another kind of value: the record stays as it is.
+                    _ => return None,
+                });
+            }
+            if length > reader.remaining_bytes() {
+                return None;
+            }
+            // 8-bit text in every version.
+            let bytes = reader.read_bytes(length);
+            let text = reader.decode_legacy_text(&bytes);
+            ClassObjectData::VisualLispData(VisualLispData {
+                flags,
+                values,
+                text,
+            })
+        }
         "LAYERFILTER" => {
             let mut names = Vec::new();
             for _ in 0..count(reader.read_bit_long(), reader) {
@@ -614,11 +630,10 @@ pub fn read_class_object_data(
         }),
         "RENDERSETTINGS" => ClassObjectData::RenderSettings(read_render_settings(
             reader,
-            false,
             version.r2013_plus(dxf_version),
         )),
         "MENTALRAYRENDERSETTINGS" => {
-            let base = read_render_settings(reader, false, false);
+            let base = read_render_settings(reader, false);
             ClassObjectData::MentalRayRenderSettings(Box::new(MentalRayRenderSettings {
                 base,
                 version: reader.read_bit_long(),
@@ -675,7 +690,7 @@ pub fn read_class_object_data(
             }))
         }
         "RAPIDRTRENDERSETTINGS" => {
-            let mut base = read_render_settings(reader, true, false);
+            let mut base = read_render_settings(reader, false);
             let rapid_version = reader.read_bit_long();
             let render_target = reader.read_bit_long();
             let render_level = reader.read_bit_long();

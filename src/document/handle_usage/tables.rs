@@ -273,6 +273,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         vport_control_handle: _,
         appid_control_handle: _,
         dimstyle_control_handle: _,
+        dimstyle_control_pointers: _,
         vpent_hdr_control_handle: _,
         current_vx_handle: _,
         named_objects_dict_handle: _,
@@ -303,6 +304,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         hyperlink_base: _,
         stylesheet: _,
         measurement: _,
+        template_description: _,
         proxy_graphics: _,
         tree_depth: _,
         multiline_style: _,
@@ -341,6 +343,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
     u.protect(h.vport_control_handle);
     u.protect(h.appid_control_handle);
     u.protect(h.dimstyle_control_handle);
+    u.refs(&h.dimstyle_control_pointers);
     u.protect(h.vpent_hdr_control_handle);
     u.protect(h.current_vx_handle);
     u.protect(h.named_objects_dict_handle);
@@ -648,7 +651,15 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
             handle: v.handle(),
         };
         u.primary(v.handle(), "app_ids.handle")?;
-        let AppId { handle: _, name: _ } = v;
+        let AppId {
+            handle: _,
+            name: _,
+            xref_dependent: _,
+            xref_resolved: _,
+            xref_reference: _,
+            xref_block_record_handle: _,
+        } = v;
+        u.protect(v.xref_block_record_handle);
     }
     u.location = AuditLocation::Document;
     d.views.reservation_fields();
@@ -886,8 +897,8 @@ const _: fn(&super::super::LegacyHeaderState) = |v| {
         user_unit_names: _,
     } = v;
 };
-const _: fn(&crate::tables::block_record::BlockFlags) = |v| {
-    let crate::tables::block_record::BlockFlags {
+const _: fn(&block_record::BlockFlags) = |v| {
+    let block_record::BlockFlags {
         anonymous: _,
         has_attributes: _,
         is_xref: _,
@@ -918,6 +929,16 @@ mod slot_tests {
     const HIGH: u64 = (1u64 << 53) + 17;
     #[test]
     fn all_table_reference_fields_protect_dangling_targets() {
+        {
+            let mut d = CadDocument::new();
+            let mut v = AppId::new("sentinel");
+            v.handle = Handle::new(700);
+            v.xref_block_record_handle = Handle::new(HIGH);
+            d.app_ids.add(v).unwrap();
+            let mut u = HandleUsage::new();
+            visit(&d, &mut u).unwrap();
+            assert_eq!(u.max, HIGH, "AppId.xref_block_record_handle");
+        }
         {
             let mut d = CadDocument::new();
             let mut v = Layer::new("sentinel");

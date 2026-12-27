@@ -35,7 +35,7 @@ fn fixture_with_references(
     let mut locators = [TableLocator::default(); 10];
     let mut bytes = Vec::new();
     for (i, (size, payload)) in
-        tables::encode_tables(tables, &std::collections::HashMap::new(), "ANSI_1252")
+        tables::encode_tables(tables, &HashMap::new(), "ANSI_1252")
             .unwrap()
             .into_iter()
             .enumerate()
@@ -122,7 +122,7 @@ fn handleless_text_matches_independent_imports() {
     let doc = read_document(&fixture(0, &tables, &entities, &[]), None, None).unwrap();
     let handles = doc
         .entities()
-        .filter(|e| matches!(e, crate::EntityType::Text(_)))
+        .filter(|e| matches!(e, EntityType::Text(_)))
         .map(|e| e.common().handle.value())
         .collect::<Vec<_>>();
     assert_eq!(handles, [0x7c, 0x7e, 0x7f, 0x81, 0x82, 0x84]);
@@ -196,7 +196,7 @@ fn legacy_font_substitution_shares_the_transient_identity() {
     let doc = reader.read().unwrap();
     assert_eq!(
         doc.entities()
-            .filter(|e| matches!(e, crate::EntityType::Text(_)))
+            .filter(|e| matches!(e, EntityType::Text(_)))
             .map(|e| e.common().handle.value())
             .collect::<Vec<_>>(),
         [0x7c, 0x7e, 0x80, 0x81]
@@ -558,7 +558,7 @@ fn adopt_only_splits_duplicated_block_table_names() {
             .collect(),
         ..SectionRecords::default()
     };
-    super::adopt_distinct_block_names(&mut rows, &blocks, 0);
+    adopt_distinct_block_names(&mut rows, &blocks, 0);
     assert_eq!(rows[0].string(2), "KEEP");
     assert_eq!(rows[1].string(2), "*D0");
     assert_eq!(rows[2].string(2), "*D");
@@ -614,7 +614,7 @@ fn duplicate_r11_dimension_block_names_keep_entity_identity() {
         record("BLOCK", &[(2, "*D1"), (70, "1")]),
     ];
     let refs = ensure_table_defaults(tables::entity_tables(&tables));
-    let encoded = entities::encode_entities(&blocks, &refs, 0, "ANSI_1252").unwrap();
+    let encoded = encode_entities(&blocks, &refs, 0, "ANSI_1252").unwrap();
     let mut offsets = Vec::new();
     let mut position = 0;
     while position < encoded.len() {
@@ -652,7 +652,7 @@ fn duplicate_r11_dimension_block_names_keep_entity_identity() {
         .find(|entity| matches!(entity, EntityType::Dimension(_)))
         .expect("dimension");
     let EntityType::Dimension(dimension) = dimension else {
-        unreachable!()
+        panic!("expected EntityType::Dimension")
     };
     assert_eq!(dimension.base().block_name, "*D1");
     assert_eq!(
@@ -727,4 +727,32 @@ fn space_markers_are_not_reissued_to_bridge_defaults() {
             assert!(!used.contains(&marker), "{name} marker {marker:?} reissued");
         }
     }
+}
+
+#[test]
+fn paper_space_table_and_block_marker_keep_their_distinct_names() {
+    let mut rows: [Vec<EntityRecord>; 10] = std::array::from_fn(|_| Vec::new());
+    rows[0] = vec![record("BLOCK", &[(2, "*PAPER_SPACE"), (90, "0")])];
+    rows[1] = vec![record("LAYER", &[(2, "0")])];
+    rows[3] = vec![record("LTYPE", &[(2, "CONTINUOUS")])];
+    let blocks = [
+        record("BLOCK", &[(2, "*PAPER_SPACE0"), (5, "201"), (8, "0")]),
+        record("ENDBLK", &[(5, "202"), (8, "0")]),
+    ];
+    let bytes = fixture(0x1000, &rows, &[], &blocks);
+    let doc = read_document(&bytes, None, None).unwrap();
+    let saved = write_document(&doc).unwrap();
+    let header = header::read_header(&saved).unwrap();
+    let native = tables::decode_tables(&saved, &header.tables, "ANSI_1252").unwrap();
+    assert_eq!(native[0].len(), 1);
+    assert_eq!(native[0][0].string(2), "*PAPER_SPACE");
+    let reopened = read_document(&saved, None, None).unwrap();
+    assert!(reopened.block_records.get("*PAPER_SPACE0").is_some());
+
+    let mut renamed = reopened;
+    renamed.block_records.rename("*PAPER_SPACE0", "Renamed").unwrap();
+    let saved = write_document(&renamed).unwrap();
+    let header = header::read_header(&saved).unwrap();
+    let native = tables::decode_tables(&saved, &header.tables, "ANSI_1252").unwrap();
+    assert_eq!(native[0][0].string(2), "Renamed");
 }

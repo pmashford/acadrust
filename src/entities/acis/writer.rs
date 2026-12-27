@@ -30,7 +30,7 @@ impl SatWriter {
             doc.header.version.sat_version_number(),
             num_records_out,
             doc.header.num_bodies,
-            u32::from(doc.header.has_history)
+            u32::from(doc.header.has_history) | super::release::header_bits(&doc.header)
         )
         .unwrap();
 
@@ -192,9 +192,7 @@ pub(crate) fn format_float(v: f64) -> String {
         // Rust's {:e} gives e.g. "1e-6"; we need "1e-006".
         let s = format!("{:e}", v);
         // Parse exponent part and reformat with 3-digit exponent
-        if let Some(pos) = s.find('e') {
-            let mantissa = &s[..pos];
-            let exp_str = &s[pos + 1..];
+        if let Some((mantissa, exp_str)) = s.split_once('e') {
             let exp: i32 = exp_str.parse().unwrap_or(0);
             // Trim trailing zeros from mantissa (keep at least one digit
             // after decimal point if present), but strip the point
@@ -637,9 +635,9 @@ impl SatDocument {
         &mut self,
         rev_v: bool,
         base_rev_v: bool,
-        base: &SplineNet,
+        base: &SplineNet<'_>,
         distance: f64,
-        approximation: &SplineNet,
+        approximation: &SplineNet<'_>,
     ) -> i32 {
         let index = self.records.len() as i32;
         let mut record = SatRecord::new(index, "spline-surface");
@@ -1209,7 +1207,7 @@ pub struct SplineNet<'a> {
 
 /// `full nubs|nurbs ...` through the fit tolerance and six empty
 /// discontinuity lists.
-fn bs3_tokens(net: &SplineNet) -> Vec<SatToken> {
+fn bs3_tokens(net: &SplineNet<'_>) -> Vec<SatToken> {
     let id = |s: &str| SatToken::Ident(s.to_string());
     let mut tokens = vec![
         SatToken::Enum("full".to_string()),

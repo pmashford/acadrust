@@ -29,7 +29,7 @@ use crate::io::dwg::dwg_version::DwgVersion;
 use crate::io::dwg::mesh_budget::MeshFaceBudget;
 use crate::types::{Color, DxfVersion, Transparency};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::handle_reader::HandleMap;
 
@@ -90,6 +90,9 @@ pub struct EntityCommonData {
     pub linetype_handle: u64,
     /// AcDbColor object handle for a color-book color — R2004+
     pub color_book_handle: Option<u64>,
+    /// The R2004+ colour word as stored (0 before R2004): a true colour's
+    /// word can keep a colour index in its low bits.
+    pub color_word: u16,
     /// Previous entity handle (pre-R2004)
     pub prev_entity_handle: Option<u64>,
     /// Next entity handle (pre-R2004)
@@ -144,8 +147,10 @@ pub struct DwgObjectReader {
     handle_map: HandleMap,
     /// Document code page used by pre-R2007 object strings.
     encoding: crate::io::dxf::code_page::LegacyEncoding,
-    /// Faces and face-corner indices retained from one MESH record.
-    mesh_budget: MeshFaceBudget,
+    /// Faces and face-corner indices retained from one MESH record. Sampled
+    /// from the system when first asked for: readers are also made for one
+    /// record at a time, and the sample is far slower than most records.
+    mesh_budget: OnceLock<MeshFaceBudget>,
 }
 
 /// Entity visibility in the DWG common-entity bit-short.
@@ -201,7 +206,7 @@ impl DwgObjectReader {
             dxf_version,
             handle_map,
             encoding: encoding.into(),
-            mesh_budget: MeshFaceBudget::from_system(),
+            mesh_budget: OnceLock::new(),
         })
     }
 
@@ -210,12 +215,12 @@ impl DwgObjectReader {
     /// [`DwgReader`](crate::DwgReader) sets this from [`DwgReadOptions`](crate::DwgReadOptions).
     /// [`Self::new`] otherwise keeps [`MeshFaceBudget::from_system`].
     pub fn set_mesh_budget(&mut self, budget: MeshFaceBudget) {
-        self.mesh_budget = budget;
+        self.mesh_budget = budget.into();
     }
 
     /// Faces and face-corner indices retained from one MESH record.
     pub fn mesh_budget(&self) -> MeshFaceBudget {
-        self.mesh_budget
+        *(self.mesh_budget).get_or_init(MeshFaceBudget::from_system)
     }
 
     /// Read only the type prefix of an object record.
@@ -328,7 +333,7 @@ impl DwgObjectReader {
 
             if !self.version.r2010_plus() {
                 // R2007: RL is embedded after type_code
-                let total_size_bits = temp.read_raw_long() as i64;
+                let total_size_bits = temp.read_raw_long();
                 data_start_bits = temp.position_in_bits();
 
                 // Per-object RL convention (matches the reference implementation):
@@ -421,7 +426,7 @@ impl DwgObjectReader {
                 self.encoding,
             );
             let _tc = temp.read_object_type(); // BS
-            temp.read_raw_long() as i64 // RL = main_size_bits
+            temp.read_raw_long() // RL = main_size_bits
         } else {
             // R13–R14: no top-level RL.
             0
@@ -516,7 +521,7 @@ impl DwgObjectReader {
             let graphic_size = if self.version.r2010_plus() {
                 reader.read_bit_long_long()
             } else {
-                reader.read_raw_long() as i64
+                reader.read_raw_long()
             };
             let size = reader.checked_main_count(graphic_size, 8) as usize;
             reader.read_bytes(size)
@@ -589,10 +594,10 @@ impl DwgObjectReader {
         }
 
         // Color
-        let (color, transparency, has_color_handle) = if self.version.r2000_plus() {
-            reader.read_en_color()
+        let (color_word, color, transparency, has_color_handle) = if self.version.r2000_plus() {
+            reader.read_en_color_word()
         } else {
-            (reader.read_cm_color(), Transparency::default(), false)
+            (0, reader.read_cm_color(), Transparency::default(), false)
         };
 
         // R2004+: Color book color handle (hard pointer) — only if flagged
@@ -617,13 +622,15 @@ impl DwgObjectReader {
                 xdictionary_handle,
                 color,
                 transparency,
-                line_weight: 0,
+                // R13 and R14 store no lineweight. Index zero means explicit zero.
+                line_weight: crate::types::LineWeight::ByLayer.to_dwg_index(),
                 linetype_scale,
                 invisible,
                 layer_handle,
                 linetype_flags,
                 linetype_handle,
                 color_book_handle,
+                color_word,
                 prev_entity_handle,
                 next_entity_handle,
                 material_flags: 0,
@@ -720,6 +727,7 @@ impl DwgObjectReader {
             linetype_flags,
             linetype_handle,
             color_book_handle,
+            color_word,
             prev_entity_handle,
             next_entity_handle,
             material_flags,
@@ -740,6 +748,20 @@ impl DwgObjectReader {
         reader: &mut DwgMergedReader,
         type_code: i16,
     ) -> NonEntityCommonData {
+        self.read_common_non_entity_data_formed(reader, type_code).0
+    }
+
+    /// [`Self::read_common_non_entity_data`] with the form the record's own
+    /// bytes used for the owner reference (see
+    /// [`crate::io::dwg::dwg_reference_type::HandleRefForm`]). Reactors and
+    /// the extension dictionary carry no form: no captured stage shows them
+    /// in anything but the absolute form, and the writer keeps its present
+    /// choice for them.
+    pub fn read_common_non_entity_data_formed(
+        &self,
+        reader: &mut DwgMergedReader,
+        type_code: i16,
+    ) -> (NonEntityCommonData, Option<crate::io::dwg::dwg_reference_type::HandleRefForm>) {
         // Read common data (type + size + handle + xdata)
         let common = self.read_common_data(reader, type_code);
 
@@ -750,7 +772,7 @@ impl DwgObjectReader {
         }
 
         // Owner handle (soft pointer)
-        let owner_handle = reader.read_handle();
+        let (owner_handle, _, owner_form) = reader.read_typed_handle_formed();
 
         // Reactor count + handles
         let reactor_count = safe_count(reader.read_bit_long(), reader);
@@ -773,13 +795,16 @@ impl DwgObjectReader {
         // R2013+: binary data flag
         let has_ds_data = self.version.r2013_plus(self.dxf_version) && reader.read_bit();
 
-        NonEntityCommonData {
-            common,
-            owner_handle,
-            reactors,
-            xdictionary_handle,
-            has_ds_data,
-        }
+        (
+            NonEntityCommonData {
+                common,
+                owner_handle,
+                reactors,
+                xdictionary_handle,
+                has_ds_data,
+            },
+            owner_form,
+        )
     }
 
     /// Read extended data and return raw bytes per application.
@@ -888,6 +913,7 @@ impl<'a> PrefixBitReader<'a> {
                 0 => self.read_byte() as i16,
                 1 => 0x1F0 + self.read_byte() as i16,
                 2 | 3 => self.read_raw_short(),
+                #[expect(clippy::unreachable, reason = "two bits read as 0 to 3")]
                 _ => unreachable!(),
             }
         } else {
@@ -896,6 +922,7 @@ impl<'a> PrefixBitReader<'a> {
                 1 => self.read_byte() as i16,
                 2 => 0,
                 3 => 256,
+                #[expect(clippy::unreachable, reason = "two bits read as 0 to 3")]
                 _ => unreachable!(),
             }
         }

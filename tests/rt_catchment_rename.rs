@@ -5,7 +5,8 @@
 //! application's renamed record differs from the writer's output only
 //! in its per-save counter bytes. Skipped without
 //! `BANDCATCHEDIT_CAP_DIR`.
-use acadrust::classes::civil::set_catchment_name;
+#![cfg(feature = "civil")]
+use acadrust::classes::aec::civil::set_catchment_name;
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::io::dwg::DwgReader;
 use acadrust::types::Handle;
@@ -15,7 +16,7 @@ const CATCHMENT: u64 = 0x202F;
 fn catchment_of(doc: &acadrust::CadDocument) -> (Vec<String>, Vec<(u64, u8)>, Vec<u8>) {
     match doc.get_entity(Handle::new(CATCHMENT)) {
         Some(EntityType::Extended(x)) => match &x.data {
-            ExtendedEntityData::Arch(a) => {
+            ExtendedEntityData::Civil(a) => {
                 assert_eq!(a.dxf_name, "AECC_CATCHMENT");
                 (a.decode().strings, a.typed_handles(), a.raw_dwg_data.clone().unwrap())
             }
@@ -40,7 +41,7 @@ fn the_rename_writes_the_name_slot_and_carries_the_record() {
 
     // The capture's fact: the application's rename wrote the name slot
     // and left the record's other texts and references alone.
-    let (before_strings, before_refs, _) = catchment_of(&before);
+    let (before_strings, _before_refs, _) = catchment_of(&before);
     let (after_strings, after_refs, after_raw) = catchment_of(&after);
     assert_eq!(before_strings[2], "Catchment - (1)");
     assert_eq!(after_strings[2], "Catchment - Bla");

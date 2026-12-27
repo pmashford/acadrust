@@ -14,7 +14,6 @@
 //! block name) using the maps built in Pass 1.
 
 use crate::document::CadDocument;
-use crate::entities::EntityCommon;
 use crate::entities::*;
 use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
 use crate::io::dwg::dwg_stream_readers::object_reader::common::*;
@@ -271,7 +270,7 @@ fn linetype_segment_is_complex(segment: &tables::LinetypeSegment, shape_handle: 
     segment.dwg_flags & 0x06 != 0 || segment.shape_number != 0 || shape_handle != 0
 }
 
-fn boundary_path_from_dwg(path: entities::HatchBoundaryPath) -> crate::entities::BoundaryPath {
+fn boundary_path_from_dwg(path: entities::HatchBoundaryPath) -> BoundaryPath {
     use crate::entities::hatch::*;
 
     let mut result = BoundaryPath::with_flags(BoundaryPathFlags::from_bits(path.flags as u32));
@@ -341,7 +340,7 @@ fn read_hatch_scale_context_data(
         for _ in 0..reader.read_short_count() {
             dash_lengths.push(reader.read_bit_double());
         }
-        pattern_lines.push(crate::entities::HatchPatternLine {
+        pattern_lines.push(HatchPatternLine {
             angle,
             base_point,
             offset,
@@ -377,36 +376,121 @@ fn read_hatch_scale_context_data(
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingChildAppearance {
+    color: crate::types::Color,
+    invisible: bool,
+    line_weight: LineWeight,
+    linetype_scale: f64,
+}
+
+impl Default for PendingChildAppearance {
+    fn default() -> Self {
+        Self {
+            color: crate::types::Color::ByLayer,
+            invisible: false,
+            line_weight: LineWeight::ByLayer,
+            linetype_scale: 1.0,
+        }
+    }
+}
+
+impl PendingChildAppearance {
+    fn from_common(common: &EntityCommon) -> Self {
+        Self {
+            color: common.color,
+            invisible: common.invisible,
+            line_weight: common.line_weight,
+            linetype_scale: common.linetype_scale,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingSeqend {
+    handle: Handle,
+    appearance: PendingChildAppearance,
+    linetype: String,
+    linetype_handle: Option<Handle>,
+}
+
+fn record_folded_child(
+    folded_records: &mut crate::document::SeededMap<Handle, crate::document::FoldedRecord>,
+    child: Handle,
+    owner: &EntityCommon,
+    kind: i16,
+    appearance: PendingChildAppearance,
+    track_line_weight: bool,
+    seqend_linetype: Option<(String, Option<Handle>)>,
+) {
+    if child.is_null() || owner.handle.is_null() {
+        return;
+    }
+    let color = (appearance.color != owner.color).then_some(appearance.color);
+    let invisible = appearance.invisible.then_some(true);
+    let linetype_scale =
+        (appearance.linetype_scale != 1.0).then_some(appearance.linetype_scale);
+    let line_weight = (track_line_weight && appearance.line_weight != LineWeight::ByLayer)
+        .then_some(appearance.line_weight);
+    let linetype = seqend_linetype.filter(|(name, handle)| {
+        (!name.is_empty() && !name.eq_ignore_ascii_case("ByLayer"))
+            || handle.is_some_and(|h| !h.is_null())
+    });
+    let record = crate::document::FoldedRecord {
+        owner: owner.handle,
+        kind,
+        color,
+        invisible,
+        linetype_scale,
+        line_weight,
+        linetype,
+    };
+    if !record.is_empty() {
+        folded_records.insert(child, record);
+    }
+}
+
 /// Pending vertex data collected during Pass 2, keyed by owner (parent polyline) handle.
 enum PendingVertex {
-    V2D(entities::Vertex2DData),
+    V2D(entities::Vertex2DData, PendingChildAppearance),
     V3D(entities::Vertex3DData, PendingVertexCommon),
     PfaceFace(entities::PfaceFaceData, Box<EntityCommon>),
 }
 
 /// The part of a pending vertex's entity record that its owner uses: a
-/// `Polyline3D` vertex takes only its layer, mesh and polyface vertices
-/// keep the whole record.
+/// `Polyline3D` vertex takes its layer and lightweight appearance overrides,
+/// mesh and polyface vertices keep the whole record.
 enum PendingVertexCommon {
-    Layer(String),
+    Layer(String, PendingChildAppearance),
     Full(Box<EntityCommon>),
 }
 
 impl PendingVertexCommon {
     fn layer(self) -> String {
         match self {
-            PendingVertexCommon::Layer(layer) => layer,
+            PendingVertexCommon::Layer(layer, _) => layer,
             PendingVertexCommon::Full(common) => common.layer,
         }
     }
 
+    fn appearance(&self) -> Option<PendingChildAppearance> {
+        match self {
+            PendingVertexCommon::Layer(_, appearance) => Some(*appearance),
+            PendingVertexCommon::Full(_) => None,
+        }
+    }
+
     /// The vertex's entity record. A `VERTEX_3D` owned by a mesh or
-    /// polyface (malformed file) only has its handle and layer.
+    /// polyface (malformed file) only has its handle, layer and appearance.
     fn into_common(self, handle: Handle) -> EntityCommon {
         match self {
-            PendingVertexCommon::Layer(layer) => EntityCommon {
+            PendingVertexCommon::Layer(layer, appearance) => EntityCommon {
                 handle,
                 layer,
+                color: appearance.color,
+                invisible: appearance.invisible,
+                line_weight: appearance.line_weight,
+                linetype_scale: appearance.linetype_scale,
                 ..EntityCommon::new()
             },
             PendingVertexCommon::Full(common) => *common,
@@ -417,7 +501,7 @@ impl PendingVertexCommon {
 impl PendingVertex {
     fn handle(&self) -> Handle {
         match self {
-            PendingVertex::V2D(data) => data.handle,
+            PendingVertex::V2D(data, _) => data.handle,
             PendingVertex::V3D(data, _) => data.handle,
             PendingVertex::PfaceFace(data, _) => data.handle,
         }
@@ -522,8 +606,8 @@ fn vertex_chain_ranks(
 struct PendingPolylines {
     /// Vertex data keyed by owner (parent polyline) handle.
     vertices: HashMap<u64, Vec<PendingVertex>>,
-    /// SEQEND handle keyed by owner (parent polyline) handle.
-    seqends: HashMap<u64, crate::types::Handle>,
+    /// SEQEND data keyed by owner (parent polyline or insert) handle.
+    seqends: HashMap<u64, PendingSeqend>,
     /// Owned vertex handles, in list order, keyed by owner (parent polyline) handle.
     vertex_order: HashMap<u64, Vec<u64>>,
     /// Polyline entities awaiting vertex assembly, keyed by their handle.
@@ -553,7 +637,7 @@ struct Pass2Output {
     dgn_ls_components: HashMap<Handle, crate::objects::DgnLsComponent>,
     view_rep_refs: HashMap<Handle, Vec<Handle>>,
     section_view_reps: Vec<Handle>,
-    section_view_style: Option<crate::entities::SectionViewStyle>,
+    section_view_style: Option<SectionViewStyle>,
     warnings: Vec<(u64, String)>,
 }
 
@@ -617,6 +701,7 @@ impl Pass2Output {
 struct ClassNames {
     cpp: HashMap<i16, String>,
     dxf: HashMap<i16, String>,
+    app: HashMap<i16, String>,
 }
 
 impl ClassNames {
@@ -632,7 +717,21 @@ impl ClassNames {
                 .iter()
                 .map(|class| (class.class_number, class.dxf_name.clone()))
                 .collect(),
+            app: document
+                .classes
+                .iter()
+                .map(|class| (class.class_number, class.application_name.clone()))
+                .collect(),
         }
+    }
+
+    /// The toolset of a class number, when this build reads that toolset.
+    fn toolset(&self, code: i16) -> Option<crate::classes::Toolset> {
+        fn get(names: &HashMap<i16, String>, code: i16) -> &str {
+            names.get(&code).map(String::as_str).unwrap_or("")
+        }
+        crate::classes::toolset_of(get(&self.dxf, code), get(&self.cpp, code), get(&self.app, code))
+            .filter(|toolset| toolset.enabled())
     }
 }
 
@@ -788,7 +887,7 @@ fn mtext_from_data(data: entities::MTextData, common: EntityCommon, maps: &Handl
     e.rotation = data.x_direction.y.atan2(data.x_direction.x);
     e.dwg_x_direction = Some(data.x_direction);
     e.line_spacing_factor = data.linespacing_factor;
-    e.line_spacing_style = crate::entities::LineSpacingStyle::from(data.linespacing_style);
+    e.line_spacing_style = LineSpacingStyle::from(data.linespacing_style);
     e.background_fill_flags = data.background_flags;
     e.frame_fill_properties = data.frame_fill_properties;
     e.background_scale = data.background_scale;
@@ -966,7 +1065,13 @@ impl DwgDocumentBuilder {
                 }
                 _ => None,
             });
+            // R2004+ lists the layout's viewports: a layout that was never
+            // activated lists none and links none, and its viewports are
+            // all authored ones, numbered from 2 (#1644).
+            let never_activated = document.version >= crate::types::DxfVersion::AC1018
+                && layout.is_some_and(|layout| layout.viewports.is_empty() && layout.viewport.is_null());
             let overall = layout
+                .filter(|_| !never_activated)
                 .and_then(|layout| {
                     layout
                         .viewports
@@ -976,14 +1081,17 @@ impl DwgDocumentBuilder {
                         .chain(std::iter::once(layout.viewport))
                         .find(|handle| viewports.contains(handle))
                 })
-                .or_else(|| viewports.first().copied());
-            let used_ids: HashSet<i16> = viewports
+                .or_else(|| viewports.first().copied().filter(|_| !never_activated));
+            let mut used_ids: HashSet<i16> = viewports
                 .iter()
                 .filter_map(|handle| match document.get_entity(*handle) {
                     Some(EntityType::Viewport(viewport)) if viewport.id > 0 => Some(viewport.id),
                     _ => None,
                 })
                 .collect();
+            if never_activated {
+                used_ids.insert(1);
+            }
             let mut available_ids = (1..=i16::MAX).filter(|id| !used_ids.contains(id));
             let order: Vec<Handle> = overall
                 .into_iter()
@@ -1047,6 +1155,9 @@ impl DwgDocumentBuilder {
             .set_handle(document.header.vpent_hdr_control_handle);
         document.vx_table.clear();
         document.vx_control_entries.clear();
+        document.unresolved_dictionary_slots.clear();
+        document.source_orphan_xrecords.clear();
+        document.folded_records.clear();
         let mut handles = self.obj_reader.handles();
         // Decode records in handle order. Polyline children are put back into
         // drawing order afterwards: the owned-handle list on R2004+, or the
@@ -1094,6 +1205,7 @@ impl DwgDocumentBuilder {
         // cross-references (e.g. layer → linetype name) can be resolved
         // using the fully-populated handle→name maps.
         let mut block_control_entries = Vec::new();
+        let mut layer_order = HashMap::default();
         enum ParsedEntry {
             Layer(u64, tables::LayerData),
             Block(u64, tables::BlockHeaderData),
@@ -1109,6 +1221,8 @@ impl DwgDocumentBuilder {
             /// These are the authoritative active model/paper space designation —
             /// the file header's block handles are unreliable on some versions.
             BlockControl(u64, u64, Vec<u64>),
+            LayerControl(Vec<u64>),
+            DimStyleControl(Vec<Handle>),
             VxControl(Vec<u64>),
         }
         let mut parsed_entries: Vec<ParsedEntry> = Vec::new();
@@ -1119,7 +1233,7 @@ impl DwgDocumentBuilder {
             RecordType,
         }
         type CatalogResult =
-            std::result::Result<(u64, usize, i16, i16), (u64, Option<u64>, CatalogFailure)>;
+            Result<(u64, usize, i16, i16), (u64, Option<u64>, CatalogFailure)>;
         let catalog_results: Vec<CatalogResult> = filter_map_slice(&handles, |&handle| {
             let Some(offset) = self.obj_reader.offset_for(handle) else {
                 return Some(Err((handle, None, CatalogFailure::MissingOffset)));
@@ -1263,7 +1377,7 @@ impl DwgDocumentBuilder {
                         handle,
                         (
                             type_code,
-                            std::sync::Arc::new(crate::entities::RawRecord {
+                            std::sync::Arc::new(RawRecord {
                                 data: reader.raw_merged_data(),
                                 handle_bits: reader.get_handle_bits(),
                                 version: self.obj_reader.dxf_version(),
@@ -1412,6 +1526,15 @@ impl DwgDocumentBuilder {
                                 tables::read_block_header(&mut reader, self.obj_reader.version());
                             Some(ParsedEntry::Block(obj_handle, data))
                         }
+                        OBJ_LAYER_CONTROL => {
+                            let data = tables::read_table_control(&mut reader);
+                            Some(ParsedEntry::LayerControl(data.entry_handles))
+                        }
+                        OBJ_DIMSTYLE_CONTROL => {
+                            let pointers =
+                                tables::read_dimstyle_control(&mut reader, self.obj_reader.version());
+                            Some(ParsedEntry::DimStyleControl(pointers))
+                        }
                         OBJ_BLOCK_CONTROL => {
                             // Capture the authoritative *Model_Space / *Paper_Space
                             // designation (hard-owner refs) so block-name dedup can
@@ -1469,9 +1592,9 @@ impl DwgDocumentBuilder {
                     }
                 }));
                 match table_result {
-                    Ok(Some(entry)) if reader.check_error().is_ok() => {
+                    Ok(Some(mut entry)) if reader.check_error().is_ok() => {
                         // Populate handle→name maps (needed by Pass 2)
-                        match &entry {
+                        match &mut entry {
                             ParsedEntry::Layer(h, data) => {
                                 let name = viewport_override_base_layer(&data.name)
                                     .map(str::to_owned)
@@ -1516,15 +1639,28 @@ impl DwgDocumentBuilder {
                                     document.header.paper_space_block_handle = Handle::from(*p);
                                 }
                             }
+                            ParsedEntry::LayerControl(handles) => {
+                                for (index, &handle) in handles.iter().enumerate() {
+                                    if handle != 0 {
+                                        layer_order.entry(handle).or_insert(index);
+                                    }
+                                }
+                            }
+                            ParsedEntry::DimStyleControl(pointers) => {
+                                document.header.dimstyle_control_pointers = std::mem::take(pointers);
+                            }
                             ParsedEntry::VxControl(handles) => {
                                 document.vx_control_entries =
                                     handles.iter().copied().map(Handle::from).collect();
                             }
                         }
-                        // The block control is not a table record — don't store it.
+                        // Control records are consumed here, not stored as table entries.
                         if !matches!(
                             entry,
-                            ParsedEntry::BlockControl(..) | ParsedEntry::VxControl(..)
+                            ParsedEntry::BlockControl(..)
+                                | ParsedEntry::LayerControl(..)
+                                | ParsedEntry::DimStyleControl(..)
+                                | ParsedEntry::VxControl(..)
                         ) {
                             parsed_entries.push(entry);
                         } else {
@@ -1705,9 +1841,9 @@ impl DwgDocumentBuilder {
                     continue;
                 };
                 let extends = marker.len() > name.len()
-                    && marker.is_char_boundary(name.len())
-                    && marker[..name.len()].eq_ignore_ascii_case(name)
-                    && marker[name.len()..].bytes().all(|b| b.is_ascii_digit());
+                    && marker.split_at_checked(name.len()).is_some_and(|(head, tail)| {
+                        head.eq_ignore_ascii_case(name) && tail.bytes().all(|b| b.is_ascii_digit())
+                    });
                 if extends {
                     if let ParsedEntry::Block(_, ref mut data) = parsed_entries[*idx] {
                         data.name = marker.clone();
@@ -1795,6 +1931,7 @@ impl DwgDocumentBuilder {
         }
         let eed_is_wide = self.obj_reader.version().r2007_plus();
         let mut cleared_default_vports = false;
+        let mut imported_linetypes = HashSet::new();
         if parsed_entries
             .iter()
             .any(|entry| matches!(entry, ParsedEntry::Layer(..)))
@@ -2000,7 +2137,13 @@ impl DwgDocumentBuilder {
                             }
                         })
                         .collect();
-                    document.line_types.add_last(lt);
+                    // Replace the generated default once. Subsequent records
+                    // with the same name still have their own DWG handles.
+                    if imported_linetypes.insert(crate::tables::normalize_name(&lt.name)) {
+                        document.line_types.add_last(lt);
+                    } else {
+                        document.line_types.add_allow_duplicate(lt);
+                    }
                 }
                 ParsedEntry::DimStyle(h, data) => {
                     let mut ds = crate::tables::DimStyle::new(&data.name);
@@ -2237,7 +2380,7 @@ impl DwgDocumentBuilder {
                     vp.ucs_y_axis = data.ucs_y_axis;
                     vp.ucs_elevation = data.ucs_elevation;
                     vp.ucs_ortho_type = data.ucs_ortho_type;
-                    vp.grid_flags = crate::entities::GridFlags::from_bits(data.grid_flags);
+                    vp.grid_flags = GridFlags::from_bits(data.grid_flags);
                     vp.grid_major = data.grid_major;
                     vp.xref_reference = data.xref_reference;
                     vp.xref_resolved = data.xref_resolved;
@@ -2253,6 +2396,10 @@ impl DwgDocumentBuilder {
                 ParsedEntry::AppId(h, data) => {
                     let mut app = crate::tables::AppId::new(&data.name);
                     app.handle = Handle::from(*h);
+                    app.xref_dependent = data.xref_dependent;
+                    app.xref_resolved = data.xref_resolved;
+                    app.xref_reference = data.xref_reference;
+                    app.xref_block_record_handle = Handle::from(data.xref_handle);
                     document.app_ids.add_last(app);
                 }
                 ParsedEntry::Vx(h, data) => {
@@ -2270,18 +2417,51 @@ impl DwgDocumentBuilder {
                     record.legacy_previous_entry_index = data.legacy_previous_entry_index;
                     document.vx_table.add_allow_duplicate(record);
                 }
-                // Block control is consumed during Pass 1 (header seeding); it is
-                // never stored as a parsed table entry.
-                ParsedEntry::BlockControl(..) | ParsedEntry::VxControl(..) => {}
+                // Control records are consumed during Pass 1.
+                ParsedEntry::BlockControl(..)
+                | ParsedEntry::LayerControl(..)
+                | ParsedEntry::DimStyleControl(..)
+                | ParsedEntry::VxControl(..) => {}
             }
+        }
+
+        // The handle-sorted decoding pass does not reflect LAYER_CONTROL
+        // order. Keep unlisted layers in decode order after live members.
+        if !layer_order.is_empty() {
+            document.layers.sort_by_key(|layer| {
+                layer_order.get(&layer.handle.value()).copied().unwrap_or(usize::MAX)
+            });
+        }
+
+        // The writer walks the table in insertion order. Keep the same live
+        // ordinals used by anonymous_block_names across subsequent saves.
+        // Model and active paper space have separate hard-owner pointers.
+        if !block_control_entries.is_empty() {
+            let mut order = HashMap::default();
+            for (index, &handle) in block_control_entries.iter().enumerate() {
+                if handle != 0 {
+                    order.entry(handle).or_insert(index);
+                }
+            }
+            let model = document.header.model_space_block_handle;
+            let paper = document.header.paper_space_block_handle;
+            document.block_records.sort_by_key(|record| {
+                if record.handle == model {
+                    0
+                } else if record.handle == paper {
+                    1
+                } else {
+                    order.get(&record.handle.value()).map_or(usize::MAX, |i| i + 2)
+                }
+            });
         }
 
         // Build a reverse map: entity_handle → block_record_handle
         // from the canonical entity_handles (R2004+). R13-R2000 chains
         // are resolved after Pass 2 supplies their entity links below.
         // entity_mode=1 identifies paper space but not a particular layout.
-        let mut binary_entity_owner: foldhash::HashMap<Handle, Handle> =
-            foldhash::HashMap::default();
+        let mut binary_entity_owner: HashMap<Handle, Handle> =
+            HashMap::default();
         for entry in &parsed_entries {
             if let ParsedEntry::Block(h, data) = entry {
                 let br_handle = Handle::from(*h);
@@ -2367,12 +2547,16 @@ impl DwgDocumentBuilder {
             }
             variable_entries.extend(entries.into_iter().map(|entry| (entry.name, entry.handle)));
         }
-        let photometric_lighting = variable_entries.iter().any(|(name, handle)| {
-            name.eq_ignore_ascii_case("LIGHTINGUNITS")
-                && variable_values
-                    .get(handle)
-                    .is_some_and(|value| value.trim() == "2")
-        });
+        // The tail exists from R2007 only: a light saved down to an older
+        // version (an R14 file from a newer release) ends at the shadow
+        // map softness even when LIGHTINGUNITS is 2.
+        let photometric_lighting = document.version >= crate::types::DxfVersion::AC1021
+            && variable_entries.iter().any(|(name, handle)| {
+                name.eq_ignore_ascii_case("LIGHTINGUNITS")
+                    && variable_values
+                        .get(handle)
+                        .is_some_and(|value| value.trim() == "2")
+            });
         document.reserve_loaded_entities(pass2_records.len());
         // Pass 2 also contains graphical entities. Reserve non-entity storage
         // from decoded object batches below, rather than from all record handles.
@@ -2512,12 +2696,15 @@ impl DwgDocumentBuilder {
                         #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
                         for vertices in chunk.pending.vertices.values_mut() {
                             vertices.retain(|vertex| match vertex {
-                                PendingVertex::V2D(data) => data.handle.value() != handle,
+                                PendingVertex::V2D(data, _) => data.handle.value() != handle,
                                 PendingVertex::V3D(data, _) => data.handle.value() != handle,
                                 PendingVertex::PfaceFace(data, _) => data.handle.value() != handle,
                             });
                         }
-                        chunk.pending.seqends.retain(|_, h| h.value() != handle);
+                        chunk
+                            .pending
+                            .seqends
+                            .retain(|_, seqend| seqend.handle.value() != handle);
                         #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
                         for attributes in chunk.pending_attributes.values_mut() {
                             attributes
@@ -2596,8 +2783,10 @@ impl DwgDocumentBuilder {
                         }
                     }
                     #[expect(clippy::iter_over_hash_type, reason = "each SEQEND has one owner")]
-                    for (&owner, handle) in &chunk.pending.seqends {
-                        document.raw_record_owners.insert(handle.value(), owner);
+                    for (&owner, seqend) in &chunk.pending.seqends {
+                        document
+                            .raw_record_owners
+                            .insert(seqend.handle.value(), owner);
                     }
                     #[expect(clippy::iter_over_hash_type, reason = "each attribute has one owner")]
                     for (&owner, attributes) in &chunk.pending_attributes {
@@ -2613,7 +2802,7 @@ impl DwgDocumentBuilder {
                         handle,
                         (
                             type_code,
-                            std::sync::Arc::new(crate::entities::RawRecord {
+                            std::sync::Arc::new(RawRecord {
                                 data,
                                 handle_bits,
                                 version: self.obj_reader.dxf_version(),
@@ -2664,7 +2853,23 @@ impl DwgDocumentBuilder {
                 if document.section_view_style.is_none() {
                     document.section_view_style = chunk.output.section_view_style.take();
                 }
-                document.objects.extend(chunk.output.objects.drain());
+                // The original offset map distinguishes a missing source record
+                // from a filtered object or one deleted after loading.
+                #[expect(clippy::iter_over_hash_type, reason = "each slot is keyed by owner and source ordinal")]
+                for (handle, object) in chunk.output.objects.drain() {
+                    if let crate::objects::ObjectType::Dictionary(dict) = &object {
+                        for (index, entry) in dict.entries.iter().enumerate() {
+                            if !entry.1.is_null()
+                                && self.obj_reader.offset_for(entry.1.value()).is_none()
+                            {
+                                document
+                                    .unresolved_dictionary_slots
+                                    .insert((handle, index), entry.clone());
+                            }
+                        }
+                    }
+                    document.objects.insert(handle, object);
+                }
                 entity_next_handles.extend(chunk.output.entity_next_handles.drain());
                 if let Some(visit) = visit.as_deref_mut() {
                     accept_loaded_entity_batch(document, visit, &mut chunk.output.entities);
@@ -2753,6 +2958,20 @@ impl DwgDocumentBuilder {
 
         // ── Post-pass: Assemble polyline vertices and add to document ──
         for (poly_handle, mut entity) in pending.polylines {
+            if let EntityType::PolygonMesh(mesh) = &mut entity {
+                if let Some(seqend) = pending.seqends.remove(&poly_handle) {
+                    mesh.seqend_handle = Some(seqend.handle);
+                    record_folded_child(
+                        &mut document.folded_records,
+                        seqend.handle,
+                        &mesh.common,
+                        OBJ_SEQEND,
+                        seqend.appearance,
+                        true,
+                        Some((seqend.linetype, seqend.linetype_handle)),
+                    );
+                }
+            }
             if let Some(mut verts) = pending.vertices.remove(&poly_handle) {
                 order_pending_vertices(
                     &mut verts,
@@ -2761,13 +2980,24 @@ impl DwgDocumentBuilder {
                 );
                 match &mut entity {
                     EntityType::Polyline2D(ref mut e) => {
+                        let parent_common = &e.common;
+                        let folded = &mut document.folded_records;
                         e.vertices = verts
                             .into_iter()
                             .filter_map(|v| {
-                                if let PendingVertex::V2D(d) = v {
-                                    Some(crate::entities::polyline::Vertex2D {
+                                if let PendingVertex::V2D(d, appearance) = v {
+                                    record_folded_child(
+                                        folded,
+                                        d.handle,
+                                        parent_common,
+                                        OBJ_VERTEX_2D,
+                                        appearance,
+                                        false,
+                                        None,
+                                    );
+                                    Some(Vertex2D {
                                         location: crate::types::Vector3::new(d.x, d.y, d.z),
-                                        flags: crate::entities::polyline::VertexFlags::from_bits(
+                                        flags: VertexFlags::from_bits(
                                             d.flags,
                                         ),
                                         start_width: d.start_width,
@@ -2776,6 +3006,7 @@ impl DwgDocumentBuilder {
                                         curve_tangent: d.tangent_dir,
                                         id: d.vertex_id,
                                         handle: d.handle,
+                                        line_weight: appearance.line_weight,
                                     })
                                 } else {
                                     None
@@ -2784,14 +3015,61 @@ impl DwgDocumentBuilder {
                             .collect();
                         // collect() reuses the larger pending buffer
                         e.vertices.shrink_to_fit();
-                        e.seqend_handle = pending.seqends.get(&poly_handle).copied();
+                        if let Some(seqend) = pending.seqends.remove(&poly_handle) {
+                            e.seqend_handle = Some(seqend.handle);
+                            e.seqend_line_weight = seqend.appearance.line_weight;
+                            record_folded_child(
+                                &mut document.folded_records,
+                                seqend.handle,
+                                &e.common,
+                                OBJ_SEQEND,
+                                seqend.appearance,
+                                false,
+                                Some((seqend.linetype, seqend.linetype_handle)),
+                            );
+                        }
+                        // Every vertex of a DWG states its widths. Once one has a width,
+                        // a non-zero default would only widen the vertices without one;
+                        // the DXF reader clears it in the same case.
+                        if e.vertices
+                            .iter()
+                            .any(|v| v.start_width != 0.0 || v.end_width != 0.0)
+                        {
+                            e.start_width = 0.0;
+                            e.end_width = 0.0;
+                        }
                     }
                     EntityType::Polyline3D(ref mut e) => {
+                        if let Some(seqend) = pending.seqends.remove(&poly_handle) {
+                            e.seqend_handle = Some(seqend.handle);
+                            record_folded_child(
+                                &mut document.folded_records,
+                                seqend.handle,
+                                &e.common,
+                                OBJ_SEQEND,
+                                seqend.appearance,
+                                true,
+                                Some((seqend.linetype, seqend.linetype_handle)),
+                            );
+                        }
+                        let parent_common = &e.common;
+                        let folded = &mut document.folded_records;
                         e.vertices = verts
                             .into_iter()
                             .filter_map(|v| {
                                 if let PendingVertex::V3D(d, ec) = v {
-                                    Some(crate::entities::polyline3d::Vertex3DPolyline {
+                                    if let Some(appearance) = ec.appearance() {
+                                        record_folded_child(
+                                            folded,
+                                            d.handle,
+                                            parent_common,
+                                            OBJ_VERTEX_3D,
+                                            appearance,
+                                            true,
+                                            None,
+                                        );
+                                    }
+                                    Some(Vertex3DPolyline {
                                         handle: d.handle,
                                         layer: ec.layer(),
                                         position: d.position,
@@ -2808,10 +3086,10 @@ impl DwgDocumentBuilder {
                         for v in verts {
                             match v {
                                 PendingVertex::V3D(d, ec) => {
-                                    e.vertices.push(crate::entities::polyface_mesh::PolyfaceVertex {
+                                    e.vertices.push(PolyfaceVertex {
                                         common: ec.into_common(d.handle),
                                         location: d.position,
-                                        flags: crate::entities::polyface_mesh::PolyfaceVertexFlags::from_bits_truncate(d.flags as i16),
+                                        flags: PolyfaceVertexFlags::from_bits_truncate(d.flags as i16),
                                         bulge: 0.0,
                                         start_width: 0.0,
                                         end_width: 0.0,
@@ -2820,9 +3098,9 @@ impl DwgDocumentBuilder {
                                     });
                                 }
                                 PendingVertex::PfaceFace(f, ec) => {
-                                    e.faces.push(crate::entities::polyface_mesh::PolyfaceFace {
+                                    e.faces.push(PolyfaceFace {
                                         common: *ec,
-                                        flags: crate::entities::polyface_mesh::PolyfaceVertexFlags::NONE,
+                                        flags: PolyfaceVertexFlags::NONE,
                                         index1: f.index1,
                                         index2: f.index2,
                                         index3: f.index3,
@@ -2836,8 +3114,17 @@ impl DwgDocumentBuilder {
                         e.vertices.shrink_to_fit();
                         e.faces.shrink_to_fit();
                         // Restore the seqend handle for this polyface mesh
-                        if let Some(sh) = pending.seqends.get(&poly_handle).copied() {
-                            e.seqend_handle = Some(sh);
+                        if let Some(seqend) = pending.seqends.remove(&poly_handle) {
+                            e.seqend_handle = Some(seqend.handle);
+                            record_folded_child(
+                                &mut document.folded_records,
+                                seqend.handle,
+                                &e.common,
+                                OBJ_SEQEND,
+                                seqend.appearance,
+                                true,
+                                Some((seqend.linetype, seqend.linetype_handle)),
+                            );
                         }
                     }
                     EntityType::PolygonMesh(ref mut e) => {
@@ -2845,7 +3132,7 @@ impl DwgDocumentBuilder {
                             .into_iter()
                             .filter_map(|v| {
                                 if let PendingVertex::V3D(d, ec) = v {
-                                    Some(crate::entities::polygon_mesh::PolygonMeshVertex {
+                                    Some(PolygonMeshVertex {
                                         common: ec.into_common(d.handle),
                                         location: d.position,
                                         flags: i16::from(d.flags),
@@ -2869,16 +3156,27 @@ impl DwgDocumentBuilder {
         }
 
         // ── Post-pass: Attach pending attribute entities to parent INSERTs ──
-        if !pending_attributes.is_empty() {
+        if !pending_attributes.is_empty() || !pending.seqends.is_empty() {
             for entity in &mut document.entities {
-                let entity = std::sync::Arc::make_mut(entity);
-                if let EntityType::Insert(ref mut ins) = entity {
+                if !matches!(entity.as_ref(), EntityType::Insert(_)) {
+                    continue;
+                }
+                if let EntityType::Insert(ins) = std::sync::Arc::make_mut(entity) {
                     let insert_handle = ins.common.handle.value();
                     if let Some(attribs) = pending_attributes.remove(&insert_handle) {
                         ins.attributes = attribs;
                     }
-                    if let Some(seqend) = pending.seqends.get(&insert_handle).copied() {
-                        ins.seqend_handle = Some(seqend);
+                    if let Some(seqend) = pending.seqends.remove(&insert_handle) {
+                        ins.seqend_handle = Some(seqend.handle);
+                        record_folded_child(
+                            &mut document.folded_records,
+                            seqend.handle,
+                            &ins.common,
+                            OBJ_SEQEND,
+                            seqend.appearance,
+                            true,
+                            Some((seqend.linetype, seqend.linetype_handle)),
+                        );
                     }
                 }
             }
@@ -3103,7 +3401,7 @@ impl DwgDocumentBuilder {
             record_catalog
                 .iter()
                 .map(|(handle, offset, _, _)| (Handle::from(*handle), *offset))
-                .collect::<foldhash::HashMap<_, _>>()
+                .collect::<HashMap<_, _>>()
         });
         Self::rebuild_block_membership(
             document,
@@ -3422,31 +3720,6 @@ impl DwgDocumentBuilder {
                 }
             }
         }
-        // ── TrueType typeface from `ACAD` EED (STYLE) ──
-        // The typeface lives in the field from here on; its EED block is
-        // dropped so a save writes the field back instead of the stale blob.
-        if let Some(acad) = document.app_ids.get("ACAD").map(|a| a.handle.value()) {
-            let wide = self.obj_reader.version().r2007_plus();
-            let handles: Vec<Handle> = document.text_styles.iter().map(|s| s.handle).collect();
-            for handle in handles {
-                let Some(blocks) = document.eed_by_handle.get_mut(&handle) else {
-                    continue;
-                };
-                let Some(index) = blocks.iter().position(|(app, _)| *app == acad) else {
-                    continue;
-                };
-                let Some((typeface, flags)) =
-                    crate::io::dwg::typeface_eed::decode(&blocks[index].1, wide)
-                else {
-                    continue;
-                };
-                blocks.remove(index);
-                if let Some(style) = document.text_styles.iter_mut().find(|s| s.handle == handle) {
-                    style.true_type_font = typeface;
-                    style.true_type_font_flags = flags;
-                }
-            }
-        }
         if perf {
             diagnostic!(
                 "[perf] dwg-build annotative={:.1}ms",
@@ -3476,12 +3749,12 @@ impl DwgDocumentBuilder {
         // still emits it verbatim; the writer prefers raw over records per app.
         {
             let wide = self.obj_reader.version().r2007_plus();
-            let app_name_by_handle: foldhash::HashMap<u64, String> = document
+            let app_name_by_handle: HashMap<u64, String> = document
                 .app_ids
                 .iter()
                 .map(|a| (a.handle.value(), a.name.clone()))
                 .collect();
-            let layer_name_by_handle: foldhash::HashMap<u64, String> = document
+            let layer_name_by_handle: HashMap<u64, String> = document
                 .layers
                 .iter()
                 .map(|l| (l.handle.value(), l.name.clone()))
@@ -3582,6 +3855,33 @@ impl DwgDocumentBuilder {
                     }
                 }
                 document.object_xdata = object_xdata;
+            }
+        }
+        // ── TrueType typeface from `ACAD` EED (STYLE) ──
+        // The typeface lives in the fields from here on, and the raw block is
+        // dropped so a save writes the fields back instead of the stale blob.
+        // The decoded record stays in `object_xdata` above, the way a DXF read
+        // leaves it: the model does not depend on the input format.
+        if let Some(acad) = document.app_ids.get("ACAD").map(|a| a.handle.value()) {
+            let wide = self.obj_reader.version().r2007_plus();
+            let handles: Vec<Handle> = document.text_styles.iter().map(|s| s.handle).collect();
+            for handle in handles {
+                let Some(blocks) = document.eed_by_handle.get_mut(&handle) else {
+                    continue;
+                };
+                let Some(index) = blocks.iter().position(|(app, _)| *app == acad) else {
+                    continue;
+                };
+                let Some((typeface, flags)) =
+                    crate::io::dwg::typeface_eed::decode(&blocks[index].1, wide)
+                else {
+                    continue;
+                };
+                blocks.remove(index);
+                if let Some(style) = document.text_styles.iter_mut().find(|s| s.handle == handle) {
+                    style.true_type_font = typeface;
+                    style.true_type_font_flags = flags;
+                }
             }
         }
         if perf {
@@ -3823,6 +4123,11 @@ impl DwgDocumentBuilder {
                 if document.header.current_dimstyle_handle.value() == old {
                     document.header.current_dimstyle_handle = new_h;
                 }
+                for handle in &mut document.header.dimstyle_control_pointers {
+                    if handle.value() == old {
+                        *handle = new_h;
+                    }
+                }
                 if document.header.dim_text_style_handle.value() == old {
                     document.header.dim_text_style_handle = new_h;
                 }
@@ -3843,7 +4148,7 @@ impl DwgDocumentBuilder {
         occupied.extend(document.entities().filter_map(|entity| {
             (!matches!(
                 entity,
-                crate::entities::EntityType::Block(_) | crate::entities::EntityType::BlockEnd(_)
+                EntityType::Block(_) | EntityType::BlockEnd(_)
             ))
             .then_some(entity.common().handle)
         }));
@@ -3936,6 +4241,13 @@ impl DwgDocumentBuilder {
             .find(|d| d.handle == document.header.current_dimstyle_handle)
         {
             document.header.current_dimstyle_name = ds.name.clone();
+        }
+        // So is the current multiline style, an object rather than a table entry.
+        if let Some(crate::objects::ObjectType::MLineStyle(style)) = document
+            .objects
+            .get(&document.header.current_multiline_style_handle)
+        {
+            document.header.multiline_style = style.name.clone();
         }
 
         // The dimension text style and linetypes are handles in the DWG header too.
@@ -4039,7 +4351,7 @@ impl DwgDocumentBuilder {
                 // The first match wins, so walk in handle order: `objects` is a
                 // hash map and a record with more than one candidate Layout
                 // would otherwise pick a different one on every read.
-                let mut layouts: Vec<crate::types::Handle> =
+                let mut layouts: Vec<Handle> =
                     document.objects.keys().copied().collect();
                 layouts.sort_by_key(|handle| handle.value());
                 for oh in layouts {
@@ -4075,9 +4387,11 @@ impl DwgDocumentBuilder {
         Self::hydrate_block_markers(document);
         Self::number_paper_space_viewports(document);
         // Before R2018 a multiline attribute is stored as one attribute per
-        // line plus an ACAD_MLATT record, as in DXF.
+        // line plus an ACAD_MLATT record, as in DXF. Only that representation
+        // needs placement reconstruction. In R2018+ the outer ATTRIB/ATTDEF
+        // and its embedded MTEXT have independent placements, even for left/baseline.
         if document.version < crate::types::DxfVersion::AC1032 {
-            crate::io::dxf::multiline_attributes::merge(document);
+            crate::io::dxf::multiline_attributes::merge(document, true);
         }
         document.ensure_model_layout();
 
@@ -4086,6 +4400,29 @@ impl DwgDocumentBuilder {
             .iter()
             .filter(|(handle, _)| document.raw_records.contains_key(&handle.value()))
             .map(|(handle, object)| (*handle, object.clone()))
+            .collect();
+        document.source_orphan_xrecords = document
+            .objects
+            .iter()
+            .filter_map(|(handle, object)| {
+                // An owner absent from the input map was not deleted by this edit.
+                // Snapshot only the orphan XRECORDs whose sole reactor was that owner.
+                let crate::objects::ObjectType::XRecord(x) = object else {
+                    return None;
+                };
+                if x.owner.is_null()
+                    || x.reactors != [x.owner]
+                    || handles.binary_search(&x.owner.value()).is_ok()
+                {
+                    return None;
+                }
+                let mut snapshot = x.clone();
+                if snapshot.entries_complete && snapshot.raw_data.is_empty() {
+                    snapshot.raw_dwg_data = None;
+                    snapshot.raw_dwg_handle_bits = 0;
+                }
+                Some((*handle, snapshot))
+            })
             .collect();
         if perf {
             diagnostic!(
@@ -4183,10 +4520,10 @@ impl DwgDocumentBuilder {
 
     fn rebuild_block_membership(
         document: &mut CadDocument,
-        binary_entity_owner: Option<&foldhash::HashMap<Handle, Handle>>,
-        source_record_order: Option<&foldhash::HashMap<Handle, usize>>,
+        binary_entity_owner: Option<&HashMap<Handle, Handle>>,
+        source_record_order: Option<&HashMap<Handle, usize>>,
     ) {
-        let valid_owners: foldhash::HashSet<Handle> = document
+        let valid_owners: HashSet<Handle> = document
             .block_records
             .iter()
             .map(|record| record.handle)
@@ -4222,8 +4559,8 @@ impl DwgDocumentBuilder {
                 }
                 valid_owners.contains(&owner).then_some((owner, handle))
             });
-        let mut by_owner: foldhash::HashMap<Handle, Vec<Handle>> =
-            foldhash::HashMap::with_capacity_and_hasher(
+        let mut by_owner: HashMap<Handle, Vec<Handle>> =
+            HashMap::with_capacity_and_hasher(
                 document.block_records.len(),
                 Default::default(),
             );
@@ -4235,16 +4572,22 @@ impl DwgDocumentBuilder {
             (&mut document.block_records, &document.block_entity_handles);
         for record in block_records.iter_mut() {
             let mut handles = by_owner.remove(&record.handle).unwrap_or_default();
+            let explicit = super::explicit_definition(document.dwg_source_version, record);
             if let Some(canonical) = canonical_block_order
                 .get(&record.handle)
-                .filter(|canonical| !canonical.is_empty())
+                .filter(|list| explicit || !list.is_empty())
             {
-                let order: foldhash::HashMap<Handle, usize> = canonical
+                let order: HashMap<Handle, usize> = canonical
                     .iter()
                     .copied()
                     .enumerate()
                     .map(|(index, handle)| (handle, index))
                     .collect();
+                // The handle map can still contain superseded geometry with
+                // a live owner. Only the header makes it a drawable member.
+                if explicit {
+                    handles.retain(|handle| order.contains_key(handle));
+                }
                 handles.sort_by_key(|handle| order.get(handle).copied().unwrap_or(usize::MAX));
             } else if let Some(order) = source_record_order {
                 handles.sort_by_key(|handle| order.get(handle).copied().unwrap_or(usize::MAX));
@@ -4259,7 +4602,7 @@ impl DwgDocumentBuilder {
         handle: u64,
         raw_type_code: i16,
         type_code: i16,
-        mut reader: &mut crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader,
+        mut reader: &mut DwgMergedReader,
         document: &mut Pass2Output,
         maps: &HandleMaps,
         pending: &mut PendingPolylines,
@@ -4301,9 +4644,12 @@ impl DwgDocumentBuilder {
                 document.header.paper_space_block_handle,
             );
             // Keep the verbatim record so an untouched entity can be copied on write
-            // instead of re-encoded (see EntityCommon::raw_record).
-            if !self.skip_roundtrip_data {
-                entity_common.raw_record = Some(std::sync::Arc::new(crate::entities::RawRecord {
+            // instead of re-encoded (see EntityCommon::raw_record). Folded child
+            // records are always re-encoded from the parent's model.
+            if !self.skip_roundtrip_data
+                && !matches!(type_code, OBJ_VERTEX_2D | OBJ_VERTEX_3D | OBJ_SEQEND)
+            {
+                entity_common.raw_record = Some(std::sync::Arc::new(RawRecord {
                     data: reader.raw_merged_data(),
                     handle_bits: reader.get_handle_bits(),
                     version: self.obj_reader.dxf_version(),
@@ -4418,6 +4764,7 @@ impl DwgDocumentBuilder {
                             entity_common.graphic_data.clone().unwrap_or_default(),
                             entity_common.handle.value(),
                         ),
+                        #[expect(clippy::unreachable, reason = "the outer arm matched only these object types")]
                         _ => unreachable!(),
                     };
                     document.push_entity(EntityType::Extended(Box::new(ExtendedEntity {
@@ -4487,7 +4834,7 @@ impl DwgDocumentBuilder {
                     // The reader already decoded the invisible-edge flags; the
                     // DXF path applies them but the DWG builder used to drop
                     // them, so file-hidden 3DFACE edges rendered visible.
-                    e.invisible_edges = crate::entities::face3d::InvisibleEdgeFlags::from_bits(
+                    e.invisible_edges = InvisibleEdgeFlags::from_bits(
                         data.invisible_edges as u8,
                     );
                     e.common = entity_common;
@@ -4562,13 +4909,21 @@ impl DwgDocumentBuilder {
                         self.obj_reader.version(),
                         self.obj_reader.dxf_version(),
                     );
-                    let mut e = crate::entities::Table::default();
+                    let mut e = Table::default();
                     e.common = entity_common;
                     e.insertion_point = data.insert.insert_point;
                     e.normal = data.insert.normal;
                     e.horizontal_direction = data.horizontal_direction;
                     if data.insert.block_handle != 0 {
                         e.block_record_handle = Some(Handle::from(data.insert.block_handle));
+                        // The file names the block by handle alone. A handle
+                        // without a block leaves the name empty, so a save
+                        // still finds that the table needs a picture.
+                        e.block_name = maps
+                            .blocks
+                            .get(&data.insert.block_handle)
+                            .cloned()
+                            .unwrap_or_default();
                     }
                     if data.style_handle != 0 {
                         e.table_style_handle = Some(Handle::from(data.style_handle));
@@ -4580,6 +4935,7 @@ impl DwgDocumentBuilder {
                     e.description = data.description;
                     e.field_handles = data.field_handles;
                     e.base_style = data.base_style;
+                    e.empty_base_style_type = data.empty_base_style_type;
                     e.merged_ranges = data.merged_ranges;
                     e.sync_cells_from_merged_ranges();
                     e.break_options = BreakOptionFlags::from_bits_retain(data.break_options as u32);
@@ -4615,7 +4971,7 @@ impl DwgDocumentBuilder {
                     e.vertices = data
                         .vertices
                         .into_iter()
-                        .map(|v| crate::entities::lwpolyline::LwVertex {
+                        .map(|v| LwVertex {
                             location: crate::types::Vector2::new(v.x, v.y),
                             start_width: v.start_width,
                             end_width: v.end_width,
@@ -4665,7 +5021,7 @@ impl DwgDocumentBuilder {
                         self.obj_reader.version(),
                         self.obj_reader.dxf_version(),
                     );
-                    let mut e = crate::entities::Helix::new();
+                    let mut e = Helix::new();
                     e.common = entity_common;
                     e.spline.degree = data.degree;
                     e.spline.flags.rational = data.rational;
@@ -4694,7 +5050,7 @@ impl DwgDocumentBuilder {
                     e.turns = reader.read_bit_double();
                     e.turn_height = reader.read_bit_double();
                     e.handedness = reader.read_bit();
-                    e.constraint = crate::entities::HelixConstraint::from_code(reader.read_byte());
+                    e.constraint = HelixConstraint::from_code(reader.read_byte());
                     document.push_entity(EntityType::Helix(Box::new(e)));
                 }
                 OBJ_TEXT => {
@@ -4779,13 +5135,11 @@ impl DwgDocumentBuilder {
                     e.dwg_unknown_bit4 = data.unknown_bit4;
                     e.dwg_unknown_bit5 = data.unknown_bit5;
                     e.dwg_unknown_short1 = data.unknown_short1;
-                    // R13–R14 stores the hook in bit 3 of the arrowhead field.
-                    // Later versions derive it from the leader geometry.
-                    e.hookline_enabled = if self.obj_reader.version().r13_14_only() {
-                        (data.arrowhead_type & 8) != 0
-                    } else {
-                        e.derived_hookline_enabled()
-                    };
+                    // No version stores the hook: it follows from the
+                    // leader's geometry. The R13-R14 arrowhead field is not
+                    // it (AutoCAD saves 8 there for a spline leader, which
+                    // has no hook, and 0 for a hooked text leader).
+                    e.hookline_enabled = e.derived_hookline_enabled();
                     document.push_entity(EntityType::Leader(e));
                 }
                 OBJ_TOLERANCE => {
@@ -4820,7 +5174,7 @@ impl DwgDocumentBuilder {
                     pat.lines = data
                         .pattern_lines
                         .into_iter()
-                        .map(|pl| crate::entities::hatch::HatchPatternLine {
+                        .map(|pl| HatchPatternLine {
                             angle: pl.angle,
                             base_point: pl.base_point,
                             offset: pl.offset,
@@ -4834,14 +5188,14 @@ impl DwgDocumentBuilder {
                     e.pattern_angle = data.pattern_angle;
                     e.pattern_scale = data.pattern_scale;
                     e.pattern_type = match data.pattern_type {
-                        0 => crate::entities::hatch::HatchPatternType::UserDefined,
-                        2 => crate::entities::hatch::HatchPatternType::Custom,
-                        _ => crate::entities::hatch::HatchPatternType::Predefined,
+                        0 => HatchPatternType::UserDefined,
+                        2 => HatchPatternType::Custom,
+                        _ => HatchPatternType::Predefined,
                     };
                     e.style = match data.style {
-                        1 => crate::entities::hatch::HatchStyleType::Outer,
-                        2 => crate::entities::hatch::HatchStyleType::Ignore,
-                        _ => crate::entities::hatch::HatchStyleType::Normal,
+                        1 => HatchStyleType::Outer,
+                        2 => HatchStyleType::Ignore,
+                        _ => HatchStyleType::Normal,
                     };
                     e.pixel_size = data.pixel_size;
                     // Collect boundary handle counts before consuming paths
@@ -4867,7 +5221,7 @@ impl DwgDocumentBuilder {
                         .gradient_colors
                         .into_iter()
                         .map(|(value, color, color_name, book_name)| {
-                            crate::entities::hatch::GradientColorEntry {
+                            GradientColorEntry {
                                 value,
                                 color,
                                 color_name,
@@ -4928,7 +5282,7 @@ impl DwgDocumentBuilder {
                         e.status.is_on = true;
                     }
                     // VIEWPORT grid behavior uses status bits 18..21.
-                    e.grid_flags = crate::entities::GridFlags::from_bits(
+                    e.grid_flags = GridFlags::from_bits(
                         ((data.status_flags >> 18) & 0xf) as i16,
                     );
                     e.style_sheet = data.style_sheet;
@@ -5025,7 +5379,7 @@ impl DwgDocumentBuilder {
                     e.flags.closed = (data.closed_flag & 1) != 0;
                     // smooth_type was decoded by the reader but the builder used
                     // to drop it (spline/curve-fit 3D polylines lost their fit).
-                    e.smooth_type = crate::entities::polyline3d::SmoothSurfaceType::from_dwg_code(
+                    e.smooth_type = polyline3d::SmoothSurfaceType::from_dwg_code(
                         data.smooth_type,
                     );
                     e.flags.spline_fit = data.smooth_type != 0;
@@ -5235,7 +5589,6 @@ impl DwgDocumentBuilder {
                         .vertices
                         .into_iter()
                         .map(|vd| {
-                            use crate::entities::mline::{MLineSegment, MLineVertex};
                             let mut mv = MLineVertex::new(vd.position);
                             mv.direction = vd.direction;
                             mv.miter = vd.miter;
@@ -5504,24 +5857,31 @@ impl DwgDocumentBuilder {
                 OBJ_BLOCK => {
                     // BLOCK entity: read block name after common entity data
                     let name = reader.read_variable_text();
-                    let mut b = crate::entities::Block::new(name, crate::types::Vector3::ZERO);
+                    let mut b = Block::new(name, crate::types::Vector3::ZERO);
                     b.common = entity_common;
                     document.push_entity(EntityType::Block(b));
                 }
                 OBJ_ENDBLK => {
                     // ENDBLK marks the end of a block definition.
-                    let mut be = crate::entities::BlockEnd::new();
+                    let mut be = BlockEnd::new();
                     be.common = entity_common;
                     document.push_entity(EntityType::BlockEnd(be));
                 }
                 OBJ_SEQEND => {
                     // SEQEND terminates a polyline vertex or INSERT
-                    // attribute sequence. Store the seqend handle so
-                    // it can be preserved on the parent polyline.
+                    // attribute sequence. Store the seqend handle and any
+                    // independent display/stroke attributes for post-pass comparison.
                     entities::read_seqend(&mut reader);
-                    pending
-                        .seqends
-                        .insert(entity_data.owner_handle, entity_common.handle);
+                    let appearance = PendingChildAppearance::from_common(&entity_common);
+                    pending.seqends.insert(
+                        entity_data.owner_handle,
+                        PendingSeqend {
+                            handle: entity_common.handle,
+                            appearance,
+                            linetype: entity_common.linetype,
+                            linetype_handle: entity_common.linetype_handle,
+                        },
+                    );
                 }
 
                 // ── Vertex child entities ──────────────────────────
@@ -5532,22 +5892,24 @@ impl DwgDocumentBuilder {
                 OBJ_VERTEX_2D => {
                     let mut data = entities::read_vertex2d(&mut reader, self.obj_reader.version());
                     data.handle = entity_common.handle;
+                    let appearance = PendingChildAppearance::from_common(&entity_common);
                     pending
                         .vertices
                         .entry(entity_data.owner_handle)
                         .or_default()
-                        .push(PendingVertex::V2D(data));
+                        .push(PendingVertex::V2D(data, appearance));
                 }
                 OBJ_VERTEX_3D => {
                     let mut data = entities::read_vertex3d(&mut reader);
                     data.handle = entity_common.handle;
+                    let appearance = PendingChildAppearance::from_common(&entity_common);
                     pending
                         .vertices
                         .entry(entity_data.owner_handle)
                         .or_default()
                         .push(PendingVertex::V3D(
                             data,
-                            PendingVertexCommon::Layer(entity_common.layer),
+                            PendingVertexCommon::Layer(entity_common.layer, appearance),
                         ));
                 }
                 OBJ_VERTEX_MESH | OBJ_VERTEX_PFACE => {
@@ -5574,7 +5936,6 @@ impl DwgDocumentBuilder {
 
                 // ── Underlay reference (PDF / DWF / DGN) ───────────
                 code @ (OBJ_PDFUNDERLAY | OBJ_DWFUNDERLAY | OBJ_DGNUNDERLAY) => {
-                    use crate::entities::underlay::{Underlay, UnderlayDisplayFlags, UnderlayType};
                     let utype = if code == OBJ_DWFUNDERLAY {
                         UnderlayType::Dwf
                     } else if code == OBJ_DGNUNDERLAY {
@@ -5607,40 +5968,7 @@ impl DwgDocumentBuilder {
                 // ── Raster image / Wipeout ─────────────────────────
                 OBJ_IMAGE => {
                     let data = entities::read_raster_image(&mut reader, self.obj_reader.version());
-                    let mut e =
-                        RasterImage::new("", data.insertion_point, data.size.x, data.size.y);
-                    e.common = entity_common;
-                    e.class_version = data.class_version;
-                    e.u_vector = data.u_vector;
-                    e.v_vector = data.v_vector;
-                    e.flags = ImageDisplayFlags::from_bits_truncate(data.flags);
-                    e.clipping_enabled = data.clipping_enabled;
-                    e.brightness = data.brightness;
-                    e.contrast = data.contrast;
-                    e.fade = data.fade;
-                    // Propagate clip boundary the same way Wipeout does — the
-                    // parser used to discard the vertices, leaving the default
-                    // boundary on the entity. Without this, clip regions
-                    // shrink/expand by orders of magnitude on render.
-                    e.clip_boundary = crate::entities::raster_image::ClipBoundary {
-                        clip_type: if data.clip_type == 1 {
-                            crate::entities::raster_image::ClipType::Rectangular
-                        } else {
-                            crate::entities::raster_image::ClipType::Polygonal
-                        },
-                        clip_mode: if data.clip_inverted {
-                            crate::entities::raster_image::ClipMode::Inside
-                        } else {
-                            crate::entities::raster_image::ClipMode::Outside
-                        },
-                        vertices: data.clip_boundary_vertices,
-                    };
-                    if data.definition_handle != 0 {
-                        e.definition_handle = Some(Handle::from(data.definition_handle));
-                    }
-                    if data.reactor_handle != 0 {
-                        e.definition_reactor_handle = Some(Handle::from(data.reactor_handle));
-                    }
+                    let e = data.into_image(entity_common);
                     document.push_entity(EntityType::RasterImage(e));
                 }
                 OBJ_WIPEOUT => {
@@ -5658,14 +5986,14 @@ impl DwgDocumentBuilder {
                     e.contrast = data.contrast;
                     e.fade = data.fade;
                     e.clip_mode = if data.clip_inverted {
-                        crate::entities::WipeoutClipMode::Inside
+                        WipeoutClipMode::Inside
                     } else {
-                        crate::entities::WipeoutClipMode::Outside
+                        WipeoutClipMode::Outside
                     };
                     e.clip_type = if data.clip_type == 1 {
-                        crate::entities::WipeoutClipType::Rectangular
+                        WipeoutClipType::Rectangular
                     } else {
-                        crate::entities::WipeoutClipType::Polygonal
+                        WipeoutClipType::Polygonal
                     };
                     e.clip_boundary_vertices = data.clip_boundary_vertices;
                     if data.definition_handle != 0 {
@@ -5692,7 +6020,7 @@ impl DwgDocumentBuilder {
                     // DWG keeps no source application; the object's storage
                     // names it.
                     e.source_application =
-                        crate::entities::ole_user_type(&e.encoded_payload()).unwrap_or_default();
+                        ole_user_type(&e.encoded_payload()).unwrap_or_default();
                     document.push_entity(EntityType::Ole2Frame(Box::new(e)));
                 }
 
@@ -5728,9 +6056,9 @@ impl DwgDocumentBuilder {
                     let mut e = Solid3D::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
-                        crate::entities::solid3d::AcisVersion::Version2
+                        AcisVersion::Version2
                     } else {
-                        crate::entities::solid3d::AcisVersion::Version1
+                        AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.sat_data;
                     e.acis_data.sab_data = data.sab_data;
@@ -5778,9 +6106,9 @@ impl DwgDocumentBuilder {
                     let mut e = Region::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
-                        crate::entities::solid3d::AcisVersion::Version2
+                        AcisVersion::Version2
                     } else {
-                        crate::entities::solid3d::AcisVersion::Version1
+                        AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.sat_data;
                     e.acis_data.sab_data = data.sab_data;
@@ -5819,9 +6147,9 @@ impl DwgDocumentBuilder {
                     let mut e = Body::new();
                     e.common = entity_common;
                     e.acis_data.version = if data.is_binary {
-                        crate::entities::solid3d::AcisVersion::Version2
+                        AcisVersion::Version2
                     } else {
-                        crate::entities::solid3d::AcisVersion::Version1
+                        AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.sat_data;
                     e.acis_data.sab_data = data.sab_data;
@@ -5866,13 +6194,13 @@ impl DwgDocumentBuilder {
                 OBJ_SURFACE | OBJ_PLANESURFACE | OBJ_EXTRUDEDSURFACE | OBJ_LOFTEDSURFACE
                 | OBJ_REVOLVEDSURFACE | OBJ_SWEPTSURFACE | OBJ_NURBSURFACE => {
                     let kind = match type_code {
-                        OBJ_PLANESURFACE => crate::entities::SurfaceKind::Plane,
-                        OBJ_EXTRUDEDSURFACE => crate::entities::SurfaceKind::Extruded,
-                        OBJ_LOFTEDSURFACE => crate::entities::SurfaceKind::Lofted,
-                        OBJ_REVOLVEDSURFACE => crate::entities::SurfaceKind::Revolved,
-                        OBJ_SWEPTSURFACE => crate::entities::SurfaceKind::Swept,
-                        OBJ_NURBSURFACE => crate::entities::SurfaceKind::Nurb,
-                        _ => crate::entities::SurfaceKind::Generic,
+                        OBJ_PLANESURFACE => SurfaceKind::Plane,
+                        OBJ_EXTRUDEDSURFACE => SurfaceKind::Extruded,
+                        OBJ_LOFTEDSURFACE => SurfaceKind::Lofted,
+                        OBJ_REVOLVEDSURFACE => SurfaceKind::Revolved,
+                        OBJ_SWEPTSURFACE => SurfaceKind::Swept,
+                        OBJ_NURBSURFACE => SurfaceKind::Nurb,
+                        _ => SurfaceKind::Generic,
                     };
                     let data = entities::read_surface(
                         &mut reader,
@@ -5884,9 +6212,9 @@ impl DwgDocumentBuilder {
                     let mut e = Surface::new(kind);
                     e.common = entity_common;
                     e.acis_data.version = if data.acis.is_binary {
-                        crate::entities::solid3d::AcisVersion::Version2
+                        AcisVersion::Version2
                     } else {
-                        crate::entities::solid3d::AcisVersion::Version1
+                        AcisVersion::Version1
                     };
                     e.acis_data.sat_data = data.acis.sat_data;
                     e.acis_data.sab_data = data.acis.sab_data;
@@ -5942,7 +6270,7 @@ impl DwgDocumentBuilder {
                                 Box::new(ExtendedEntity {
                                     common: entity_common,
                                     data: ExtendedEntityData::Format(
-                                        crate::entities::FormatData {
+                                        FormatData {
                                             raw_dwg_data: Some(
                                                 reader.raw_merged_data(),
                                             ),
@@ -5994,7 +6322,7 @@ impl DwgDocumentBuilder {
                                 Box::new(ExtendedEntity {
                                     common: entity_common,
                                     data: ExtendedEntityData::RegisteredClass(
-                                        crate::entities::RegisteredClassEntityData {
+                                        RegisteredClassEntityData {
                                             dxf_name,
                                             cpp_class_name: name.to_string(),
                                             properties: Vec::new(),
@@ -6088,13 +6416,13 @@ impl DwgDocumentBuilder {
                                 .cloned()
                                 .filter(|n| !n.is_empty())
                                 .unwrap_or_else(|| format!("DWG_TYPE_{}", type_code));
-                            if crate::classes::arch::is_architecture_name(&name) {
+                            if let Some(toolset) = class_names.toolset(type_code) {
                                 let cpp = class_names
                                     .cpp
                                     .get(&type_code)
                                     .cloned()
                                     .unwrap_or_default();
-                                let mut data = crate::classes::arch::ArchEntityData::from_parts(
+                                let mut data = crate::classes::ToolsetEntity::from_parts(
                                     name,
                                     cpp,
                                     entity_common.graphic_data.as_deref(),
@@ -6103,21 +6431,61 @@ impl DwgDocumentBuilder {
                                 data.dwg_handle_bits = reader.get_handle_bits();
                                 data.raw_dwg_data = Some(reader.raw_merged_data());
                                 data.dwg_source_version = Some(document.version);
+                                #[cfg(feature = "arch")]
                                 data.decode_fields();
-                                document.push_entity(EntityType::Extended(Box::new(
-                                    ExtendedEntity {
-                                        common: entity_common,
-                                        data: ExtendedEntityData::Arch(data),
-                                    },
-                                )));
+                                #[cfg(feature = "raster")]
+                                let image =
+                                    crate::classes::raster::embedded_image(&data, &entity_common);
+                                #[cfg(not(feature = "raster"))]
+                                let image: Option<RasterImage> = None;
+                                if let Some(image) = image {
+                                    document.push_entity(EntityType::RasterImage(image));
+                                } else {
+                                    match ExtendedEntityData::from_toolset(toolset, data) {
+                                        Ok(data) => {
+                                            document.push_entity(EntityType::Extended(Box::new(
+                                                ExtendedEntity {
+                                                    common: entity_common,
+                                                    data,
+                                                },
+                                            )));
+                                        }
+                                        // The toolset's feature is off: keep the
+                                        // record as an unknown entity.
+                                        Err(data) => {
+                                            let mut e = UnknownEntity::new(data.dxf_name);
+                                            e.common = entity_common;
+                                            e.dwg_type_code = data.dwg_type_code;
+                                            e.dwg_handle_bits = data.dwg_handle_bits;
+                                            e.raw_dwg_data = data.raw_dwg_data;
+                                            e.dwg_source_version = data.dwg_source_version;
+                                            document.push_entity(EntityType::Unknown(e));
+                                        }
+                                    }
+                                }
                             } else {
-                                let mut e = UnknownEntity::new(name);
-                                e.common = entity_common;
-                                e.dwg_type_code = type_code;
-                                e.dwg_handle_bits = reader.get_handle_bits();
-                                e.raw_dwg_data = Some(reader.raw_merged_data());
-                                e.dwg_source_version = Some(document.version);
-                                document.push_entity(EntityType::Unknown(e));
+                                let map = (name == online_map::ONLINE_MAP)
+                                    .then(|| {
+                                        let cpp = class_names.cpp.get(&type_code).cloned();
+                                        online_map::read(
+                                            &mut reader.clone(),
+                                            &entity_common,
+                                            cpp.unwrap_or_default(),
+                                            type_code,
+                                        )
+                                    })
+                                    .flatten();
+                                if let Some(map) = map {
+                                    document.push_entity(EntityType::RasterImage(map));
+                                } else {
+                                    let mut e = UnknownEntity::new(name);
+                                    e.common = entity_common;
+                                    e.dwg_type_code = type_code;
+                                    e.dwg_handle_bits = reader.get_handle_bits();
+                                    e.raw_dwg_data = Some(reader.raw_merged_data());
+                                    e.dwg_source_version = Some(document.version);
+                                    document.push_entity(EntityType::Unknown(e));
+                                }
                             }
                         }
                     }
@@ -6625,7 +6993,6 @@ impl DwgDocumentBuilder {
                     );
                 }
                 code @ (OBJ_PDFDEFINITION | OBJ_DWFDEFINITION | OBJ_DGNDEFINITION) => {
-                    use crate::entities::underlay::UnderlayType;
                     let utype = if code == OBJ_DWFDEFINITION {
                         UnderlayType::Dwf
                     } else if code == OBJ_DGNDEFINITION {
@@ -6634,7 +7001,7 @@ impl DwgDocumentBuilder {
                         UnderlayType::Pdf
                     };
                     let data = objects::read_underlay_definition(&mut reader);
-                    let mut obj = crate::objects::UnderlayDefinition::new(utype);
+                    let mut obj = UnderlayDefinition::new(utype);
                     obj.handle = Handle::from(handle);
                     obj.owner_handle = owner_handle;
                     // The underlays that use the definition.
@@ -6962,7 +7329,7 @@ impl DwgDocumentBuilder {
                         &mut reader,
                         self.obj_reader.version(),
                     );
-                    let mut obj = crate::entities::Table::new(
+                    let mut obj = Table::new(
                         crate::types::Vector3::ZERO,
                         0,
                         0,
@@ -6983,7 +7350,7 @@ impl DwgDocumentBuilder {
                     obj.columns = columns;
                     obj.rows = rows;
                     obj.field_handles = field_handles;
-                    obj.base_style = base_style;
+                    (obj.base_style, obj.empty_base_style_type) = base_style;
                     obj.merged_ranges = merged_ranges;
                     obj.sync_cells_from_merged_ranges();
                     obj.table_style_handle = (style_handle != 0)
@@ -7496,7 +7863,7 @@ impl DwgDocumentBuilder {
                             ) = &data
                             {
                                 document.section_view_style = Some(
-                                    crate::entities::SectionViewStyle {
+                                    SectionViewStyle {
                                         show_arrows: style.flags & 0x02 != 0,
                                         show_plane_line: style.flags & 0x08 != 0,
                                         show_end_lines: style.flags & 0x20 != 0,
@@ -8307,8 +8674,8 @@ impl DwgDocumentBuilder {
                         }
                         let type_name =
                             Self::unknown_object_type_name(class_names, raw_type_code);
-                        let object = if crate::classes::arch::is_architecture_name(&type_name) {
-                            let mut arch = crate::classes::arch::ArchObject::new(
+                        let object = if let Some(toolset) = class_names.toolset(raw_type_code) {
+                            let mut arch = crate::classes::ToolsetObject::new(
                                 type_name,
                                 Handle::from(handle),
                                 owner_handle,
@@ -8330,7 +8697,18 @@ impl DwgDocumentBuilder {
                             arch.raw_dwg_data = Some(raw_data);
                             arch.raw_dwg_handle_bits = raw_handle_bits;
                             arch.raw_dwg_version = Some(document.version);
-                            crate::objects::ObjectType::Arch(arch)
+                            match crate::objects::ObjectType::from_toolset(toolset, arch) {
+                                Ok(object) => object,
+                                Err(arch) => crate::objects::ObjectType::Unknown {
+                                    type_name: arch.dxf_name,
+                                    handle: arch.handle,
+                                    owner: arch.owner,
+                                    raw_dxf_codes: None,
+                                    raw_dwg_data: arch.raw_dwg_data,
+                                    raw_dwg_handle_bits: arch.raw_dwg_handle_bits,
+                                    raw_dwg_version: arch.raw_dwg_version,
+                                },
+                            }
                         } else {
                             crate::objects::ObjectType::Unknown {
                                 type_name,
@@ -8530,6 +8908,74 @@ mod tests {
     }
 
     #[test]
+    fn dwg_block_membership_does_not_promote_unlisted_owner_records() {
+        use crate::tables::BlockRecord;
+        use crate::types::DxfVersion;
+        use crate::{DwgReader, DwgWriter};
+
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        doc.dwg_source_version = Some(doc.version);
+        let mut block = BlockRecord::new("PART");
+        let owner = doc.allocate_handle();
+        block.handle = owner;
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        doc.block_records.add(block).unwrap();
+
+        // Three coincident lines share a valid owner. Only two are listed.
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.owner_handle = owner;
+        let [a, stale, b] = std::array::from_fn(|_| {
+            doc.add_loaded_entity(EntityType::Line(line.clone()))
+        });
+        doc.block_entity_handles.insert(owner, vec![b, a]);
+        let mut owners = HashMap::default();
+        owners.insert(a, owner);
+        owners.insert(b, owner);
+
+        DwgDocumentBuilder::rebuild_block_membership(&mut doc, Some(&owners), None);
+        assert_eq!(doc.block_records.get("PART").unwrap().entity_handles, [b, a]);
+        // Missing-block repair can run this a second time without the reverse map.
+        DwgDocumentBuilder::rebuild_block_membership(&mut doc, None, None);
+        assert_eq!(doc.block_records.get("PART").unwrap().entity_handles, [b, a]);
+        assert!(doc.get_entity(stale).is_some());
+
+        let bytes = DwgWriter::write_to_vec(&doc).unwrap();
+        let saved = DwgReader::from_stream(std::io::Cursor::new(bytes)).read().unwrap();
+        assert_eq!(saved.block_records.get("PART").unwrap().entity_handles, [b, a]);
+        assert_eq!(saved.get_entity(stale).unwrap().common().owner_handle, owner);
+    }
+
+    #[test]
+    fn empty_definition_is_explicit_only_for_modern_local_blocks() {
+        use crate::tables::BlockRecord;
+        use crate::types::DxfVersion;
+
+        for (version, xref, listed) in [
+            (DxfVersion::AC1015, false, true),
+            (DxfVersion::AC1018, true, true),
+            (DxfVersion::AC1018, false, false),
+        ] {
+            let mut doc = CadDocument::with_version(version);
+            doc.dwg_source_version = Some(version);
+            let mut block = BlockRecord::new("EMPTY");
+            let owner = doc.allocate_handle();
+            block.handle = owner;
+            block.flags.is_xref = xref;
+            doc.block_records.add(block).unwrap();
+            doc.block_entity_handles.insert(owner, Vec::new());
+            let mut line = Line::new();
+            line.common.owner_handle = owner;
+            let h = doc.add_loaded_entity(EntityType::Line(line));
+            DwgDocumentBuilder::rebuild_block_membership(&mut doc, None, None);
+            let members = &doc.block_records.get("EMPTY").unwrap().entity_handles;
+            assert_eq!(members.contains(&h), listed);
+            assert!(doc.get_entity(h).is_some());
+        }
+    }
+
+    #[test]
     fn missing_non_null_owner_is_left_out_of_block_membership() {
         let mut document = CadDocument::new();
         let model = document.header.model_space_block_handle;
@@ -8626,7 +9072,7 @@ mod tests {
         let mut line = Line::new();
         line.common.owner_handle = Handle::new(0xDEAD);
         let handle = document.add_loaded_entity(EntityType::Line(line));
-        let mut binary_owners = foldhash::HashMap::default();
+        let mut binary_owners = HashMap::default();
         binary_owners.insert(handle, paper);
 
         DwgDocumentBuilder::rebuild_block_membership(&mut document, Some(&binary_owners), None);
@@ -8776,7 +9222,7 @@ mod tests {
 }
 
 fn read_registered_payload(
-    reader: &mut crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader,
+    reader: &mut DwgMergedReader,
     current_handle: u64,
 ) -> (
     crate::objects::ProxyPayload,
@@ -8832,7 +9278,7 @@ fn read_registered_payload(
 /// R2018 SECTIONLINE entities. Unknown-but-verified scalar fields are retained
 /// under `raw_*` names instead of assigning speculative semantics.
 fn decode_section_symbol(
-    reader: &mut crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader,
+    reader: &mut DwgMergedReader,
 ) -> Option<SectionSymbol> {
     let mut symbol = SectionSymbol::new();
     symbol.view_symbol_version = reader.read_bit_short();
@@ -8851,7 +9297,7 @@ fn decode_section_symbol(
     }
     symbol.points.reserve(point_count);
     for _ in 0..point_count {
-        symbol.points.push(crate::entities::SectionSymbolPoint {
+        symbol.points.push(SectionSymbolPoint {
             point: reader.read_3bit_double(),
             bulge: reader.read_bit_double(),
             label: reader.read_variable_text(),
@@ -8877,7 +9323,7 @@ fn decode_section_symbol(
 /// Returns the fields the renderer needs; the caller keeps the raw record for
 /// verbatim write-back.
 fn decode_section_view_style(
-    reader: &mut crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader,
+    reader: &mut DwgMergedReader,
     r2018_plus: bool,
 ) -> Option<SectionViewStyle> {
     // AcDbModelDocViewStyle base.
@@ -9161,7 +9607,7 @@ fn matrix_from_dxf_4x3(v: &[f64; 12]) -> crate::types::Matrix4 {
 }
 
 fn map_dimension_common(
-    base: &mut crate::entities::dimension::DimensionBase,
+    base: &mut DimensionBase,
     common: &entities::DimensionCommonData,
     maps: &HandleMaps,
 ) {
@@ -9176,16 +9622,16 @@ fn map_dimension_common(
     base.text_rotation = common.text_rotation;
     base.horizontal_direction = common.horizontal_direction;
     base.attachment_point = match common.attachment_point {
-        1 => crate::entities::dimension::AttachmentPointType::TopLeft,
-        2 => crate::entities::dimension::AttachmentPointType::TopCenter,
-        3 => crate::entities::dimension::AttachmentPointType::TopRight,
-        4 => crate::entities::dimension::AttachmentPointType::MiddleLeft,
-        5 => crate::entities::dimension::AttachmentPointType::MiddleCenter,
-        6 => crate::entities::dimension::AttachmentPointType::MiddleRight,
-        7 => crate::entities::dimension::AttachmentPointType::BottomLeft,
-        8 => crate::entities::dimension::AttachmentPointType::BottomCenter,
-        9 => crate::entities::dimension::AttachmentPointType::BottomRight,
-        _ => crate::entities::dimension::AttachmentPointType::MiddleCenter,
+        1 => AttachmentPointType::TopLeft,
+        2 => AttachmentPointType::TopCenter,
+        3 => AttachmentPointType::TopRight,
+        4 => AttachmentPointType::MiddleLeft,
+        5 => AttachmentPointType::MiddleCenter,
+        6 => AttachmentPointType::MiddleRight,
+        7 => AttachmentPointType::BottomLeft,
+        8 => AttachmentPointType::BottomCenter,
+        9 => AttachmentPointType::BottomRight,
+        _ => AttachmentPointType::MiddleCenter,
     };
     base.line_spacing_factor = common.linespacing_factor;
     base.line_spacing_style = common.linespacing_style;
@@ -9233,7 +9679,7 @@ fn map_entity_common(
     // resolve, and the handle is the only way to tell the two apart (#113).
     common.layer_handle = (data.layer_handle != 0).then(|| Handle::from(data.layer_handle));
     // Line weight (raw DWG index byte → LineWeight)
-    common.line_weight = crate::types::LineWeight::from_dwg_index(data.line_weight);
+    common.line_weight = LineWeight::from_dwg_index(data.line_weight);
     // Reactors
     common.reactors = data.reactors.iter().map(|&h| Handle::from(h)).collect();
     // XDictionary handle
@@ -9314,7 +9760,6 @@ mod vertex_chain_tests {
 #[cfg(test)]
 mod pending_vertex_order_tests {
     use super::{entities, order_pending_vertices, PendingVertex};
-    use crate::entities::EntityCommon;
     use crate::types::{Handle, Vector3};
     use foldhash::{HashMap, HashMapExt};
 
@@ -9328,7 +9773,10 @@ mod pending_vertex_order_tests {
                         flags: 0,
                         position: Vector3::ZERO,
                     },
-                    super::PendingVertexCommon::Layer(String::new()),
+                    super::PendingVertexCommon::Layer(
+                        String::new(),
+                        super::PendingChildAppearance::default(),
+                    ),
                 )
             })
             .collect()
@@ -9444,6 +9892,7 @@ mod layer_handle_tests {
             linetype_flags: 0,
             linetype_handle: 0,
             color_book_handle: None,
+            color_word: 0,
             prev_entity_handle: None,
             next_entity_handle: None,
             material_flags: 0,
@@ -9633,5 +10082,34 @@ mod hatch_context_regression_tests {
         assert!(!elevated.evaluate);
         assert_eq!(elevated.main_remaining, 0);
         assert!(elevated.handle_remaining <= 7);
+    }
+}
+
+#[cfg(test)]
+mod multiline_attribute_placement_tests {
+    use super::*;
+    use crate::entities::attribute_entity::multiline_attribute_placement;
+    use crate::types::Vector3;
+
+    /// Attribute A0FC of hakanaktt/acadrust#1588: middle left, height 0.5.
+    #[test]
+    fn a_multiline_attribute_takes_its_placement_from_the_mtext_attachment() {
+        let mut mtext = MText::new();
+        mtext.attachment_point = AttachmentPoint::MiddleLeft;
+        mtext.insertion_point = Vector3::new(-13.50000000001455, 18.41393815371703, 0.0);
+        let stored = Vector3::new(-13.563437926344703, 18.163938153717027, 0.0);
+        let (horizontal, vertical, alignment, insertion) =
+            multiline_attribute_placement(&mtext, Vector3::UNIT_Z, 0.0, 0.5, stored);
+        assert_eq!((horizontal, vertical), (HorizontalAlignment::Left, VerticalAlignment::Middle));
+        assert_eq!(alignment, mtext.insertion_point);
+        assert!((insertion.x - -13.50000000001455).abs() < 1e-9);
+        assert!((insertion.y - 18.16393815371703).abs() < 1e-9);
+
+        // Centred: the insertion point depends on the width and stays.
+        mtext.attachment_point = AttachmentPoint::BottomCenter;
+        let (horizontal, vertical, _, insertion) =
+            multiline_attribute_placement(&mtext, Vector3::UNIT_Z, 0.0, 0.5, stored);
+        assert_eq!((horizontal, vertical), (HorizontalAlignment::Center, VerticalAlignment::Bottom));
+        assert_eq!(insertion, stored);
     }
 }

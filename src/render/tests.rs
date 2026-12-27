@@ -981,7 +981,7 @@ fn circle_and_arc_sample_their_endpoints() {
         Vector3::new(20.0, 0.0, 0.0),
         5.0,
         0.0,
-        std::f64::consts::FRAC_PI_2,
+        FRAC_PI_2,
     )))
     .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
@@ -1210,6 +1210,52 @@ fn open_chains_in_one_hatch_path_are_closed_each_on_itself() {
         .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
         .sum();
     assert!((area - 200.0).abs() < 1e-6, "filled {area}, the two squares are 200");
+}
+
+#[test]
+fn a_hatch_loop_flagged_not_closed_with_unordered_edges_is_one_loop() {
+    // Closed, then missing its last bit at one corner.
+    for corner in [10.0, 9.9] {
+        unordered_square_is_hatched(corner);
+    }
+}
+
+fn unordered_square_is_hatched(corner: f64) {
+    // A square whose sides are stored out of order and in either direction,
+    // as some files write their "not closed" paths.
+    let mut path = BoundaryPath::with_flags(crate::entities::BoundaryPathFlags::NOT_CLOSED);
+    for (a, b) in [
+        ((0.0, 10.0), (10.0, 10.0)),
+        ((0.0, 0.0), (10.0, 0.0)),
+        ((10.0, corner), (10.0, 0.0)),
+        ((0.0, 10.0), (0.0, 0.0)),
+    ] {
+        path.add_edge(BoundaryEdge::Line(crate::entities::LineEdge {
+            start: Vector2::new(a.0, a.1),
+            end: Vector2::new(b.0, b.1),
+        }));
+    }
+    // Horizontal pattern lines, one every unit.
+    let mut pattern = crate::entities::HatchPattern::new("LINES");
+    pattern.lines.push(crate::entities::HatchPatternLine {
+        angle: 0.0,
+        base_point: Vector2::new(0.0, 0.5),
+        offset: Vector2::new(0.0, 1.0),
+        dash_lengths: Vec::new(),
+    });
+    let mut hatch = Hatch::with_pattern(pattern);
+    hatch.paths.push(path);
+    let mut doc = doc();
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+
+    let scene = compile(&doc, &CompileOptions::default());
+    let drawn: f64 = scene
+        .strokes
+        .iter()
+        .flat_map(|stroke| stroke.points.windows(2))
+        .map(|pair| (pair[1] - pair[0]).length())
+        .sum();
+    assert!((drawn - 100.0).abs() < 1e-6, "{drawn} drawn, ten lines of 10 are 100 (corner {corner})");
 }
 
 #[test]
@@ -1659,6 +1705,7 @@ fn truetype_text_run_carries_the_decoded_string() {
     assert_eq!(scene.glyphs[0].text, "Ø25");
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn truetype_text_underline_is_a_stroke_under_the_span() {
     // The glyphs stay a TrueType run; the underline is a scene stroke beside
@@ -2167,7 +2214,7 @@ fn viewport_twist_rotates_model_geometry_counterclockwise() {
     )))
     .unwrap();
     let mut viewport = model_window(Vector3::new(10.0, 20.0, 0.0), 40.0, 40.0, 20.0);
-    viewport.twist_angle = std::f64::consts::FRAC_PI_2;
+    viewport.twist_angle = FRAC_PI_2;
     doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
         .unwrap();
     let scene = compile(&doc, &layout("Layout1"));
@@ -3790,7 +3837,7 @@ fn closer_face_wins_the_depth_test() {
 
 #[test]
 fn arc_text_characters_follow_the_circle() {
-    let anchors = super::compile::arc_anchors(
+    let anchors = compile::arc_anchors(
         Vector3::ZERO,
         10.0,
         0.0,
@@ -3803,6 +3850,7 @@ fn arc_text_characters_follow_the_circle() {
     assert!((anchors[1].position.y - anchors[0].position.x).abs() < 1e-5);
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn a_bmp_image_keeps_its_pixel_and_its_frame() {
     let dir = std::env::temp_dir().join(format!("acadrust-image-{}", std::process::id()));
@@ -3875,7 +3923,7 @@ trailer << /Root 1 0 R >>\n",
     let handle = definition.handle;
     doc.objects.insert(
         handle,
-        crate::objects::ObjectType::UnderlayDefinition(definition),
+        ObjectType::UnderlayDefinition(definition),
     );
     let mut underlay = crate::entities::Underlay::pdf();
     underlay.definition_handle = handle;
@@ -3899,9 +3947,9 @@ trailer << /Root 1 0 R >>\n",
 fn geo_marker_draws_its_circle() {
     let mut doc = doc();
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::GeoPositionMarker(
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::GeoPositionMarker(
                 crate::entities::GeoPositionMarkerData {
                     class_version: 0,
                     position: Vector3::new(3.0, 4.0, 0.0),
@@ -3938,7 +3986,7 @@ fn dwf_line_is_placed_at_the_underlay_insertion() {
     let handle = definition.handle;
     doc.objects.insert(
         handle,
-        crate::objects::ObjectType::UnderlayDefinition(definition),
+        ObjectType::UnderlayDefinition(definition),
     );
     let mut underlay = crate::entities::Underlay::dwf();
     underlay.definition_handle = handle;
@@ -3962,9 +4010,9 @@ fn dwf_line_is_placed_at_the_underlay_insertion() {
 fn point_cloud_draws_its_stored_extents() {
     let mut doc = doc();
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::PointCloud(
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::PointCloud(
                 crate::entities::PointCloudData {
                     class_version: 0,
                     origin: Vector3::ZERO,
@@ -4017,11 +4065,11 @@ fn coordination_model_draws_the_definition_box() {
     definition.handle = doc.allocate_handle();
     let handle = definition.handle;
     doc.objects
-        .insert(handle, crate::objects::ObjectType::ClassObject(definition));
+        .insert(handle, ObjectType::ClassObject(definition));
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::CoordinationModel(
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::CoordinationModel(
                 crate::entities::CoordinationModelData {
                     flags: 0,
                     definition_handle: handle,
@@ -4044,15 +4092,15 @@ fn coordination_model_draws_the_definition_box() {
 }
 
 #[test]
+#[cfg(feature = "arch")]
 fn arch_profile_and_proxy_polyline_are_dedicated() {
     let mut doc = doc();
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::Arch(crate::classes::arch::ArchEntityData {
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::Arch(crate::classes::ToolsetEntity {
                 dxf_name: "AEC_WALL".to_string(),
                 cpp_class_name: String::new(),
-                kind: crate::classes::arch::ArchKind::Wall,
                 profiles: vec![vec![Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0)]],
                 dwg_type_code: 0,
                 dwg_handle_bits: 0,
@@ -4091,9 +4139,10 @@ fn arch_profile_and_proxy_polyline_are_dedicated() {
     }));
 }
 
+#[cfg(feature = "arch")]
 #[test]
 fn constructed_aec_door_draws_the_opening_and_leaf() {
-    let doc = crate::classes::arch::door(900.0, 2100.0, None).expect("door");
+    let doc = crate::classes::aec::arch::door(900.0, 2100.0, None).expect("door");
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(scene.strokes.len() >= 9);
@@ -4102,9 +4151,10 @@ fn constructed_aec_door_draws_the_opening_and_leaf() {
     assert!(max.x - min.x >= 900.0);
 }
 
+#[cfg(feature = "arch")]
 #[test]
 fn constructed_aec_window_draws_the_frame_and_glazing() {
-    let doc = crate::classes::arch::window(1200.0, 1500.0, None).expect("window");
+    let doc = crate::classes::aec::arch::window(1200.0, 1500.0, None).expect("window");
     let scene = compile(&doc, &CompileOptions::default());
     assert!(scene.fallbacks.is_empty());
     assert!(scene.strokes.len() >= 8);
@@ -6140,6 +6190,7 @@ fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
     }
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
     let path = std::path::Path::new(r"C:\Windows\Fonts\arial.ttf");
@@ -6169,7 +6220,7 @@ fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
 #[test]
 fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
     let mut doc = CadDocument::new();
-    let line = |y: f64| EntityType::Line(crate::entities::Line::from_points(Vector3::new(0.0, y, 0.0), Vector3::new(1.0, y, 0.0)));
+    let line = |y: f64| EntityType::Line(Line::from_points(Vector3::new(0.0, y, 0.0), Vector3::new(1.0, y, 0.0)));
     let first = doc.add_entity(line(0.0)).unwrap();
     let second = doc.add_entity(line(1.0)).unwrap();
 
@@ -6190,6 +6241,7 @@ fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
 }
 
 /// A 4 x 2 BMP on disk, and a drawing that places it `times` times over 8 x 4.
+#[cfg(feature = "render")]
 fn placed_picture(name: &str, times: usize) -> (CadDocument, CompileOptions) {
     let dir = std::env::temp_dir().join(format!("acadrust-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -6212,6 +6264,7 @@ fn placed_picture(name: &str, times: usize) -> (CadDocument, CompileOptions) {
     (doc, CompileOptions::default())
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn compiling_a_placed_picture_decodes_nothing() {
     let (doc, options) = placed_picture("lazy", 3);
@@ -6221,6 +6274,7 @@ fn compiling_a_placed_picture_decodes_nothing() {
     assert_eq!(options.pictures.decodes(), 0);
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn one_file_placed_three_times_is_decoded_once_and_can_be_let_go() {
     let (doc, options) = placed_picture("shared", 3);
@@ -6238,6 +6292,7 @@ fn one_file_placed_three_times_is_decoded_once_and_can_be_let_go() {
     assert_eq!(options.pictures.decodes(), 2);
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn a_replaced_picture_file_is_read_again() {
     let (doc, options) = placed_picture("replaced", 1);
@@ -6255,6 +6310,7 @@ fn a_replaced_picture_file_is_read_again() {
     assert_eq!(now.pictures[0].image.pixels().unwrap()[0..4], [1, 2, 3, 255]);
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn a_picture_that_will_not_decode_says_so_when_its_pixels_are_asked_for() {
     let (doc, options) = placed_picture("broken", 1);
@@ -6281,4 +6337,45 @@ fn a_picture_that_will_not_decode_says_so_when_its_pixels_are_asked_for() {
         .skipped
         .iter()
         .any(|entry| entry.reason == "bitmap pixels were not decoded"));
+}
+
+#[test]
+fn leader_hook_line_runs_one_arrow_toward_the_annotation() {
+    let mut doc = doc();
+    let style = doc.dim_styles.get_mut("Standard").unwrap();
+    style.dimasz = 2.0;
+    style.dimscale = 1.0;
+    let mut leader = crate::entities::Leader::new();
+    leader.add_vertex(Vector3::new(0.0, 0.0, 0.0));
+    leader.add_vertex(Vector3::new(10.0, 10.0, 0.0));
+    leader.hookline_enabled = true;
+    doc.add_entity(EntityType::Leader(leader)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let at = |p: Vector3, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
+    // How far a point is from the nearest stroke.
+    let off = |x: f64, y: f64| {
+        let mut nearest = f64::MAX;
+        for pair in scene.strokes.iter().flat_map(|stroke| stroke.points.windows(2)) {
+            let (ax, ay, bx, by) = (pair[0].x, pair[0].y, pair[1].x, pair[1].y);
+            let (dx, dy) = (bx - ax, by - ay);
+            let length = dx * dx + dy * dy;
+            let t = if length > 0.0 {
+                (((x - ax) * dx + (y - ay) * dy) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            nearest = nearest.min((ax + dx * t - x).hypot(ay + dy * t - y));
+        }
+        nearest
+    };
+    // The last vertex is where the hook ends: the leader's last segment
+    // runs to one arrow before it, and nothing is drawn past it.
+    let hook = scene.strokes.iter().flat_map(|stroke| stroke.points.windows(2)).any(|pair| {
+        (at(pair[0], 8.0, 10.0) && at(pair[1], 10.0, 10.0))
+            || (at(pair[0], 10.0, 10.0) && at(pair[1], 8.0, 10.0))
+    });
+    assert!(hook, "no hook from (8, 10) to (10, 10)");
+    assert!(off(4.0, 5.0) < 1e-6, "the last segment does not run to the start of the hook");
+    assert!(off(9.5, 9.5) > 0.3, "the last segment runs to the last vertex");
+    assert!(off(11.0, 10.0) > 0.9, "something is drawn past the last vertex");
 }

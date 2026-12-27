@@ -18,6 +18,15 @@ use crate::types::{Handle, Matrix3, Vector2, Vector3};
 // Helpers
 // ============================================================================
 
+/// Puts `common` in the linetype with `handle`. The name is cleared: only
+/// the drawing can name a handle, which
+/// [`CadDocument::name_linetypes`](crate::CadDocument::name_linetypes) does
+/// for the caller that has it.
+pub(crate) fn in_linetype(common: &mut EntityCommon, handle: Handle) {
+    common.linetype_handle = Some(handle);
+    common.linetype.clear();
+}
+
 /// Create a new [`EntityCommon`] that inherits visual properties from *source*
 /// but has [`Handle::NULL`] (the caller must allocate a real handle later).
 pub(crate) fn inherit_common(source: &EntityCommon) -> EntityCommon {
@@ -173,8 +182,19 @@ fn dimension_style_arrow(
     common: &EntityCommon,
     normal: Vector3,
 ) -> EntityType {
-    // ACAD's default closed arrow is one third of its length wide.
-    arrow_solid(tip, toward, size, size / 6.0, common, normal)
+    // ACAD's default closed arrow is one third of its length wide, and its
+    // SOLID lists the base corners first, the tip last.
+    match arrow_solid(tip, toward, size, size / 6.0, common, normal) {
+        EntityType::Solid(mut solid) => {
+            let tip = solid.first_corner;
+            solid.first_corner = solid.second_corner;
+            solid.second_corner = solid.third_corner;
+            solid.third_corner = tip;
+            solid.fourth_corner = tip;
+            EntityType::Solid(solid)
+        }
+        other => other,
+    }
 }
 
 fn dimension_attachment(attachment: AttachmentPointType) -> AttachmentPoint {
@@ -198,15 +218,18 @@ fn dimension_mtext(
     insertion_point: Vector3,
 ) -> EntityType {
     let height = style
-        .map(|style| (style.dimtxt * dimensions::dimension_scale(style)).abs())
+        .map(|style| (style.dimtxt * dimension_scale(style)).abs())
         .filter(|height| height.is_finite() && *height > 0.0)
         .unwrap_or(2.5);
+    // ACAD writes the degree and diameter signs as their codes in dimension
+    // text, and starts the text with the centred line alignment code whether
+    // it stands on the dimension line or above it.
+    let value = value
+        .replace('\u{b0}', "\\U+00B0")
+        .replace('\u{2205}', "\\U+2205");
     let value = if value.starts_with("\\A") {
         value
     } else {
-        // DIMENSION EXPLODE writes dimension text as MTEXT with the standard
-        // vertical alignment control code.  Keeping it in the value also
-        // preserves the behavior when this detached entity is written to DXF.
         format!("\\A1;{value}")
     };
     let mut text = MText::with_value(value, insertion_point)
@@ -229,7 +252,7 @@ fn dimension_mtext(
                 text.background_fill_flags = 1;
                 text.background_color = style
                     .dimtfillclr_true_color
-                    .unwrap_or_else(|| crate::types::Color::from_index(style.dimtfillclr));
+                    .unwrap_or_else(|| Color::from_index(style.dimtfillclr));
             }
             _ => {}
         }
@@ -244,6 +267,7 @@ fn dimension_mtext(
 // Per-entity explode functions
 // ============================================================================
 
+mod dimension_block;
 mod dimensions;
 mod hatch;
 mod leaders;
@@ -252,15 +276,19 @@ mod modeler;
 mod primitives;
 mod text;
 
-pub(crate) use dimensions::explode_dimension_in;
-#[cfg(feature = "render")]
+#[cfg(feature = "render-compile")]
 pub(crate) use dimensions::explode_dimension_measured;
-#[cfg(test)]
+pub(crate) use dimension_block::{dimension_block_entities, DimensionArrow};
+pub(crate) use dimensions::dimension_scale;
 pub(crate) use dimensions::explode_dimension_with_style;
+#[cfg(feature = "render-compile")]
 pub(crate) use leaders::{leader_common, leader_line_path, line_arrowhead_handle, line_arrowhead_size};
+pub(crate) use leaders::{explode_leader_hooked, leader_hook_size};
 use dimensions::*;
+#[cfg(feature = "render-compile")]
 pub(crate) use text::mtext_tab_starts;
 pub(crate) use hatch::hatch_area;
+#[cfg(feature = "render-compile")]
 pub(crate) use hatch::{explode_hatch_bounded, MAX_HATCH_PATTERN_LINES};
 use leaders::*;
 use meshes::*;
@@ -276,24 +304,6 @@ fn explode_mline(mline: &MLine) -> Vec<EntityType> {
     let n = mline.vertices.len();
     if n < 2 {
         return Vec::new();
-    }
-
-    // A drawing read from file says how far along each vertex's miter every
-    // element of the style runs.
-    let elements = mline.vertices.iter().map(|v| v.segments.len()).min().unwrap_or(0);
-    if elements > 0 && mline.vertices.iter().all(|v| v.segments[..elements].iter().all(|s| !s.parameters.is_empty())) {
-        let at = |i: usize, element: usize| {
-            let v = &mline.vertices[i];
-            v.position + v.miter.normalize() * v.segments[element].parameters[0]
-        };
-        let closed = mline.flags.contains(MLineFlags::CLOSED) && n > 2;
-        let mut result = Vec::new();
-        for element in 0..elements {
-            for i in 0..if closed { n } else { n - 1 } {
-                result.push(line_entity(at(i, element), at((i + 1) % n, element), 0.0, mline.normal, &mline.common));
-            }
-        }
-        return result;
     }
 
     let offsets =

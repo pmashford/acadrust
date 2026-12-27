@@ -281,7 +281,7 @@ pub struct GlyphRun {
     /// Polygons this run crosses (viewport or block clips), in the space of
     /// `anchor`: draw only what is inside all of them. Empty when the run is
     /// wholly inside.
-    pub clips: Vec<std::sync::Arc<[crate::types::Vector2]>>,
+    pub clips: Vec<Arc<[Vector2]>>,
 }
 
 /// A decoded raster placed on a quad, or on the clip polygon's triangles.
@@ -322,7 +322,7 @@ pub struct Scene {
     /// TrueType fonts that glyph runs use and that came from
     /// [`CompileOptions::font_files`](super::CompileOptions::font_files),
     /// keyed by [`GlyphRun::font`].
-    pub fonts: Vec<(String, std::sync::Arc<[u8]>)>,
+    pub fonts: Vec<(String, Arc<[u8]>)>,
     /// File names of fonts a text style asked for that were found neither in
     /// `font_files` nor in `font_dirs`. Their text is drawn with the stroke font,
     /// except for shape files: complex linetypes leave those shapes out and keep

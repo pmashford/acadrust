@@ -205,7 +205,7 @@ fn split_part(ctx: &mut Ctx, doc: &acadrust::CadDocument, label: &str) -> Option
     let (healed, healed_normals, inserted) = heal_cracks(&fill.triangles, &fill.normals, rule.heal);
     let fused_check = check_mesh(&healed);
     if let Ok(dir) = std::env::var("SOLIDTOGLB_DUMP") {
-        let dump = |name: &str, tris: &[acadrust::types::Vector3]| {
+        let dump = |name: &str, tris: &[Vector3]| {
             let text: String = open_edges(tris)
                 .iter()
                 .map(|(a, b)| format!("{} {} {} {} {} {}\n", a.x, a.y, a.z, b.x, b.y, b.z))
@@ -285,13 +285,13 @@ fn split_part(ctx: &mut Ctx, doc: &acadrust::CadDocument, label: &str) -> Option
     // Every written solid is healed once more: needle triangles from the cut
     // fans (and the drawing's own) go, their T-junctions close. The GLB
     // writer would drop the needles and leave the crack.
-    let finish = |triangles: &[acadrust::types::Vector3], normals: &[acadrust::types::Vector3]| {
+    let finish = |triangles: &[Vector3], normals: &[Vector3]| {
         let (t, n, _) = heal_cracks(triangles, normals, 1e-4);
         (t, n)
     };
     let mut sum = 0.0;
     let mut out = Vec::new();
-    let mut solids_out: Vec<(String, Vec<acadrust::types::Vector3>, Vec<acadrust::types::Vector3>, &acadrust::render::Fill)> = rule
+    let mut solids_out: Vec<(String, Vec<Vector3>, Vec<Vector3>, &acadrust::render::Fill)> = rule
         .members
         .iter()
         .zip(split.members)
@@ -559,6 +559,7 @@ fn add_clip(glb: &[u8], clip: &Clip) -> Vec<u8> {
     let (path, output) = match (clip.translation, clip.rotation) {
         (Some(t), _) => ("translation", push(&mut json, &[0.0, 0.0, 0.0, t[0] as f32, t[1] as f32, t[2] as f32], "VEC3", false)),
         (_, Some(q)) => ("rotation", push(&mut json, &[0.0, 0.0, 0.0, 1.0, q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32], "VEC4", false)),
+        #[expect(clippy::unreachable, reason = "every clip moves or turns its part")]
         _ => unreachable!(),
     };
     json["animations"] = json!([{

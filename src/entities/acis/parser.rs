@@ -93,11 +93,11 @@ impl SatParser {
 
         let num_records = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let num_bodies = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        // Bit 0 is the history; AutoCAD's text of release 212 has 26 here.
         let has_history = parts
             .get(3)
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0)
-            != 0;
+            .is_some_and(|word| word & 1 != 0);
 
         Ok(HeaderInfo {
             version: SatVersion::from_sat_number(version_num),
@@ -131,6 +131,10 @@ impl SatParser {
     }
 
     /// Parse v7+ product line with counted strings: `@<len> <text> @<len> <text> @<len> <text>`
+    #[expect(
+        clippy::string_slice,
+        reason = "`pos` only moves past ASCII delimiters and whole UTF-8 chunks"
+    )]
     fn parse_product_line_v7(line: &str) -> Result<(String, String, String), SatParseError> {
         let mut pos = 0;
         let bytes = line.as_bytes();
@@ -146,6 +150,10 @@ impl SatParser {
     }
 
     /// Parse legacy product line: `<num_len> <product> <num_len> <version> <num_len> <date>`
+    #[expect(
+        clippy::string_slice,
+        reason = "`pos` only moves past ASCII delimiters and whole UTF-8 chunks"
+    )]
     fn parse_product_line_legacy(line: &str) -> Result<(String, String, String), SatParseError> {
         let mut pos = 0;
         let bytes = line.as_bytes();
@@ -228,11 +236,9 @@ impl SatParser {
             // Also check if end marker is embedded after some whitespace
             if trimmed.contains("End-of-ACIS-data") || trimmed.contains("End-of-ASM-data") {
                 // Try to parse the part before the end marker
-                let before_end = if let Some(pos) = trimmed.find("End-of-") {
-                    trimmed[..pos].trim()
-                } else {
-                    ""
-                };
+                let before_end = trimmed
+                    .split_once("End-of-")
+                    .map_or("", |(before, _)| before.trim());
                 if before_end.is_empty() {
                     break;
                 }
@@ -417,9 +423,9 @@ impl<'a> SatLines<'a> {
         if self.pos >= self.text.len() {
             return None;
         }
-        let remaining = &self.text[self.pos..];
-        let end = remaining.find('\n').unwrap_or(remaining.len());
-        Some(remaining[..end].trim_end_matches('\r'))
+        let remaining = self.remaining();
+        let line = remaining.split_once('\n').map_or(remaining, |(line, _)| line);
+        Some(line.trim_end_matches('\r'))
     }
 
     /// Read the next line (up to the next newline).
@@ -428,14 +434,17 @@ impl<'a> SatLines<'a> {
             return None;
         }
 
-        let remaining = &self.text[self.pos..];
-        let end = remaining.find('\n').unwrap_or(remaining.len());
-        let line = &remaining[..end];
-        self.pos += end + 1; // skip the newline
+        let remaining = self.remaining();
+        let line = remaining.split_once('\n').map_or(remaining, |(line, _)| line);
+        self.pos += line.len() + 1; // skip the newline
         Some(line.trim_end_matches('\r'))
     }
 
     /// Return all remaining text from the current position.
+    #[expect(
+        clippy::string_slice,
+        reason = "`pos` only moves past whole lines ending at an ASCII newline"
+    )]
     fn remaining(&self) -> &'a str {
         if self.pos >= self.text.len() {
             ""
@@ -478,6 +487,10 @@ impl<'a> SatTokenizer<'a> {
     }
 
     /// Peek at the next raw token without consuming it.
+    #[expect(
+        clippy::string_slice,
+        reason = "tokens start and end at ASCII whitespace or at the text's ends"
+    )]
     fn peek_token(&self) -> Option<&'a str> {
         let mut pos = self.pos;
         // Skip whitespace
@@ -505,6 +518,10 @@ impl<'a> SatTokenizer<'a> {
     }
 
     /// Read the next raw token (space-delimited word).
+    #[expect(
+        clippy::string_slice,
+        reason = "tokens start and end at ASCII whitespace or at the text's ends"
+    )]
     fn next_raw_token(&mut self) -> Option<&'a str> {
         self.skip_whitespace();
         if self.pos >= self.text.len() {
@@ -559,12 +576,17 @@ impl<'a> SatTokenizer<'a> {
             let raw = self.next_raw_token()?;
             let len: usize = raw.parse().unwrap_or(0);
             self.skip_whitespace();
-            if self.pos + len <= self.text.len() {
-                let s = &self.text[self.pos..self.pos + len];
+            // A count past the end, or ending inside a character, reads the
+            // rest of the record as below.
+            if let Some(s) = self.pos.checked_add(len).and_then(|end| self.text.get(self.pos..end)) {
                 self.pos += len;
                 return Some(SatToken::String(s.to_string()));
             }
             // Read remaining as string
+            #[expect(
+                clippy::string_slice,
+                reason = "`pos` only moves past ASCII delimiters and checked `get` slices"
+            )]
             let s = &self.text[self.pos..];
             self.pos = self.text.len();
             return Some(SatToken::String(s.trim().to_string()));
@@ -731,8 +753,8 @@ fn read_counted_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
     }
 
     // Read exactly `len` bytes
-    if *pos + len <= bytes.len() {
-        let s = std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?;
+    if let Some(chunk) = pos.checked_add(len).and_then(|end| bytes.get(*pos..end)) {
+        let s = std::str::from_utf8(chunk).ok()?;
         *pos += len;
         Some(s.to_string())
     } else {
@@ -773,8 +795,8 @@ fn read_legacy_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
     }
 
     // Read exactly `len` bytes
-    if *pos + len <= bytes.len() {
-        let s = std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?;
+    if let Some(chunk) = pos.checked_add(len).and_then(|end| bytes.get(*pos..end)) {
+        let s = std::str::from_utf8(chunk).ok()?;
         *pos += len;
         Some(s.to_string())
     } else {
@@ -1151,5 +1173,48 @@ mod tests {
             planes.len(),
             splines.len()
         );
+    }
+
+    fn v700(product_line: &str, body_record: &str) -> String {
+        format!(
+            "700 0 1 0\n{product_line}\n1e-06 9.9999999999999995e-07\n\
+             -0 asmheader $-1 -1 @12 700 7 0 0 @5 ACIS @3 7.0 @24 Thu Jan 01 00:00:00 2023 #\n\
+             {body_record}\nEnd-of-ACIS-data\n"
+        )
+    }
+
+    const V700_PRODUCT: &str = "@8 acadrust @8 ACIS 7.0 @24 Thu Jan 01 00:00:00 2023";
+
+    #[test]
+    fn a_counted_string_cut_inside_a_character_is_read() {
+        // `@1` ends inside the two bytes of `é`.
+        let doc = SatDocument::parse(&v700(V700_PRODUCT, "-1 body $-1 $-1 $-1 $-1 @1 é #")).unwrap();
+        assert_eq!(doc.records.len(), 2);
+        assert_eq!(doc.records[1].entity_type, "body");
+    }
+
+    #[test]
+    fn a_counted_string_longer_than_memory_is_read() {
+        let doc = SatDocument::parse(&v700(V700_PRODUCT, "-1 body $-1 $-1 $-1 $-1 @18446744073709551615 x #")).unwrap();
+        assert_eq!(doc.records.len(), 2);
+        assert_eq!(doc.records[1].entity_type, "body");
+    }
+
+    #[test]
+    fn a_product_string_longer_than_memory_is_read() {
+        let product = "@18446744073709551615 acadrust @8 ACIS 7.0 @24 Thu Jan 01 00:00:00 2023";
+        let doc = SatDocument::parse(&v700(product, "-1 body $-1 $-1 $-1 $-1 #")).unwrap();
+        assert_eq!(doc.records.len(), 2);
+    }
+
+    #[test]
+    fn a_legacy_product_string_longer_than_memory_is_read() {
+        let sat = "400 0 1 0\n\
+            18446744073709551615 Spatial ACIS Modeler 7 ACIS 4.0 24 Thu Jan 01 00:00:00 2023\n\
+            1e-06 9.9999999999999995e-07\n\
+            body $-1 $-1 $-1 $-1 #\n\
+            End-of-ACIS-data\n";
+        let doc = SatDocument::parse(sat).unwrap();
+        assert_eq!(doc.records.len(), 1);
     }
 }

@@ -9,16 +9,31 @@
 //! - corridor and pipe network section sources are not written (§3j);
 //! - views of sampled sections are not written; the unsampled view constants are -20..20 in elevation
 //!   with the line's offsets padded by 20 and rounded out to 10 (§3j).
+#![cfg(feature = "civil")]
 
-use acadrust::classes::arch::ArchEntityData;
-use acadrust::classes::civil::{
+use acadrust::classes::ToolsetEntity;
+use acadrust::classes::aec::civil::{
     add_alignment, add_sample_line, add_sample_line_group, add_sections, add_section_view,
     add_section_view_group, add_tin_surface,
 };
-use acadrust::classes::civil::{SectionViewFrame, SectionViewGroupPlot};
+use acadrust::classes::aec::civil::{SectionViewFrame, SectionViewGroupPlot};
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::types::{DxfVersion, Handle, Vector2, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter};
+
+/// The codec builds no surfaces: the tests' engine (see `support/surface_engine.rs`).
+mod engine_support {
+    pub use acadrust::classes::aec::civil::{GridNodes, MergeKeep, Overlay, SurfaceEngine, TinBoundaryType, TinCrossingElevation, TinDefinition, TinOperation, Triangulation};
+    pub use acadrust::types::{Vector2, Vector3};
+    pub mod engine {
+        use super::*;
+        include!("support/surface_engine.rs");
+    }
+}
+
+fn surface_engine() {
+    acadrust::classes::aec::civil::set_surface_engine(&engine_support::engine::TEST_ENGINE);
+}
 
 fn v(x: f64, y: f64) -> Vector2 {
     Vector2::new(x, y)
@@ -44,20 +59,20 @@ fn roundtrip(doc: &CadDocument, tag: &str) -> CadDocument {
     back
 }
 
-fn entity(doc: &CadDocument, handle: Handle) -> ArchEntityData {
+fn entity(doc: &CadDocument, handle: Handle) -> ToolsetEntity {
     let EntityType::Extended(e) = doc
         .get_entity(handle)
         .unwrap_or_else(|| panic!("entity {:#x} missing", handle.value()))
     else {
         panic!("handle {:#x} is not an extended entity", handle.value());
     };
-    let ExtendedEntityData::Arch(data) = &e.data else {
+    let ExtendedEntityData::Civil(data) = &e.data else {
         panic!("handle {:#x} is not an Arch entity", handle.value());
     };
     data.clone()
 }
 
-fn refs(data: &ArchEntityData) -> Vec<u64> {
+fn refs(data: &ToolsetEntity) -> Vec<u64> {
     data.typed_handles().iter().map(|r| r.0).collect()
 }
 
@@ -66,6 +81,7 @@ fn refs(data: &ArchEntityData) -> Vec<u64> {
 /// carry the style, line and source references and hold no points.
 #[test]
 fn unsampled_sections_survive_and_hold_no_points() {
+    surface_engine();
     let mut doc = doc();
     let al = add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
     let g = add_sample_line_group(&mut doc, al, "SLG-RT", None).unwrap();
@@ -132,6 +148,7 @@ fn unsampled_sections_survive_and_hold_no_points() {
 /// elevations -20..20 — and a group plot with one view per line (§3j).
 #[test]
 fn section_views_and_group_plots_survive() {
+    surface_engine();
     let mut doc = doc();
     let al = add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
     // A single-line group for the single view, a three-line group for
@@ -212,6 +229,7 @@ fn section_views_and_group_plots_survive() {
 /// the three `Location` vertices of each line sit 300 apart).
 #[test]
 fn a_sample_line_s_sides_carry_its_swath_widths() {
+    surface_engine();
     // A written line: left 25, right 15.
     let mut doc = CadDocument::new();
     doc.version = DxfVersion::AC1032;
@@ -220,7 +238,7 @@ fn a_sample_line_s_sides_carry_its_swath_widths() {
     let line = add_sample_line(&mut doc, g, "SL1", 250.0, 25.0, 15.0, None).unwrap();
     let read = |doc: &CadDocument, h: Handle| match doc.get_entity(h) {
         Some(EntityType::Extended(x)) => match &x.data {
-            ExtendedEntityData::Arch(a) => a.sample_line_vertices().unwrap(),
+            ExtendedEntityData::Civil(a) => a.sample_line_vertices().unwrap(),
             _ => panic!("not arch"),
         },
         _ => panic!("missing"),
@@ -242,7 +260,7 @@ fn a_sample_line_s_sides_carry_its_swath_widths() {
         .entities()
         .filter_map(|e| match e {
             EntityType::Extended(x) => match &x.data {
-                ExtendedEntityData::Arch(a) if a.dxf_name == "AECC_SAMPLE_LINE" => a.sample_line_vertices(),
+                ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_SAMPLE_LINE" => a.sample_line_vertices(),
                 _ => None,
             },
             _ => None,

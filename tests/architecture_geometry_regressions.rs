@@ -1,4 +1,5 @@
-use acadrust::classes::arch::*;
+#![cfg(feature = "arch")]
+use acadrust::classes::aec::arch::*;
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
 use acadrust::types::{Handle, Vector3};
@@ -15,7 +16,7 @@ fn sample(file: &str) -> CadDocument {
     DwgReader::from_file(path).unwrap().read().unwrap()
 }
 
-fn first(doc: &CadDocument, kind: ArchKind) -> (ArchEntityData, Option<Vec<u8>>) {
+fn first(doc: &CadDocument, kind: ArchKind) -> (ToolsetEntity, Option<Vec<u8>>) {
     doc.entities()
         .find_map(|e| {
             let EntityType::Extended(e) = e else {
@@ -24,12 +25,12 @@ fn first(doc: &CadDocument, kind: ArchKind) -> (ArchEntityData, Option<Vec<u8>>)
             let ExtendedEntityData::Arch(data) = &e.data else {
                 return None;
             };
-            (data.kind == kind).then(|| (data.clone(), e.common.graphic_data.clone()))
+            (data.arch_kind() == kind).then(|| (data.clone(), e.common.graphic_data.clone()))
         })
         .unwrap()
 }
 
-fn spans(data: &ArchEntityData) -> Vector3 {
+fn spans(data: &ToolsetEntity) -> Vector3 {
     let mut min = v(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut max = v(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for p in data.profiles.iter().flatten() {
@@ -43,7 +44,7 @@ fn spans(data: &ArchEntityData) -> Vector3 {
     max - min
 }
 
-fn agrees(data: &ArchEntityData, graphics: &Option<Vec<u8>>) {
+fn agrees(data: &ToolsetEntity, graphics: &Option<Vec<u8>>) {
     let raw = data.raw_dwg_data.as_ref().unwrap();
     assert!(raw.len() < 0x8000);
     let mut framed = (raw.len() as u16).to_le_bytes().to_vec();
@@ -81,7 +82,7 @@ fn zero_coordinate_wall_translation_preserves_native_record_and_dwg_handles() {
         let ExtendedEntityData::Arch(data) = &mut e.data else {
             continue;
         };
-        if data.kind != ArchKind::Wall {
+        if data.arch_kind() != ArchKind::Wall {
             continue;
         }
         data.translate(&mut e.common.graphic_data, v(10.0, 20.0, 0.0)).unwrap();
@@ -122,18 +123,15 @@ fn translating_by_an_existing_coordinate_does_not_cascade() {
 
 #[test]
 fn opening_sizes_survive_repeated_edits_and_refresh_all_caches() {
-    for (document, kind, setter, reader) in [
+    type Setter =
+        fn(&mut ToolsetEntity, &mut Option<Vec<u8>>, f64, f64) -> Result<(), ArchEditError>;
+    type Reader = fn(&ToolsetEntity) -> Option<OpeningSize>;
+    let cases: [(_, _, Setter, Reader); 2] = [
         (
             door(1010.0, 2000.0, None).unwrap(),
             ArchKind::Door,
-            set_door
-                as fn(
-                    &mut ArchEntityData,
-                    &mut Option<Vec<u8>>,
-                    f64,
-                    f64,
-                ) -> Result<(), acadrust::classes::arch::ArchEditError>,
-            door_size as fn(&ArchEntityData) -> Option<OpeningSize>,
+            set_door,
+            door_size,
         ),
         (
             window(1010.0, 1510.0, None).unwrap(),
@@ -141,7 +139,8 @@ fn opening_sizes_survive_repeated_edits_and_refresh_all_caches() {
             set_window,
             window_size,
         ),
-    ] {
+    ];
+    for (document, kind, setter, reader) in cases {
         let (mut data, mut graphics) = first(&document, kind);
         for (width, height) in [
             (900.0, 2100.0),
@@ -250,7 +249,7 @@ fn wall_baseline_turns_horizontal_and_diagonal() {
 }
 
 fn ribbon_matches_baseline(
-    data: &ArchEntityData,
+    data: &ToolsetEntity,
     start: Vector3,
     end: Vector3,
     width: f64,
