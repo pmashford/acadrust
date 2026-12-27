@@ -212,3 +212,16 @@ fn a_heavy_polyline_tapers_along_a_dash() {
     assert!(covered(&wide, Vector3::new(45.0, 2.65, 0.0)));
     assert!(!covered(&wide, Vector3::new(41.0, 2.65, 0.0)));
 }
+
+#[test]
+fn a_dash_round_a_corner_has_no_notch() {
+    let mut poly = LwPolyline::new();
+    for (x, y) in [(0.0, 0.0), (3.0, 0.0), (43.0, 40.0)] {
+        poly.add_point(Vector2::new(x, y));
+    }
+    poly.constant_width = 2.0;
+    poly.common.linetype = "MAIN".to_string();
+    let scene = scene(EntityType::LwPolyline(poly), true);
+    // Outside the corner, square to neither segment: only a mitred end is here.
+    assert!(covered(&scene, Vector3::new(3.35, -0.85, 0.0)));
+}
