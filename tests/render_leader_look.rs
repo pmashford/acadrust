@@ -180,3 +180,43 @@ fn byblock_in_the_style_leaves_the_leaders_colour() {
         assert_eq!(looks(&scene).0, [0, 0, 255]);
     });
 }
+
+#[test]
+fn a_style_without_an_arrow_size_draws_no_arrow() {
+    both(|bricscad| {
+        for size in [0.0, f64::NAN, f64::INFINITY] {
+            let scene = draw(CadDocument::new(), |s| s.dimasz = size, &[], bricscad);
+            assert!(scene.fills.is_empty(), "an arrow for DIMASZ {size}");
+            assert!(has_line(&scene, (0.0, 0.0), (20.0, 0.0)), "the line is cut for DIMASZ {size}");
+        }
+    });
+}
+
+#[test]
+fn a_leader_without_a_style_keeps_an_arrow() {
+    both(|bricscad| {
+        let mut document = CadDocument::new();
+        let mut leader = Leader::two_point(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
+        leader.dimension_style = "GONE".to_string();
+        document.add_entity(EntityType::Leader(leader)).unwrap();
+        let scene = compile(&document, &CompileOptions { as_bricscad: bricscad, ..CompileOptions::default() });
+        assert!(has_line(&scene, (0.18, 0.0), (20.0, 0.0)));
+    });
+}
+
+/// DIMASZ (41) of the leader's own sizes its hook line.
+#[test]
+fn the_hook_line_is_as_long_as_the_leaders_own_arrow() {
+    let mut document = CadDocument::new();
+    let mut style = DimStyle::new("L");
+    style.set_handle(document.allocate_handle());
+    style.dimasz = 3.0;
+    document.dim_styles.add(style).unwrap();
+    let mut leader = Leader::two_point(Vector3::ZERO, Vector3::new(20.0, 10.0, 0.0));
+    leader.dimension_style = "L".to_string();
+    leader.hookline_enabled = true;
+    leader.common.extended_data.add_record(overrides(&[(41, XDataValue::Real(5.0))]));
+    document.add_entity(EntityType::Leader(leader)).unwrap();
+    let scene = compile(&document, &CompileOptions { as_bricscad: false, ..CompileOptions::default() });
+    assert!(has_line(&scene, (15.0, 10.0), (20.0, 10.0)), "{:?}", scene.strokes);
+}
