@@ -12,7 +12,7 @@ struct TempFile(std::path::PathBuf);
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _gone: std::io::Result<()> = std::fs::remove_file(&self.0);
     }
 }
 
