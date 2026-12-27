@@ -250,7 +250,8 @@ pub struct CompileOptions {
     ///   repeats is continuous;
     /// - a TEXT's width factor is its own, not multiplied by its style's;
     /// - TrueType underlines are measured with the text height as the height
-    ///   of a capital.
+    ///   of a capital;
+    /// - a picture's brightness and contrast move its greys as BricsCAD's do.
     pub as_bricscad: bool,
     /// The plot style's lineweight (1/100 mm) for text coloured by a `\\C`
     /// code inside a MTEXT, by colour index: its underline is drawn with it.

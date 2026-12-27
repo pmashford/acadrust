@@ -6040,7 +6040,7 @@ impl Compiler<'_> {
             .contains(crate::entities::ImageDisplayFlags::TRANSPARENCY_ON);
         let held = self.find_resource(&path).ok_or(None).and_then(|file| {
             self.picture_store
-                .file(&file, image.brightness, image.contrast, transparency)
+                .file(&file, image.brightness, image.contrast, self.as_bricscad, transparency)
         });
         match held {
             Ok(held) => {
