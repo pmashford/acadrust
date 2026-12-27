@@ -7229,6 +7229,8 @@ fn quad_triangles(
     (triangles, uvs.to_vec())
 }
 
+/// The clip boundary is in the picture's pixels, counted from its top left with
+/// the first pixel's middle at 0: the whole picture is -0.5 to size - 0.5.
 fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f32; 2]>) {
     let boundary = &image.clip_boundary;
     let polygon = if boundary.vertices.len() == 2 {
@@ -7244,21 +7246,23 @@ fn clip_triangles(image: &crate::entities::RasterImage) -> (Vec<Vector3>, Vec<[f
         boundary.vertices.clone()
     };
     let map = |point: Vector2| {
+        let (across, down) = (point.x + 0.5, point.y + 0.5);
         (
-            image.insertion_point + image.u_vector * point.x + image.v_vector * point.y,
+            image.insertion_point + image.u_vector * across + image.v_vector * (image.size.y - down),
             [
-                (point.x / image.size.x.max(1.0)) as f32,
-                1.0 - (point.y / image.size.y.max(1.0)) as f32,
+                (across / image.size.x.max(1.0)) as f32,
+                (down / image.size.y.max(1.0)) as f32,
             ],
         )
     };
     let inverted = boundary.clip_mode == crate::entities::ClipMode::Inside;
     let outer = if inverted {
+        let (right, bottom) = (image.size.x - 0.5, image.size.y - 0.5);
         vec![
-            Vector2::new(0.0, 0.0),
-            Vector2::new(image.size.x, 0.0),
-            Vector2::new(image.size.x, image.size.y),
-            Vector2::new(0.0, image.size.y),
+            Vector2::new(-0.5, -0.5),
+            Vector2::new(right, -0.5),
+            Vector2::new(right, bottom),
+            Vector2::new(-0.5, bottom),
         ]
     } else {
         Vec::new()
