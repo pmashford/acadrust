@@ -7,8 +7,17 @@ use acadrust::render::{compile, CompileOptions};
 use acadrust::types::Vector3;
 use acadrust::CadDocument;
 
+/// Deletes the file when the test is done with it, passed or not.
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// A one row 24 bit BMP of these greys.
-fn picture_file(greys: &[u8]) -> std::path::PathBuf {
+fn picture_file(greys: &[u8]) -> TempFile {
     let width = greys.len() as u32;
     let size = 54 + (width * 3).div_ceil(4) * 4;
     let mut bytes = vec![0u8; size as usize];
@@ -27,14 +36,14 @@ fn picture_file(greys: &[u8]) -> std::path::PathBuf {
         std::thread::current().id()
     ));
     std::fs::write(&path, bytes).unwrap();
-    path
+    TempFile(path)
 }
 
 /// The greys drawn for a picture of `greys`.
 fn drawn(greys: &[u8], brightness: u8, contrast: u8, options: &CompileOptions) -> Vec<u8> {
     let file = picture_file(greys);
     let mut image =
-        RasterImage::new(file.to_str().unwrap(), Vector3::ZERO, greys.len() as f64, 1.0);
+        RasterImage::new(file.0.to_str().unwrap(), Vector3::ZERO, greys.len() as f64, 1.0);
     image.brightness = brightness;
     image.contrast = contrast;
     let mut document = CadDocument::new();
@@ -97,7 +106,7 @@ fn one_store_holds_both_readings() {
         ..CompileOptions::default()
     };
     let file = picture_file(&[80]);
-    let mut image = RasterImage::new(file.to_str().unwrap(), Vector3::ZERO, 1.0, 1.0);
+    let mut image = RasterImage::new(file.0.to_str().unwrap(), Vector3::ZERO, 1.0, 1.0);
     image.brightness = 40;
     let mut document = CadDocument::new();
     document.add_entity(EntityType::RasterImage(image)).unwrap();

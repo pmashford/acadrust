@@ -7,6 +7,15 @@ use acadrust::render::{compile, CompileOptions, Scene};
 use acadrust::types::{Vector2, Vector3};
 use acadrust::CadDocument;
 
+/// Deletes the file when the test is done with it, passed or not.
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// A 24 bit BMP, `width` by `height`, all white.
 fn picture_file(width: u32, height: u32) -> std::path::PathBuf {
     let stride = (width * 3).div_ceil(4) * 4;
@@ -42,6 +51,7 @@ fn picture(boundary: ClipBoundary) -> RasterImage {
 }
 
 fn draw(image: RasterImage) -> Scene {
+    let _file = TempFile(image.file_path.clone().into());
     let mut document = CadDocument::new();
     document.add_entity(EntityType::RasterImage(image)).unwrap();
     compile(&document, &CompileOptions::default())
