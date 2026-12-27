@@ -18,7 +18,7 @@ fn picture_file(greys: &[u8]) -> std::path::PathBuf {
     }
     bytes[26] = 1;
     bytes[28] = 24;
-    for (pixel, grey) in bytes[54..].chunks_exact_mut(3).zip(greys) {
+    for (pixel, grey) in bytes[54..].as_chunks_mut::<3>().0.iter_mut().zip(greys) {
         pixel.fill(*grey);
     }
     let path = std::env::temp_dir().join(format!(
@@ -41,7 +41,7 @@ fn drawn(greys: &[u8], brightness: u8, contrast: u8, options: &CompileOptions) -
     document.add_entity(EntityType::RasterImage(image)).unwrap();
     let scene = compile(&document, options);
     let pixels = scene.pictures[0].image.pixels().unwrap();
-    pixels.chunks_exact(4).map(|pixel| pixel[0]).collect()
+    pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect()
 }
 
 fn bricscad(greys: &[u8], brightness: u8, contrast: u8) -> Vec<u8> {
@@ -93,7 +93,7 @@ fn one_store_holds_both_readings() {
     let ours = CompileOptions::default();
     let theirs = CompileOptions {
         as_bricscad: true,
-        pictures: ours.pictures.clone(),
+        pictures: std::sync::Arc::clone(&ours.pictures),
         ..CompileOptions::default()
     };
     let file = picture_file(&[80]);

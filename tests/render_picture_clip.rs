@@ -73,7 +73,7 @@ fn shown(scene: &Scene) -> ([f64; 4], [f64; 4]) {
 
 /// Whether `triangles` cover (x, y).
 fn covers(scene: &Scene, x: f64, y: f64) -> bool {
-    scene.pictures[0].triangles.chunks_exact(3).any(|t| {
+    scene.pictures[0].triangles.as_chunks::<3>().0.iter().any(|t| {
         let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
         let sides = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
         sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0)
