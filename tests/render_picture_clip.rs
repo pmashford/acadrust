@@ -124,3 +124,40 @@ fn inside_out_leaves_the_hole_where_the_boundary_is() {
     assert!(!covers(&scene, 20.0, 12.0), "the hole is filled");
     assert!(covers(&scene, 20.0, 68.0), "the mirror of the hole is left out");
 }
+
+/// The extents of each closed outline drawn, smallest first.
+fn frames(scene: &Scene) -> Vec<[f64; 4]> {
+    let mut frames: Vec<_> = scene
+        .strokes
+        .iter()
+        .map(|stroke| extent(stroke.points.iter().map(|p| (p.x, p.y))))
+        .collect();
+    frames.sort_by(|a, b| (a[2] - a[0]).total_cmp(&(b[2] - b[0])));
+    frames
+}
+
+#[test]
+fn the_frame_goes_round_the_clip() {
+    let drawn = frames(&draw(picture(low_strip())));
+    assert_eq!(drawn.len(), 1);
+    close(drawn[0], [10.0, 5.0, 30.0, 20.0]);
+}
+
+#[test]
+fn inside_out_is_framed_round_both() {
+    let mut boundary = low_strip();
+    boundary.clip_mode = ClipMode::Inside;
+    let drawn = frames(&draw(picture(boundary)));
+    assert_eq!(drawn.len(), 2, "{drawn:?}");
+    close(drawn[0], [10.0, 5.0, 30.0, 20.0]);
+    close(drawn[1], [0.0, 0.0, 100.0, 80.0]);
+}
+
+#[test]
+fn a_clip_that_is_off_leaves_the_frame_round_the_picture() {
+    let mut image = picture(low_strip());
+    image.clipping_enabled = false;
+    let drawn = frames(&draw(image));
+    assert_eq!(drawn.len(), 1);
+    close(drawn[0], [0.0, 0.0, 100.0, 80.0]);
+}
