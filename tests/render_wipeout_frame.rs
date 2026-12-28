@@ -5,7 +5,7 @@
 
 use acadrust::entities::{EntityType, Line, Wipeout, WipeoutClipMode};
 use acadrust::render::{compile, CompileOptions, DisplaySpace, Scene};
-use acadrust::types::{Vector2, Vector3};
+use acadrust::types::Vector2;
 use acadrust::CadDocument;
 
 fn triangle() -> Wipeout {
