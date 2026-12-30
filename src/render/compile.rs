@@ -123,7 +123,7 @@ fn template_viewports(doc: &CadDocument, block: &str) -> HashSet<Handle> {
     let borders: Vec<&crate::entities::ViewBorder> = entities
         .iter()
         .filter_map(|entity| match entity {
-            EntityType::ViewBorder(border) => Some(border),
+            EntityType::ViewBorder(border) => Some(border.as_ref()),
             _ => None,
         })
         .collect();
@@ -664,6 +664,11 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// The box of what a block draws and how far its linetypes reach, if it draws anything.
+type Reach = Option<((Vector3, Vector3), f64)>;
+/// [`Reach`] by block name.
+type ReachCache = HashMap<String, Reach>;
+
 impl Compiler<'_> {
     fn walk_block(
         &mut self,
@@ -911,7 +916,7 @@ impl Compiler<'_> {
             return Some(0);
         };
         let ctx = BoundsCtx::new(self.doc);
-        let mut block_cache: HashMap<String, Option<((Vector3, Vector3), f64)>> = HashMap::new();
+        let mut block_cache = ReachCache::new();
         let mut visiting: HashSet<String> = HashSet::new();
         visiting.insert("*model_space".to_string());
         bounds.reserve(record.entity_handles.len());
@@ -1293,8 +1298,8 @@ impl Compiler<'_> {
         transform: &Transform,
         path: &[Handle],
     ) {
-        let saved = self.active_transform.clone();
-        self.active_transform = transform.clone();
+        let saved = self.active_transform;
+        self.active_transform = *transform;
         let rank = (!self.measuring).then(|| {
             self.order += 1;
             self.order
@@ -2138,7 +2143,7 @@ impl Compiler<'_> {
         let rect = super::sheet::viewport_rectangle(viewport);
         let clip = super::sheet::map_polygon(transform, custom.as_deref().unwrap_or(&rect));
         let unplotted = self.skip_non_plot_layers
-            && layer_is_not_plotted(self.doc, &effective_layer_of(&viewport.common, frame));
+            && layer_is_not_plotted(self.doc, effective_layer_of(&viewport.common, frame));
         let border = (custom.is_none() && !viewport.common.invisible && !unplotted).then_some(rect);
         let center_z = viewport.center.z;
         let to_paper = super::sheet::model_to_paper(viewport).then(transform);
@@ -2187,7 +2192,7 @@ impl Compiler<'_> {
                     bounds,
                     axes: [Vector3::UNIT_X, Vector3::UNIT_Y, Vector3::UNIT_Z]
                         .map(|axis| to_paper.apply_rotation(axis)),
-                    to_paper: to_paper.clone(),
+                    to_paper,
                     low,
                     high,
                 });
@@ -2527,7 +2532,7 @@ impl Compiler<'_> {
                 if attribute.flags.invisible {
                     continue;
                 }
-                let attribute = EntityType::AttributeEntity(attribute.clone());
+                let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
                 self.draw(&attribute, frame, &moved, path);
             }
         }
@@ -2663,6 +2668,7 @@ impl Compiler<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the label, the entity it belongs to, and the frame and the two transforms it is drawn with")]
     fn draw_label_with_transforms(
         &mut self,
         label: &super::text_draw::GlyphLabel<'_>,
@@ -3184,7 +3190,7 @@ impl Compiler<'_> {
             match kind.as_str() {
                 "" | "closedfilled" => {
                     if let Some((solid, base)) =
-                        ex::closed_filled_arrowhead(&[tip, next], size, &drawn.common)
+                        ex::closed_filled_arrowhead(&[tip, next], size, &drawn.common, drawn.normal)
                     {
                         parts.push(solid);
                         drawn.vertices[0] = base;
@@ -3202,7 +3208,7 @@ impl Compiler<'_> {
                     insert.set_z_scale(size);
                     insert.common = drawn.common.clone();
                     insert.common.handle = Handle::NULL;
-                    parts.push(EntityType::Insert(insert));
+                    parts.push(EntityType::Insert(Box::new(insert)));
                     // An arrow block has its own stem back to one arrow from the
                     // tip; a tick and the small marks have none.
                     if !matches!(kind.as_str(), "oblique" | "archtick" | "integral" | "dotsmall" | "small") {
@@ -3218,43 +3224,16 @@ impl Compiler<'_> {
     }
 
     /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
-    /// with an insert for each arrowhead that is a block.
-    fn multileader_parts(
-        &mut self,
-        entity: &EntityType,
-        leader: &crate::entities::MultiLeader,
-        frame: &Frame,
-    ) -> Vec<EntityType> {
-        use crate::entities::modification::explode as ex;
-        let mut parts = entity.flatten();
-        if leader.content_type == crate::entities::LeaderContentType::Block {
-            parts.extend(self.multileader_block(leader, frame));
+    /// with an insert for its block content and for each arrowhead that is a block.
+    fn multileader_parts(&mut self, leader: &crate::entities::MultiLeader, frame: &Frame) -> Vec<EntityType> {
+        let mut parts = self.doc.flatten_multileader_with_context(leader);
+        for part in &mut parts {
+            if let EntityType::Insert(insert) = part {
+                self.resolve_block_attributes(insert, frame);
+            }
         }
         if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
             return parts;
-        }
-        for root in &leader.context.leader_roots {
-            for line in &root.lines {
-                let Some(handle) = ex::line_arrowhead_handle(leader, line) else {
-                    continue;
-                };
-                let Some(block) = self.doc.block_records.iter().find(|r| r.handle == handle) else {
-                    continue;
-                };
-                let path = ex::leader_line_path(root, line);
-                let (Some(tip), Some(next)) = (path.first(), path.get(1)) else {
-                    continue;
-                };
-                let size = ex::line_arrowhead_size(leader, line);
-                let mut arrow = Insert::new(block.name.clone(), *tip);
-                arrow.common = ex::leader_common(leader, Some(line));
-                arrow.common.handle = Handle::NULL;
-                arrow.set_x_scale(size);
-                arrow.set_y_scale(size);
-                arrow.set_z_scale(size);
-                arrow.rotation = (tip.y - next.y).atan2(tip.x - next.x);
-                parts.push(EntityType::Insert(arrow));
-            }
         }
         if leader.extend_leader_to_text {
             let extensions = self.leader_extensions(leader, &parts);
@@ -3263,45 +3242,27 @@ impl Compiler<'_> {
         parts
     }
 
-    /// The insert of a multileader's block content, placed as its context says
-    /// (an annotative scale has its own), with the attribute values the
-    /// multileader holds.
-    fn multileader_block(&self, leader: &crate::entities::MultiLeader, frame: &Frame) -> Option<EntityType> {
-        use crate::entities::Entity;
-        let context = &leader.context;
-        let set = |handle: Option<Handle>| handle.filter(|handle| !handle.is_null());
-        let handle = set(context.block_content_handle).or_else(|| set(leader.block_content_handle))?;
-        let record = self.doc.block_records.iter().find(|r| r.handle == handle)?;
-        // An insert keeps its point in its own plane.
-        let normal = context.block_content_normal;
-        let at = Matrix3::arbitrary_axis(normal).transpose() * context.block_content_location;
-        let mut insert = Insert::new(record.name.clone(), at);
-        insert.normal = normal;
-        insert.set_x_scale(context.block_content_scale.x);
-        insert.set_y_scale(context.block_content_scale.y);
-        insert.set_z_scale(context.block_content_scale.z);
-        insert.rotation = context.block_rotation;
-        insert.common = leader.common.clone();
-        insert.common.handle = Handle::NULL;
-        if context.block_content_color != Color::ByBlock {
-            insert.common.color = context.block_content_color;
-            insert.common.color_name = None;
-            insert.common.color_book_handle = None;
-        }
-        let place = Transform::from_translation(record.base_point * -1.0).then(&insert.get_transform());
-        // The attributes are drawn outside the insert, so their ByBlock is resolved
-        // here: ByLayer that comes of it is the multileader's layer, not theirs.
+    /// The attributes of a multileader's block are drawn outside its insert, so
+    /// their layer 0 and ByBlock are resolved here: ByLayer that comes of it is
+    /// the multileader's layer, not theirs.
+    fn resolve_block_attributes(&self, insert: &mut Insert, frame: &Frame) {
         let within = Frame::from_insert(frame, &insert.common);
         let layer = self.doc.layers.get(&within.layer);
-        for value in &leader.block_attributes {
-            let definition = value.attribute_definition_handle.and_then(|h| self.doc.get_entity(h));
-            let Some(EntityType::AttributeDefinition(definition)) = definition else {
-                continue;
-            };
-            let mut attribute =
-                crate::entities::AttributeEntity::from_definition(definition, Some(value.text.clone()));
-            attribute.common.line_weight = definition.common.line_weight;
-            attribute.common.linetype.clone_from(&definition.common.linetype);
+        let Some(record) = self.doc.block_records.get(&insert.block_name) else {
+            return;
+        };
+        let members: Vec<_> = record.entity_handles.iter().filter_map(|h| self.doc.get_entity(*h)).collect();
+        // The insert holds one attribute for each definition that is not
+        // constant, in the block's order; two may share a tag.
+        let mut definitions = members.iter().filter_map(|member| match member {
+            EntityType::AttributeDefinition(d) if !d.flags.constant => Some(d),
+            _ => None,
+        });
+        for attribute in &mut insert.attributes {
+            if let Some(definition) = definitions.next() {
+                attribute.common.line_weight = definition.common.line_weight;
+                attribute.common.linetype.clone_from(&definition.common.linetype);
+            }
             // Layer 0 and ByBlock are the insert's, as for the rest of the block.
             if attribute.common.layer == "0" {
                 attribute.common.layer.clone_from(&insert.common.layer);
@@ -3324,10 +3285,7 @@ impl Compiler<'_> {
                     _ => within.linetype.clone(),
                 };
             }
-            attribute.apply_transform(&place);
-            insert.attributes.push(attribute);
         }
-        Some(EntityType::Insert(insert))
     }
 
     /// "Extend leader to text": the landing runs on past its own length to the
@@ -3453,7 +3411,7 @@ impl Compiler<'_> {
                 doc.name_linetypes(&mut parts);
                 parts
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(entity, leader, frame),
+            EntityType::MultiLeader(leader) => self.multileader_parts(leader, frame),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
             EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
@@ -3643,9 +3601,6 @@ impl Compiler<'_> {
             Some(MTextScalar::Absolute(v)) => v.max(1e-9),
             None => base,
         };
-        // TEXT heights are cap heights; `text_advance` takes a TrueType
-        // height as the em size.
-        let cap = self.cap_ratio(&mtext.style);
         let template = Text {
             common: mtext.common.clone(),
             value: String::new(),
@@ -3748,11 +3703,11 @@ impl Compiler<'_> {
                     .filter(|v| *v > 0.0)
                     .collect();
             }
-            align = props.alignment.clone().or(align);
+            align = props.alignment.or(align);
             // Spacing is in text heights and falls between paragraphs only.
             before = props.spacing_before.map_or(before, |v| v * base);
             after = props.spacing_after.map_or(after, |v| v * base);
-            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align: align.clone(), column_break, gap: 0.0 };
+            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align, column_break, gap: 0.0 };
             let mut line = new_line(paragraph.starts_column);
             line.gap = below + before;
             below = after;
@@ -4015,7 +3970,13 @@ impl Compiler<'_> {
         };
         let shift_y = (descent - bottom) * f64::from(down) / 2.0;
         let (x_axis, y_axis) = mtext_text_axes(mtext);
-        let rotation = x_axis.y.atan2(x_axis.x);
+        // A TEXT keeps its angle in the object coordinates of its plane.
+        let along = if mtext.normal == Vector3::UNIT_Z || mtext.normal.length_squared() <= 1e-20 {
+            x_axis
+        } else {
+            Matrix3::arbitrary_axis(mtext.normal).transpose() * x_axis
+        };
+        let rotation = along.y.atan2(along.x);
         let mut result = Vec::new();
         for (line, (column, y)) in lines.into_iter().zip(placed) {
             let spare = box_width - line.width;
@@ -4055,7 +4016,7 @@ impl Compiler<'_> {
                     rule.common.linetype = "Continuous".to_string();
                     result.push(EntityType::Line(rule));
                 }
-                result.push(EntityType::Text(text));
+                result.push(EntityType::Text(Box::new(text)));
             }
         }
         Some(result)
@@ -4079,7 +4040,7 @@ impl Compiler<'_> {
         let up = Vector3::new(-direction.y, direction.x, 0.0);
         let at = |x: f64, y: f64| tolerance.insertion_point + direction * x + up * y;
         let mut parts = Vec::new();
-        let mut rule = |from: Vector3, to: Vector3| {
+        let rule = |from: Vector3, to: Vector3| {
             let mut line = crate::entities::Line::from_points(from, to);
             line.common = tolerance.common.clone();
             line.common.handle = Handle::NULL;
@@ -4186,6 +4147,7 @@ impl Compiler<'_> {
 
     fn layout_mtext_parts(&mut self, mtext: &crate::entities::MText, parts: &mut [EntityType]) {
         let (x_axis, y_axis) = mtext_text_axes(mtext);
+        let to_drawing = Matrix3::arbitrary_axis(mtext.normal);
 
         // A run after a tab keeps its stop (or goes past it, when the
         // measured text before it is longer than laid out).
@@ -4197,14 +4159,14 @@ impl Compiler<'_> {
             let EntityType::Text(text) = part else {
                 continue;
             };
-            let relative = text.insertion_point - mtext.insertion_point;
-            let y = relative.dot(&y_axis);
+            let place = to_drawing * text.insertion_point;
+            let y = (place - mtext.insertion_point).dot(&y_axis);
             if row_y.is_none_or(|previous| (previous - y).abs() > 1e-7) {
                 row_y = Some(y);
-                row_start = text.insertion_point;
+                row_start = place;
                 advance = 0.0;
             } else if tabs.get(index).copied().unwrap_or(false) {
-                advance = f64::max(advance, (text.insertion_point - row_start).dot(&x_axis));
+                advance = f64::max(advance, (place - row_start).dot(&x_axis));
             }
             text.insertion_point = row_start + x_axis * advance;
             if text.alignment_point.is_some() {
@@ -4998,7 +4960,7 @@ impl Compiler<'_> {
         let draw_faces =
             !wireframe && (self.visual.faces != visual_style::FaceShading::None || occluder);
         let analytic_surface = draw_faces
-            .then(|| tess.surface.as_ref())
+            .then_some(tess.surface.as_ref())
             .flatten()
             .and_then(|surface| transform_surface(transform, surface));
         if draw_faces && !tess.triangles.is_empty() {
@@ -5377,6 +5339,7 @@ impl Compiler<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the line's geometry, the entity it belongs to and the frame and transform it is drawn in")]
     fn draw_infinite(
         &mut self,
         origin: Vector3,
@@ -5412,6 +5375,7 @@ impl Compiler<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the box's geometry and clips, the entity it belongs to and the frame and transform it is drawn in")]
     fn draw_point_cloud_box(
         &mut self,
         min: Vector3,
@@ -6870,6 +6834,7 @@ fn has_drawable_pattern_line(hatch: &crate::entities::Hatch) -> bool {
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "the scene, the marks where the viewport's geometry starts in each of its lists, and the viewport's clip settings")]
 fn clip_viewport_depth(
     scene: &mut Scene,
     stroke_from: usize,
@@ -6973,6 +6938,7 @@ fn whole_pattern(
 ///
 /// With `patterns`, a curve whose pattern can be drawn stays one stroke that
 /// carries it ([`LinetypeMode::Pattern`](super::LinetypeMode::Pattern)).
+#[expect(clippy::too_many_arguments, reason = "the strokes, the line and how its pattern is drawn")]
 fn emit_chain(
     strokes: &mut Vec<Stroke>,
     points: &[Vector3],
@@ -7292,7 +7258,7 @@ fn transform_normals(transform: &Transform, normals: &[Vector3]) -> Vec<Vector3>
 /// Aligning the three normals as a group avoids abrupt lighting inversions at
 /// loop seams and keeps Gooch shading stable for conceptual views.
 fn align_normals_to_triangles(triangles: &[Vector3], mut normals: Vec<Vector3>) -> Vec<Vector3> {
-    for (triangle, normal_triplet) in triangles.chunks_exact(3).zip(normals.chunks_exact_mut(3)) {
+    for (triangle, normal_triplet) in triangles.as_chunks::<3>().0.iter().zip(normals.as_chunks_mut::<3>().0.iter_mut()) {
         let geometric = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
         if geometric.length_squared() <= 1e-24 {
             continue;
@@ -8176,60 +8142,6 @@ fn find_font_file(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{align_normals_to_triangles, find_font_file, transform_normals};
-    use crate::types::{Transform, Vector3};
-
-    #[test]
-    fn normal_alignment_uses_all_three_vertex_normals() {
-        let triangle = [Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Y];
-        let normals = [
-            Vector3::new(-0.6, 0.0, -0.8),
-            Vector3::new(0.6, 0.0, 0.8),
-            Vector3::UNIT_Z,
-        ];
-        // A wide curved triangle can have one corner normal opposing its
-        // winding while the interpolated normal at its center agrees.
-        for offset in 0..3 {
-            let ordered: Vec<_> = (0..3).map(|i| normals[(i + offset) % 3]).collect();
-            assert_eq!(
-                align_normals_to_triangles(&triangle, ordered.clone()),
-                ordered,
-            );
-            let reversed: Vec<_> = ordered.iter().map(|normal| -*normal).collect();
-            assert_eq!(align_normals_to_triangles(&triangle, reversed), ordered);
-        }
-    }
-
-    #[test]
-    fn mirrored_transform_keeps_normals_aligned_with_face_winding() {
-        let transform = Transform::from_scaling(Vector3::new(-1.0, 1.0, 1.0));
-        let transformed = transform_normals(&transform, &[Vector3::UNIT_Z]);
-        assert_eq!(transformed, vec![-Vector3::UNIT_Z]);
-    }
-
-    #[test]
-    fn font_lookup_retries_an_absolute_path_by_basename() {
-        let root = std::env::temp_dir().join(format!(
-            "acadrust-render-font-lookup-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let expected = root.join("mini.shx");
-        std::fs::write(&expected, b"font").unwrap();
-        let missing_path = root.join("other-machine").join("mini.shx");
-        let found = find_font_file(
-            std::slice::from_ref(&root),
-            &missing_path.to_string_lossy(),
-            &["shp", "shx", ""],
-        );
-        assert_eq!(found, Some(expected));
-        std::fs::remove_file(root.join("mini.shx")).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
-}
-
 /// A linetype mark that draws text or a shape.
 fn is_complex_mark(mark: &super::style::PatternMark) -> bool {
     mark.text.is_some() || mark.shape_number.is_some()
@@ -8349,6 +8261,7 @@ fn spatial_filter<'a>(
 /// Clips what was drawn since the given marks to `polygon`. A concave boundary
 /// (an L shaped viewport) is cut into convex pieces and the geometry clipped to
 /// each.
+#[expect(clippy::too_many_arguments, reason = "the scene and the marks where the clipped geometry starts in each of its lists, the polygon and the sampling setting")]
 fn clip_recent_geometry(
     scene: &mut Scene,
     patterns: &[Vec<f64>],
@@ -8504,6 +8417,7 @@ fn convex_pieces(polygon: &[Vector2]) -> Vec<Vec<Vector2>> {
 
 /// [`clip_recent_geometry`] for a convex `polygon`.
 /// Without `curve_samples`, a clipped piece of a curve keeps only its ends.
+#[expect(clippy::too_many_arguments, reason = "the scene and the marks where the clipped geometry starts in each of its lists, the polygon and the sampling setting")]
 fn clip_recent_convex(
     scene: &mut Scene,
     patterns: &[Vec<f64>],
@@ -8580,7 +8494,7 @@ fn clip_recent_convex(
         let mut triangles = Vec::new();
         let mut colours = Vec::new();
         let shaded = fill.vertex_rgb.len() == fill.triangles.len();
-        for (number, corner) in fill.triangles.chunks_exact(3).enumerate() {
+        for (number, corner) in fill.triangles.as_chunks::<3>().0.iter().enumerate() {
             let clipped = super::clip::clip_polygon(corner, polygon);
             for index in 1..clipped.len().saturating_sub(1) {
                 let part = [clipped[0], clipped[index], clipped[index + 1]];
@@ -8596,7 +8510,7 @@ fn clip_recent_convex(
         fill.analytic = None;
         fill.vertex_rgb = colours;
         let mut normals = Vec::with_capacity(fill.triangles.len());
-        for triangle in fill.triangles.chunks_exact(3) {
+        for triangle in fill.triangles.as_chunks::<3>().0 {
             let normal = (triangle[1] - triangle[0]).cross(&(triangle[2] - triangle[0]));
             let normal = if normal.length_squared() > 1e-18 {
                 normal * (1.0 / normal.length())
@@ -8618,8 +8532,8 @@ fn clip_recent_convex(
         let mut uvs = Vec::new();
         for (triangle, uv) in picture
             .triangles
-            .chunks_exact(3)
-            .zip(picture.uvs.chunks_exact(3))
+            .as_chunks::<3>().0.iter()
+            .zip(picture.uvs.as_chunks::<3>().0.iter())
         {
             let clipped = clip_picture_triangle(triangle, uv, polygon);
             for (points, coords) in clipped {
@@ -9475,8 +9389,7 @@ fn mtext_text_axes(mtext: &crate::entities::MText) -> (Vector3, Vector3) {
     } else {
         Vector3::UNIT_Z
     };
-    let fallback = Vector3::new(mtext.rotation.cos(), mtext.rotation.sin(), 0.0);
-    let raw_x = mtext.dwg_x_direction.unwrap_or(fallback);
+    let raw_x = mtext.x_direction();
     let projected = raw_x - normal * raw_x.dot(&normal);
     let x_axis = if projected.length_squared() > 1e-20 {
         projected.normalize()
@@ -9816,9 +9729,9 @@ impl<'a> BoundsCtx<'a> {
         block_name: &str,
         parent_layer: &str,
         parent_lt_reach: f64,
-        cache: &mut HashMap<String, Option<((Vector3, Vector3), f64)>>,
+        cache: &mut ReachCache,
         visiting: &mut HashSet<String>,
-    ) -> Option<((Vector3, Vector3), f64)> {
+    ) -> Reach {
         let key = block_name.to_ascii_lowercase();
         if parent_lt_reach == 0.0 {
             if let Some(&cached) = cache.get(&key) {
@@ -9867,9 +9780,9 @@ impl<'a> BoundsCtx<'a> {
         entity: &EntityType,
         parent_layer: &str,
         parent_lt_reach: f64,
-        cache: &mut HashMap<String, Option<((Vector3, Vector3), f64)>>,
+        cache: &mut ReachCache,
         visiting: &mut HashSet<String>,
-    ) -> Option<((Vector3, Vector3), f64)> {
+    ) -> Reach {
         let common = entity.common();
         if common.invisible {
             return None;
@@ -10398,5 +10311,59 @@ impl<'a> BoundsCtx<'a> {
             }
             _ => Some((UNBOUNDED, 0.0)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{align_normals_to_triangles, find_font_file, transform_normals};
+    use crate::types::{Transform, Vector3};
+
+    #[test]
+    fn normal_alignment_uses_all_three_vertex_normals() {
+        let triangle = [Vector3::ZERO, Vector3::UNIT_X, Vector3::UNIT_Y];
+        let normals = [
+            Vector3::new(-0.6, 0.0, -0.8),
+            Vector3::new(0.6, 0.0, 0.8),
+            Vector3::UNIT_Z,
+        ];
+        // A wide curved triangle can have one corner normal opposing its
+        // winding while the interpolated normal at its center agrees.
+        for offset in 0..3 {
+            let ordered: Vec<_> = (0..3).map(|i| normals[(i + offset) % 3]).collect();
+            assert_eq!(
+                align_normals_to_triangles(&triangle, ordered.clone()),
+                ordered,
+            );
+            let reversed: Vec<_> = ordered.iter().map(|normal| -*normal).collect();
+            assert_eq!(align_normals_to_triangles(&triangle, reversed), ordered);
+        }
+    }
+
+    #[test]
+    fn mirrored_transform_keeps_normals_aligned_with_face_winding() {
+        let transform = Transform::from_scaling(Vector3::new(-1.0, 1.0, 1.0));
+        let transformed = transform_normals(&transform, &[Vector3::UNIT_Z]);
+        assert_eq!(transformed, vec![-Vector3::UNIT_Z]);
+    }
+
+    #[test]
+    fn font_lookup_retries_an_absolute_path_by_basename() {
+        let root = std::env::temp_dir().join(format!(
+            "acadrust-render-font-lookup-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let expected = root.join("mini.shx");
+        std::fs::write(&expected, b"font").unwrap();
+        let missing_path = root.join("other-machine").join("mini.shx");
+        let found = find_font_file(
+            std::slice::from_ref(&root),
+            &missing_path.to_string_lossy(),
+            &["shp", "shx", ""],
+        );
+        assert_eq!(found, Some(expected));
+        std::fs::remove_file(root.join("mini.shx")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

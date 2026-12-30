@@ -68,7 +68,7 @@ use super::super::alignment::KeyValue;
 use super::super::bits::Bits;
 use super::super::topology::{element, face_graph_size};
 use super::grading_edit::{qualified_criteria, CriteriaBody};
-use super::grading_entity::{face_skeleton, write_grading, GradingSkeleton};
+use super::grading_entity::{face_skeleton, write_grading, write_grading_refs, GradingSkeleton};
 use super::site::write_feature_line;
 use super::support::*;
 use crate::entities::acis::asm_sab::{AsmClass, AsmEntity, AsmHeader, AsmModel, AsmSabWriter};
@@ -233,7 +233,96 @@ const UNUSED: u32 = 0x40_0000;
 /// Adds a grading by Grade to Distance from `g.feature_line` (see the
 /// module) and returns the grading's handle.
 pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Result<Handle, DxfError> {
+    add_grading_to_distance_as(doc, g, None)
+}
+
+/// A grading record as it was taken back (see
+/// [`remove_grading_to_distance_keeping`]): its record, its feature lines
+/// and grading, and its criteria copy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeptRecord {
+    record: GradeToDistance,
+    entities: Vec<EntityType>,
+    copy: (Handle, ObjectType),
+    /// Where its block listed each of its entities: the handle listed
+    /// before it.
+    listed: Vec<(Handle, Option<Handle>)>,
+    /// Its criteria copy's place in its criteria.
+    slot: CopySlot,
+    /// The records its taking back rewrote (its site's container, its
+    /// criteria, the face it held): each as it was and as it was left.
+    objects: Vec<(Handle, ObjectType, ObjectType)>,
+    held: Option<(Handle, EntityType, EntityType)>,
+}
+
+/// A criteria copy's id and name, and where its criteria listed them and
+/// its reference.
+#[derive(Debug, Clone, PartialEq)]
+struct CopySlot {
+    id: i32,
+    name: String,
+    first_at: usize,
+    ref_at: usize,
+    string_at: usize,
+}
+
+/// Whether `a` and `b` write the same grading: alike but for who writes it
+/// and when, their points within a thousandth (a record made elsewhere
+/// solves its daylight to a few millionths), a closed daylight's start
+/// given again at its end or not.
+fn same_record(a: &GradeToDistance, b: &GradeToDistance) -> bool {
+    let near = |p: &[f64; 3], q: &[f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= 1e-3);
+    let plain = |g: &GradeToDistance| GradeToDistance { daylight: Vec::new(), anchor: [0.0; 3], second_anchor: None, user: String::new(), now: 0.0, utc_offset: 0, product: String::new(), ..g.clone() };
+    let open = |d: &[[f64; 3]]| match d {
+        [first, .., last] if near(first, last) => d.len() - 1,
+        _ => d.len(),
+    };
+    let (n, m) = (open(&a.daylight), open(&b.daylight));
+    plain(a) == plain(b)
+        && n == m
+        && a.daylight[..n].iter().zip(&b.daylight[..m]).all(|(p, q)| near(p, q))
+        && near(&a.anchor, &b.anchor)
+        && match (&a.second_anchor, &b.second_anchor) {
+            (Some(p), Some(q)) => near(p, q),
+            (p, q) => p.is_none() && q.is_none(),
+        }
+}
+
+/// The handles a grading to distance takes of its own: its criteria copy,
+/// its new feature lines (the daylight's, then the start's and end's
+/// projections) and the grading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GradingHandles {
+    pub copy: Handle,
+    pub lines: Vec<Handle>,
+    pub grading: Handle,
+}
+
+/// [`add_grading_to_distance`], the grading taking `handles` (those
+/// [`remove_grading_to_distance_keeping`] gave back) when they are all free
+/// and as many feature lines as it makes; new handles otherwise.
+pub fn add_grading_to_distance_as(doc: &mut CadDocument, g: &GradeToDistance, handles: Option<&GradingHandles>) -> Result<Handle, DxfError> {
     g.target.check()?;
+    // The same record taken back is written from its own digits (its
+    // daylight as it was solved), who writes it and when the caller's.
+    let same = handles
+        .and_then(|k| doc.civil_kept_records.iter().find(|r| r.copy.0 == k.copy))
+        .filter(|r| same_record(&r.record, g))
+        .map(|r| GradeToDistance { user: g.user.clone(), now: g.now, utc_offset: g.utc_offset, product: g.product.clone(), ..r.record.clone() });
+    let g = same.as_ref().unwrap_or(g);
+    // Written back as it was onto the records as its taking back left them
+    // (nothing changed them since), those records go back as they were:
+    // their own digits and stamps.
+    let mut restore: Vec<(Handle, Result<ObjectType, EntityType>)> = match (same.is_some(), handles.and_then(|k| doc.civil_kept_records.iter().find(|r| r.copy.0 == k.copy))) {
+        (true, Some(r)) => r
+            .objects
+            .iter()
+            .filter(|(h, _, after)| doc.objects.get(h) == Some(after))
+            .map(|(h, was, _)| (*h, Ok(was.clone())))
+            .chain(r.held.iter().filter(|(h, _, after)| doc.get_entity(*h) == Some(after)).map(|(h, was, _)| (*h, Err(was.clone()))))
+            .collect(),
+        _ => Vec::new(),
+    };
     // The footprint and its site.
     let (container, edge) = match doc.get_entity(g.feature_line) {
         Some(EntityType::Extended(x)) => match &x.data {
@@ -278,9 +367,31 @@ pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Re
     // The handles, in the application's order: the copy, the daylight,
     // start and end feature lines (a closed footprint's daylight alone),
     // the grading.
-    let copy = doc.allocate_handle();
-    let lines: Vec<Handle> = new.new_edges().iter().map(|_| doc.allocate_handle()).collect();
-    let grading = doc.allocate_handle();
+    let free = |h: &Handle| *h != Handle::NULL && !doc.objects.contains_key(h) && doc.get_entity(*h).is_none();
+    let kept = handles.filter(|k| {
+        let mut all: Vec<Handle> = k.lines.iter().copied().chain([k.copy, k.grading]).collect();
+        let n = all.len();
+        all.sort_by_key(|h| h.value());
+        all.dedup();
+        k.lines.len() == new.new_edges().len() && all.len() == n && all.iter().all(free)
+    });
+    // The record as it was taken back, when written again from the same.
+    let taken = kept.and_then(|k| doc.civil_kept_records.iter().find(|r| r.copy.0 == k.copy).cloned());
+    let as_was = taken.clone().filter(|r| same_record(&r.record, g));
+    let (copy, lines, grading) = match kept {
+        Some(k) => (k.copy, k.lines.clone(), k.grading),
+        None => {
+            let copy = doc.allocate_handle();
+            let lines: Vec<Handle> = new.new_edges().iter().map(|_| doc.allocate_handle()).collect();
+            (copy, lines, doc.allocate_handle())
+        }
+    };
+    // The feature lines, the grading and the face it held name edges and
+    // faces by the container's ids. Those come out as they were only while
+    // the container is the one the taking back left: a feature line drawn
+    // since, or a neighbour not written again, shifts them.
+    let ids_kept = as_was.is_some() && restore.iter().any(|(h, _)| *h == container);
+    restore.retain(|(h, _)| ids_kept || as_was.is_some() && *h == g.criteria);
     // The container's references.
     let refs = refs_of(&c).ok_or_else(|| invalid("the container's references do not read"))?;
     // A closed footprint's inside face: the grading it holds (its graph
@@ -323,7 +434,7 @@ pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Re
     let strings = c.decode().strings;
     let bits = s.write(&new, g);
     // The criteria copy and its criteria.
-    write_copy(doc, &source, &body, copy, g)?;
+    write_copy(doc, &source, &body, copy, g, taken.as_ref().map(|t| &t.slot), as_was.is_none())?;
     // The feature lines and the grading.
     let layer_handle = doc.layers.get(&g.layer).map(|l| l.handle).ok_or_else(|| invalid("the layer does not exist"))?;
     let space = doc.header.model_space_block_handle;
@@ -361,6 +472,43 @@ pub fn add_grading_to_distance(doc: &mut CadDocument, g: &GradeToDistance) -> Re
         return Err(invalid("the graded container does not read back with the new grading"));
     }
     doc.civil_session_graded.extend(new.new_edges().into_iter().map(|e| (container.value(), e)));
+    if let Some(as_was) = as_was {
+        for e in as_was.entities.into_iter().filter(|_| ids_kept) {
+            if let Some(at) = doc.get_entity_mut(e.common().handle) {
+                *at = e;
+            }
+        }
+        doc.objects.insert(as_was.copy.0, as_was.copy.1);
+    }
+    for (h, was) in restore {
+        match was {
+            Ok(o) => {
+                doc.objects.insert(h, o);
+            }
+            Err(e) => {
+                if let Some(at) = doc.get_entity_mut(h) {
+                    *at = e;
+                }
+            }
+        }
+    }
+    // Written again under its handles: its entities go back where its
+    // block listed them, so the drawing order stays.
+    if let Some(taken) = taken {
+        if let Some(r) = doc.block_records.iter_mut().find(|r| r.handle == space) {
+            for (h, before) in taken.listed {
+                let Some(from) = r.entity_handles.iter().position(|x| *x == h) else { continue };
+                r.entity_handles.remove(from);
+                // First in the listing, after the one before it, or (that
+                // one gone) where it was.
+                let to = match before {
+                    None => 0,
+                    Some(b) => r.entity_handles.iter().position(|x| *x == b).map_or(from, |i| i + 1),
+                };
+                r.entity_handles.insert(to, h);
+            }
+        }
+    }
     Ok(grading)
 }
 
@@ -584,6 +732,12 @@ pub fn set_grading_styles(doc: &mut CadDocument, grading: Handle, style: Handle,
 /// carries its writing time), and nothing may have been added to the lists
 /// after it. Refused, by name, otherwise, with the drawing unchanged.
 pub fn remove_grading_to_distance(doc: &mut CadDocument, grading: Handle, g: &GradeToDistance) -> Result<(), DxfError> {
+    remove_grading_to_distance_keeping(doc, grading, g).map(|_| ())
+}
+
+/// [`remove_grading_to_distance`], giving back the handles the grading
+/// held, for [`add_grading_to_distance_as`] to write it again under them.
+pub fn remove_grading_to_distance_keeping(doc: &mut CadDocument, grading: Handle, g: &GradeToDistance) -> Result<GradingHandles, DxfError> {
     let (container, edge) = match doc.get_entity(g.feature_line) {
         Some(EntityType::Extended(x)) => match &x.data {
             ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_FEATURE_LINE" => (
@@ -944,19 +1098,40 @@ pub fn remove_grading_to_distance(doc: &mut CadDocument, grading: Handle, g: &Gr
     let copy_id = CriteriaBody::parse(d, s0, e0).ok_or_else(|| invalid("the criteria copy does not read"))?.head;
     let (d, s0, e0) = fields_of(&source).ok_or_else(|| invalid("the criteria does not read"))?;
     let mut body = CriteriaBody::parse(d, s0, e0).ok_or_else(|| invalid("the criteria does not read"))?;
+    let first_at = body.first.iter().position(|v| *v == copy_id).unwrap_or(0);
     body.first.retain(|v| *v != copy_id);
     let mut source_refs = refs_of(&source).ok_or_else(|| invalid("the criteria's references do not read"))?;
+    let ref_at = source_refs.iter().position(|r| r.1 == copy.value()).unwrap_or(0);
     source_refs.retain(|r| r.1 != copy.value());
     let mut strings = source.decode().strings;
     let name = copied.decode().strings.first().cloned().unwrap_or_default();
+    let string_at = strings.iter().skip(2).position(|t| *t == name).map_or(2, |i| i + 2);
     if let Some(i) = strings.iter().skip(2).position(|t| *t == name) {
         strings.remove(i + 2);
     }
+    let slot = CopySlot { id: copy_id, name, first_at, ref_at, string_at };
     // The changes: the grading and its membership first (refused whole),
     // then the rest.
+    let owner = doc.get_entity(grading).map(|e| e.common().owner_handle);
+    let listing: Vec<Handle> = doc.block_records.iter().find(|r| Some(r.handle) == owner).map(|r| r.entity_handles.clone()).unwrap_or_default();
+    // In the listing's order, so each goes back after the one before it.
+    let listed = listing.iter().enumerate().filter(|(_, h)| lines.contains(h) || **h == grading).map(|(i, h)| (*h, i.checked_sub(1).map(|j| listing[j]))).collect();
+    let kept = KeptRecord {
+        record: g.clone(),
+        entities: lines.iter().chain([&grading]).filter_map(|h| doc.get_entity(*h).cloned()).collect(),
+        copy: (copy, doc.objects.get(&copy).cloned().ok_or_else(|| invalid("the keys' criteria copy is gone"))?),
+        listed,
+        slot,
+        objects: Vec::new(),
+        held: None,
+    };
+    let objects_was: Vec<(Handle, ObjectType)> = [container, source.handle].into_iter().filter_map(|h| doc.objects.get(&h).map(|o| (h, o.clone()))).collect();
+    let held_was = held.and_then(|h| doc.get_entity(h).map(|e| (h, e.clone())));
     super::grading_edit::remove_grading(doc, grading)?;
-    for h in lines {
-        doc.remove_entity(h);
+    doc.civil_kept_records.retain(|r| r.copy.0 != copy);
+    doc.civil_kept_records.push(kept);
+    for h in &lines {
+        doc.remove_entity(*h);
     }
     doc.objects.remove(&copy);
     rewrite_object(doc, source.handle, |w| body.write(w), Body { refs: source_refs, strings })?;
@@ -979,7 +1154,13 @@ pub fn remove_grading_to_distance(doc: &mut CadDocument, grading: Handle, g: &Gr
         };
         super::grading_entity::refit_face_grading(doc, held, Some(inside), restored, shape.as_ref())?;
     }
-    Ok(())
+    let objects: Vec<_> = objects_was.into_iter().filter_map(|(h, was)| doc.objects.get(&h).map(|now| (h, was, now.clone()))).collect();
+    let held = held_was.and_then(|(h, was)| doc.get_entity(h).map(|now| (h, was, now.clone())));
+    if let Some(r) = doc.civil_kept_records.iter_mut().find(|r| r.copy.0 == copy) {
+        r.objects = objects;
+        r.held = held;
+    }
+    Ok(GradingHandles { copy, lines, grading })
 }
 
 /// The label point, extents and mean elevation of the face a closed ring
@@ -1014,7 +1195,10 @@ fn sibling_refs(doc: &CadDocument, site: Handle) -> (Handle, Handle) {
 }
 
 /// The criteria copy at `copy` and the criteria's record listing it.
-fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, body: &CriteriaBody, copy: Handle, g: &GradeToDistance) -> Result<(), DxfError> {
+/// One written again under its handle (`slot`) keeps its id, name and
+/// places; one written back as it was (not `typed`) leaves the criteria's
+/// typed values.
+fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, body: &CriteriaBody, copy: Handle, g: &GradeToDistance, slot: Option<&CopySlot>, typed: bool) -> Result<(), DxfError> {
     // The copy's id: a derived id no criteria uses yet.
     let mut top = 0_i32;
     let mut names = 0_u64;
@@ -1036,8 +1220,10 @@ fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, bod
             }
         }
     }
-    let id = (top + 1) | i32::MIN;
-    let name = (names + 1).to_string();
+    let (id, name) = match slot {
+        Some(s) => (s.id, s.name.clone()),
+        None => ((top + 1) | i32::MIN, (names + 1).to_string()),
+    };
     let stamp = ((g.now + 11_644_473_600.0) * 1.0e7).round() as u64;
     let mut keys = Vec::new();
     let values = g.target.values();
@@ -1074,17 +1260,17 @@ fn write_copy(doc: &mut CadDocument, source: &crate::classes::ToolsetObject, bod
     // names; the typed values its own (the stages' criteria keep the last
     // typed values).
     let mut b = body.clone();
-    for (ks, x) in values {
+    for (ks, x) in values.into_iter().filter(|_| typed) {
         b.set_value_keys(ks, x);
     }
-    b.first.insert(0, id);
+    b.first.insert(slot.map_or(0, |s| s.first_at.min(b.first.len())), id);
     let mut refs = refs_of(source).ok_or_else(|| invalid("the criteria's references do not read"))?;
-    refs.insert(0, soft_owner(copy.value()));
+    refs.insert(slot.map_or(0, |s| s.ref_at.min(refs.len())), soft_owner(copy.value()));
     let mut strings = source.decode().strings;
     if strings.len() < 2 {
         return Err(invalid("the criteria's names do not read"));
     }
-    strings.insert(2, name);
+    strings.insert(slot.map_or(2, |s| s.string_at.clamp(2, strings.len())), name);
     rewrite_object(doc, source.handle, |w| b.write(w), Body { refs, strings })
 }
 
@@ -1208,7 +1394,7 @@ fn add_group_member(doc: &mut CadDocument, group: Handle, grading: Handle) -> Re
             return Err(invalid("the group's record is not the short form with members the stages show"));
         }
         let tail = raw.len() - handle_bits / 8;
-        let chunk = (0..handle_bits / 24).map(|k| tail + k * 3).filter(|&at| raw[at] == 0x42 && u64::from(raw[at + 1]) << 8 | u64::from(raw[at + 2]) == last).last().ok_or_else(|| invalid("the group's handle stream does not hold its last member as a 24-bit chunk"))?;
+        let chunk = (0..handle_bits / 24).map(|k| tail + k * 3).rfind(|&at| raw[at] == 0x42 && u64::from(raw[at + 1]) << 8 | u64::from(raw[at + 2]) == last).ok_or_else(|| invalid("the group's handle stream does not hold its last member as a 24-bit chunk"))?;
         let count = u16::from_be_bytes([raw[12], raw[13]]) + 8;
         raw[12..14].copy_from_slice(&count.to_be_bytes());
         raw.splice(chunk + 3..chunk + 3, [0x42, (value >> 8) as u8, value as u8]);
@@ -2036,7 +2222,7 @@ impl Container {
                 // The daylight's point strictly inside the straight segment
                 // from the point to its neighbour `k`.
                 let lies = |k: Option<usize>, from: usize| {
-                    k.and_then(|k| at(k)).is_some_and(|q| {
+                    k.and_then(at).is_some_and(|q| {
                         let (u, w) = ([q[0] - p[0], q[1] - p[1]], [day[0] - p[0], day[1] - p[1]]);
                         let len2 = u[0] * u[0] + u[1] * u[1];
                         let t = (u[0] * w[0] + u[1] * w[1]) / len2;
@@ -2343,7 +2529,6 @@ impl Container {
         let across = |t: &Touch| -> i32 {
             let e = self.edges.iter().find(|e| e.id == t.edge);
             let seg = e.and_then(|e| {
-                let shut = e.flags & 1 != 0;
                 let ring = e.vertices.len();
                 let i = e.vertices[..ring].iter().position(|x| x.node == t.node)?;
                 let x = match t.on {
@@ -2465,7 +2650,6 @@ impl Container {
         for (t, id) in touched.iter().zip([start_node, end_node]) {
             let Some(t) = t else { continue };
             let e = self.edges.iter_mut().find(|e| e.id == t.edge).ok_or_else(|| invalid("a touched edge is missing"))?;
-            let shut = e.flags & 1 != 0;
             let ring = e.vertices.len();
             let i = e.vertices[..ring].iter().position(|x| x.node == t.node).ok_or_else(|| invalid("a touched edge lost the footprint's point"))?;
             let beside = |x: &mut Vertex| {
@@ -3033,6 +3217,8 @@ fn face_solid(n: &Graded, g: &GradeToDistance, quads: &[[P3; 4]]) -> Vec<u8> {
 }
 
 type P3 = [f64; 3];
+/// A graph face's ring as `face_ring` builds it: its points and its segments.
+type FaceRing = (Vec<P3>, Vec<[P3; 2]>);
 
 fn sub(p: P3, q: P3) -> P3 {
     [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
@@ -3185,6 +3371,7 @@ impl Solid {
 
     /// An outside corner's cone lump: about the corner `at`, the daylight's
     /// arc from `q1` to `q2` sweeping `sweep` counter-clockwise.
+    #[expect(clippy::too_many_arguments, reason = "the lump ids and the corner geometry of the cone lump it writes")]
     fn cone(&mut self, lump: i32, next_lump: i32, at: P3, q1: P3, q2: P3, sweep: f64, up: f64) {
         let centre = [at[0], at[1], q1[2]];
         let major = sub(q2, centre);
@@ -3354,6 +3541,557 @@ fn byte(o: &mut Vec<bool>, b: u8) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Infills
+// ---------------------------------------------------------------------------
+
+/// An infill: a graph face of a group's site filled, at its nodes'
+/// elevations, under one style (see [`add_grading_infill`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradeInfill {
+    /// The grading group (`AECC_GRADING_GROUP`).
+    pub group: Handle,
+    /// The grading style (`AECC_GRADING_STYLE`).
+    pub style: Handle,
+    /// A point in the face, in plan.
+    pub pick: [f64; 2],
+    /// The time and writer the face's solid records (as
+    /// [`GradeToDistance`]'s).
+    pub now: f64,
+    pub utc_offset: i32,
+    pub product: String,
+}
+
+/// Fills the graph face of `g.group`'s site round `g.pick`: the face's
+/// grading (the record a face of a site keeps, its graph face's second
+/// reference) becomes the group's infill. Measured (an infill of a pad's
+/// inside face whose edge a feature line runs into):
+///
+/// - The container: a group element (kind 2, word 0x300, its seventh word
+///   the face element) and a face element (kind 1, word 0x300, last
+///   word 1) whose solid is the face cut in triangles between its nodes (a line
+///   into the face among them), its tail the group element's; no keys,
+///   nodes, edges or graph faces change.
+/// - The references: the group's block (two nulls, the style, a null, the
+///   group, the grading) and four nulls the face element's; the graph
+///   face goes on naming the grading.
+/// - The grading keeps its anchor and its face's section; its run names
+///   the group element (2, element, element); the group lists it last.
+///
+/// The face's triangles are its plan's Delaunay cut with its edges kept
+/// (the application's on i1 and five variants of the feature line inside
+/// a pad: across the pad, into it from an edge or a corner, along it, and
+/// lying loose inside it).
+///
+/// Refused, nothing changed: a face with an arc, already graded or filled,
+/// or that keeps no grading of its own.
+pub fn add_grading_infill(doc: &mut CadDocument, g: &GradeInfill) -> Result<Handle, DxfError> {
+    if object(doc, g.style).is_none_or(|o| o.dxf_name != "AECC_GRADING_STYLE") {
+        return Err(invalid("the style is not a grading style"));
+    }
+    let (container, c, mut s) = group_container(doc, g.group)?;
+    let site = c.owner;
+    let refs = refs_of(&c).ok_or_else(|| invalid("the container's references do not read"))?;
+    // The group's tessellation spacing cuts the face's arcs (measured: also
+    // the one a group without a surface keeps).
+    // ponytail: a group keeping none takes 10, the application's default.
+    let spacing = match object(doc, g.group).and_then(|o| o.grading_group()) {
+        Some(crate::classes::aec::civil::GradingGroupRecord::Group(r)) => r.settings.map(|x| x.spacing).filter(|x| *x > 0.0).unwrap_or(10.0),
+        _ => 10.0,
+    };
+    // The face round the pick: the smallest ring holding it.
+    let mut best: Option<(f64, usize, FaceRing)> = None;
+    for (k, f) in s.faces.iter().enumerate().skip(1) {
+        let Some(ring) = face_ring(&s, f.id, spacing) else { continue };
+        let area = ring_area(&ring.0);
+        if area > 0.0 && in_ring(&ring.0, g.pick) && best.as_ref().is_none_or(|b| area < b.0) {
+            best = Some((area, k, ring));
+        }
+    }
+    let (_, k, (ring, segments)) = best.ok_or_else(|| invalid("no face holds the point"))?;
+    let face = s.faces[k].id;
+    let mut triangles = ear_clip(&ring).ok_or_else(|| invalid("the face does not cut in triangles"))?;
+    delaunay_flips(&mut triangles, &segments);
+    let slot = refs.len().checked_sub(2 * (s.faces.len() - k) - 1).ok_or_else(|| invalid("the container's references are fewer than its lists take"))?;
+    let grading = match Handle::new(refs[slot].1) {
+        Handle::NULL => lone_holder(doc, site, &refs).ok_or_else(|| invalid("the face keeps no grading"))?,
+        h => h,
+    };
+    if super::grading_entity::grading_faces(doc, grading).as_deref() != Some(&[face as i16][..]) {
+        return Err(invalid("the face's grading is not the face's own"));
+    }
+    if super::site::site_gradings(doc, container).iter().any(|x| x.grading == grading) {
+        return Err(invalid("the face is graded or filled already"));
+    }
+    let anchor = super::grading_entity::grading_anchor(doc, grading).ok_or_else(|| invalid("the face's grading keeps no anchor"))?;
+    // The elements and their references.
+    let before = Orders::of(&s);
+    let (ge, fe) = (s.next_element, s.next_element + 1);
+    s.next_element += 2;
+    let mut group_bits = Vec::new();
+    head(&mut group_bits, ge, 2, 0x300, [0, 0, 0, 0, 4, 0, fe]);
+    let mut face_bits = Vec::new();
+    head(&mut face_bits, fe, 1, 0x300, [0, 0, 0, 0, 0, 0, 1]);
+    face_bits.extend([false, false]);
+    bs(&mut face_bits, 2);
+    for byte in infill_solid(&triangles, g) {
+        for i in (0..8).rev() {
+            face_bits.push(byte >> i & 1 == 1);
+        }
+    }
+    // The element's own graph, empty (the gate's first two bits are the
+    // stream's end word's last, see `Inner::bits_with`), then the group
+    // element.
+    let mut tail = Vec::new();
+    bl(&mut tail, GATE);
+    face_bits.extend(&tail[2..]);
+    for v in [1, 0, 0, 1, 0, 2, 0, 0, ge, 0, 0] {
+        bl(&mut face_bits, v);
+    }
+    bd(&mut face_bits, 0.0);
+    bd(&mut face_bits, 0.0);
+    insert_hashed(&mut s.elements, vec![Element { id: ge, kind: 2, bits: group_bits }, Element { id: fe, kind: 1, bits: face_bits }], |e| e.id, true)?;
+    let soft = |h: u64| Ref(DwgReferenceType::SoftPointer, h);
+    let hard = |h: u64| Ref(DwgReferenceType::HardPointer, h);
+    let mut refs = with_element_refs(&refs, &before, &s, &[(ge, vec![soft(0), soft(0), hard(g.style.value()), hard(0), hard(g.group.value()), hard(grading.value())]), (fe, vec![soft(0); 4])])?;
+    let slot = refs.len() - 2 * (s.faces.len() - k) + 1;
+    refs[slot] = soft(grading.value());
+    // The grading: the face's section, the run the group element's.
+    let (parcel, label_style) = grading_refs(doc, grading)?;
+    let Some(EntityType::Extended(x)) = doc.get_entity(grading) else { return Err(invalid("the face's grading is missing")) };
+    let common = x.common.clone();
+    let trailing = !matches!(&x.data, ExtendedEntityData::Civil(a) if a.typed_handles().len() == 5);
+    let skeleton = GradingSkeleton { section_counters: vec![face as i16], run: [2, ge as i16, ge as i16], ..face_skeleton() };
+    let bits = s.emit();
+    let strings = c.decode().strings;
+    write_grading_refs(doc, common, parcel, label_style, &skeleton, anchor, trailing)?;
+    add_group_member(doc, g.group, grading)?;
+    rewrite_object(doc, container, |w| bits.iter().for_each(|b| w.write_bit(*b)), Body { refs, strings })?;
+    let back = super::site::site_gradings(doc, container);
+    if !back.iter().any(|x| x.grading == grading && x.cut_style == g.style && x.daylight_edge == 0 && x.footprint_edge == 0) {
+        return Err(invalid("the container does not read back with the infill"));
+    }
+    Ok(grading)
+}
+
+/// Takes back infill `grading` (see [`add_grading_infill`]): its elements
+/// and their references leave the container and the group lets it go; it
+/// stays its face's grading. Refused, nothing changed, for any other
+/// grading.
+pub fn remove_grading_infill(doc: &mut CadDocument, grading: Handle) -> Result<(), DxfError> {
+    let group = infill_group(doc, grading).ok_or_else(|| invalid("the grading is not an infill"))?;
+    let (container, c, mut s) = group_container(doc, group)?;
+    let refs = refs_of(&c).ok_or_else(|| invalid("the container's references do not read"))?;
+    let before = Orders::of(&s);
+    let blocks = element_slices(&refs, &before).ok_or_else(|| invalid("the container's element references do not follow its list"))?;
+    let ge = blocks.iter().find(|(id, r)| r.len() == 6 && r[5].1 == grading.value() && s.elements.iter().any(|e| e.id == *id && e.kind == 2)).map(|x| x.0).ok_or_else(|| invalid("the container holds no group element of the infill"))?;
+    let words = s.elements.iter().find(|e| e.id == ge).and_then(|e| head_words(&e.bits)).ok_or_else(|| invalid("the infill's group element does not read"))?;
+    let fe = words[6];
+    let face = *super::grading_entity::grading_faces(doc, grading).and_then(|f| f.first().copied()).as_ref().ok_or_else(|| invalid("the infill names no face"))?;
+    s.elements.retain(|e| e.id != ge && e.id != fe);
+    // The last two given back: the next infill takes the same ids. Not when
+    // another element's id lies between them.
+    if ge.abs_diff(fe) == 1 && s.next_element == ge.max(fe) + 1 {
+        s.next_element = ge.min(fe);
+    }
+    let bucket = hash_bucket(s.elements.len());
+    s.elements.sort_by_key(|e| bucket(e.id));
+    let refs = with_element_refs(&refs, &before, &s, &[])?;
+    let (parcel, label_style) = grading_refs(doc, grading)?;
+    let anchor = super::grading_entity::grading_anchor(doc, grading).ok_or_else(|| invalid("the infill keeps no anchor"))?;
+    let Some(EntityType::Extended(x)) = doc.get_entity(grading) else { return Err(invalid("the infill is missing")) };
+    let common = x.common.clone();
+    let trailing = !matches!(&x.data, ExtendedEntityData::Civil(a) if a.typed_handles().len() == 5);
+    let bits = s.emit();
+    let strings = c.decode().strings;
+    super::grading_edit::remove_grading(doc, grading)?;
+    write_grading_refs(doc, common, parcel, label_style, &GradingSkeleton { section_counters: vec![face], ..face_skeleton() }, anchor, trailing)?;
+    rewrite_object(doc, container, |w| bits.iter().for_each(|b| w.write_bit(*b)), Body { refs, strings })?;
+    Ok(())
+}
+
+/// The group an infill grading fills a face for: a grading of its site
+/// that names no edge and whose run names a group element (2, e, e).
+pub fn infill_group(doc: &CadDocument, grading: Handle) -> Option<Handle> {
+    let run = super::grading_entity::grading_run(doc, grading)?;
+    (run[0] == 2 && run[1] == run[2]).then_some(())?;
+    let filled = doc.objects.iter().any(|(h, o)| {
+        matches!(o, ObjectType::Civil(a) if a.dxf_name == "AECC_FEATURE_STYLE")
+            && super::site::site_gradings(doc, *h).iter().any(|x| x.grading == grading && x.daylight_edge == 0 && x.footprint_edge == 0)
+    });
+    filled.then_some(())?;
+    let lists_it = |o: &ObjectType| matches!(o, ObjectType::Civil(b) if b.dxf_name == "AECC_GRADING_GROUP" && b.typed_handles().iter().any(|r| r.0 == grading.value()));
+    doc.objects.iter().find(|(_, o)| lists_it(o)).map(|(h, _)| *h)
+}
+
+/// The style an infill grading takes (its group block's).
+pub fn infill_style(doc: &CadDocument, grading: Handle) -> Option<Handle> {
+    let group = infill_group(doc, grading)?;
+    let (container, _, _) = group_container(doc, group).ok()?;
+    super::site::site_gradings(doc, container).into_iter().find(|x| x.grading == grading).map(|x| x.cut_style)
+}
+
+/// The site container of `group`'s site, read.
+fn group_container(doc: &CadDocument, group: Handle) -> Result<(Handle, crate::classes::ToolsetObject, Container), DxfError> {
+    let g = object(doc, group).filter(|o| o.dxf_name == "AECC_GRADING_GROUP").ok_or_else(|| invalid("the group is not a grading group"))?;
+    let site = g.typed_handles().first().map(|r| Handle::new(r.0)).ok_or_else(|| invalid("the group names no site"))?;
+    let mut found = doc.objects.iter().filter_map(|(h, o)| match o {
+        ObjectType::Civil(a) if a.dxf_name == "AECC_FEATURE_STYLE" && a.owner == site => Some((*h, a.clone())),
+        _ => None,
+    });
+    let (h, c) = found.next().ok_or_else(|| invalid("the group's site keeps no container"))?;
+    if found.next().is_some() {
+        return Err(invalid("the group's site keeps two containers"));
+    }
+    let (data, start, end) = fields_of(&c).ok_or_else(|| invalid("the container's record is not one this crate reads"))?;
+    let s = Container::parse(data, start, end).ok_or_else(|| invalid("the container's lists do not read"))?;
+    Ok((h, c, s))
+}
+
+/// A grading record's site and label style references.
+fn grading_refs(doc: &CadDocument, grading: Handle) -> Result<(Handle, Handle), DxfError> {
+    match doc.get_entity(grading) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            ExtendedEntityData::Civil(a) if a.dxf_name == "AECC_GRADING" => {
+                let r = a.typed_handles();
+                Ok((Handle::new(r.get(1).map_or(0, |r| r.0)), Handle::new(r.get(4).map_or(0, |r| r.0))))
+            }
+            _ => Err(invalid("not a grading")),
+        },
+        _ => Err(invalid("not a grading")),
+    }
+}
+
+/// Each element's references, by id, in the order `o` lists them.
+fn element_slices(refs: &[Ref], o: &Orders) -> Option<Vec<(i32, Vec<Ref>)>> {
+    let count = |l: &[(i32, usize)]| l.iter().map(|x| x.1).sum::<usize>();
+    let mut at = count(&o.keys);
+    let end = refs.len().checked_sub(count(&o.edges) + count(&o.faces))?;
+    let mut out = Vec::new();
+    for (id, n) in &o.elements {
+        out.push((*id, refs.get(at..at + n)?.to_vec()));
+        at += n;
+    }
+    (at == end).then_some(out)
+}
+
+/// The container's references with its elements' in the order `s` now
+/// lists them: the old ones' moved from the order `before` gave, `new`
+/// ones' as given.
+fn with_element_refs(refs: &[Ref], before: &Orders, s: &Container, new: &[(i32, Vec<Ref>)]) -> Result<Vec<Ref>, DxfError> {
+    if s.elements.iter().any(|e| element_refs(e).is_none()) {
+        return Err(invalid("the container keeps an element whose references are not measured"));
+    }
+    let slices = element_slices(refs, before).ok_or_else(|| invalid("the container's element references do not follow its list"))?;
+    let keys_end = before.keys.iter().map(|x| x.1).sum::<usize>();
+    let elements_end = keys_end + slices.iter().map(|x| x.1.len()).sum::<usize>();
+    let mut out = refs[..keys_end].to_vec();
+    for e in &s.elements {
+        let r = new.iter().chain(slices.iter()).find(|x| x.0 == e.id).ok_or_else(|| invalid("an element's references are missing"))?;
+        out.extend(r.1.iter().copied());
+    }
+    out.extend_from_slice(&refs[elements_end..]);
+    Ok(out)
+}
+
+/// The seven words of an element's head (see [`head`]).
+fn head_words(bits: &[bool]) -> Option<[i32; 7]> {
+    let data: Vec<u8> = bits.chunks(8).map(|c| c.iter().enumerate().fold(0, |v, (i, b)| v | u8::from(*b) << (7 - i))).collect();
+    let mut b = Bits::new(&data, 0, bits.len());
+    for _ in 0..4 {
+        b.bit_long()?;
+    }
+    b.bit_double()?;
+    let mut w = [0; 7];
+    for x in &mut w {
+        *x = b.bit_long()?;
+    }
+    Some(w)
+}
+
+/// The ring round graph face `face` with the face on its left (each side
+/// of an edge's segments has its face, the left first): its nodes' points,
+/// an arc's in even chords, as many as its length over `spacing` rounded
+/// up (measured: a quarter of radius 10 in 2 at a spacing of 10 or 15, in
+/// 4 at 4; a half of radius 15 in 5, 12 and 4), a line into the face run
+/// out and back, and each other ring of the face (a line inside it
+/// touching no edge, an island) joined to it by a line there and back to
+/// its nearest point in sight. `None` for a face whose sides do not close.
+fn face_ring(s: &Container, face: i32, spacing: f64) -> Option<FaceRing> {
+    let mut sides: Vec<(i32, i32, f64)> = Vec::new();
+    for e in &s.edges {
+        // A closed edge's last point runs to its first.
+        let wrap = (e.flags & 1 != 0).then(|| e.vertices.last().zip(e.vertices.first())).flatten();
+        for w in e.vertices.windows(2).map(|w| (&w[0], &w[1])).chain(wrap) {
+            let bulge = w.0.bulge.unwrap_or(0.0);
+            let on = [w.0.left == face, w.0.right == face];
+            for side in [on[0].then_some((w.0.node, w.1.node, bulge)), on[1].then_some((w.1.node, w.0.node, -bulge))].into_iter().flatten() {
+                if side.0 != side.1 && !sides.contains(&side) {
+                    sides.push(side);
+                }
+            }
+        }
+    }
+    let point = |id: i32| s.nodes.iter().find(|n| n.id == id).map(|n| [n.x, n.y, n.z]);
+    // The points each side runs through after its start, its end last.
+    let runs = sides
+        .iter()
+        .map(|&(u, v, bulge)| {
+            let (p, q) = (point(u)?, point(v)?);
+            if bulge == 0.0 {
+                return Some(vec![q]);
+            }
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+            let (cx, cy) = ((p[0] + q[0]) / 2.0 - dy * k, (p[1] + q[1]) / 2.0 + dx * k);
+            let (radius, start, sweep) = ((p[0] - cx).hypot(p[1] - cy), (p[1] - cy).atan2(p[0] - cx), 4.0 * bulge.atan());
+            let n = ((radius * sweep.abs() / spacing).ceil() as usize).max(1);
+            Some((1..=n).map(|i| {
+                let t = i as f64 / n as f64;
+                let a = start + sweep * t;
+                if i == n { q } else { [cx + radius * a.cos(), cy + radius * a.sin(), p[2] + (q[2] - p[2]) * t] }
+            }).collect())
+        })
+        .collect::<Option<Vec<Vec<P3>>>>()?;
+    let angle = |p: P3, q: P3| (q[1] - p[1]).atan2(q[0] - p[0]);
+    // Each side's next: the side out of its end nearest clockwise from
+    // the way back (an arc's way: its chord there); the rings are the
+    // runs round.
+    let mut next = Vec::with_capacity(sides.len());
+    for (i, &(u, v, _)) in sides.iter().enumerate() {
+        let end = point(v)?;
+        let back = angle(end, runs[i].iter().rev().nth(1).copied().or_else(|| point(u))?);
+        let mut best: Option<(f64, usize)> = None;
+        for (j, _) in sides.iter().enumerate().filter(|x| x.1 .0 == v) {
+            let mut turn = (back - angle(end, runs[j][0])).rem_euclid(std::f64::consts::TAU);
+            if turn < 1e-12 {
+                turn = std::f64::consts::TAU;
+            }
+            if best.is_none_or(|b| turn < b.0) {
+                best = Some((turn, j));
+            }
+        }
+        next.push(best?.1);
+    }
+    let mut used = vec![false; sides.len()];
+    let mut rings: Vec<Vec<P3>> = Vec::new();
+    for first in 0..sides.len() {
+        let mut ring = Vec::new();
+        let mut k = first;
+        while !used[k] {
+            used[k] = true;
+            ring.push(point(sides[k].0)?);
+            ring.extend(&runs[k][..runs[k].len() - 1]);
+            k = next[k];
+        }
+        if k != first && !ring.is_empty() {
+            return None;
+        }
+        if !ring.is_empty() {
+            rings.push(ring);
+        }
+    }
+    let outer = (0..rings.len()).max_by(|i, j| ring_area(&rings[*i]).total_cmp(&ring_area(&rings[*j])))?;
+    let mut ring = rings.swap_remove(outer);
+    if ring_area(&ring) <= 0.0 {
+        return None;
+    }
+    // The others, joined where nothing crosses the joining line.
+    let crosses = |p: P3, q: P3, all: &[Vec<P3>]| {
+        let side = |a: P3, b: P3, c: P3| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        let same = |a: P3, b: P3| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+        all.iter().any(|r| (0..r.len()).any(|i| {
+            let (a, b) = (r[i], r[(i + 1) % r.len()]);
+            !(same(a, p) || same(a, q) || same(b, p) || same(b, q)) && side(p, q, a) * side(p, q, b) < 0.0 && side(a, b, p) * side(a, b, q) < 0.0
+        }))
+    };
+    while !rings.is_empty() {
+        let all: Vec<Vec<P3>> = std::iter::once(ring.clone()).chain(rings.iter().cloned()).collect();
+        let mut best: Option<(f64, usize, usize, usize)> = None;
+        for (r, inner) in rings.iter().enumerate() {
+            for (j, q) in inner.iter().enumerate() {
+                for (i, p) in ring.iter().enumerate() {
+                    let d = dist(*p, *q);
+                    if best.is_none_or(|b| d < b.0) && !crosses(*p, *q, &all) {
+                        best = Some((d, r, i, j));
+                    }
+                }
+            }
+        }
+        let (_, r, i, j) = best?;
+        let inner = rings.swap_remove(r);
+        let mut joined: Vec<P3> = ring[..=i].to_vec();
+        joined.extend(inner[j..].iter().chain(&inner[..=j]).copied());
+        joined.extend(ring[i..].iter().copied());
+        ring = joined;
+    }
+    let mut segments = Vec::new();
+    for (side, run) in sides.iter().zip(&runs) {
+        let mut from = point(side.0)?;
+        for &to in run {
+            segments.push([from, to]);
+            from = to;
+        }
+    }
+    Some((ring, segments))
+}
+
+/// Triangles flipped about their shared sides until none has the far
+/// corner of its neighbour inside its circle (the plan's Delaunay cut),
+/// the face's own `segments` kept.
+// ponytail: a corner on a circle (a tie) keeps the cut ear clipping gave;
+// the application's choice there follows its insertion order.
+fn delaunay_flips(tris: &mut [[P3; 3]], segments: &[[P3; 2]]) {
+    let same = |a: P3, b: P3| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    let fixed = |a: P3, b: P3| segments.iter().any(|s| same(s[0], a) && same(s[1], b) || same(s[0], b) && same(s[1], a));
+    let cross = |a: P3, b: P3, c: P3| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let in_circle = |a: P3, b: P3, c: P3, d: P3| {
+        let m = |p: P3| [p[0] - d[0], p[1] - d[1], (p[0] - d[0]).powi(2) + (p[1] - d[1]).powi(2)];
+        let (a, b, c) = (m(a), m(b), m(c));
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+    };
+    for _ in 0..10 * tris.len() * tris.len() {
+        let mut flip = None;
+        'find: for i in 0..tris.len() {
+            for k in 0..3 {
+                let (a, b, c) = (tris[i][k], tris[i][(k + 1) % 3], tris[i][(k + 2) % 3]);
+                if fixed(a, b) {
+                    continue;
+                }
+                for j in (0..tris.len()).filter(|j| *j != i) {
+                    let Some(m) = (0..3).find(|m| same(tris[j][*m], b) && same(tris[j][(m + 1) % 3], a)) else { continue };
+                    let d = tris[j][(m + 2) % 3];
+                    let scale = [a, b, c].iter().map(|p| dist(*p, d)).fold(1.0, f64::max).powi(4);
+                    if in_circle(a, b, c, d) > 1e-9 * scale && cross(c, a, d) > 1e-9 && cross(d, b, c) > 1e-9 {
+                        flip = Some((i, j, [c, a, d], [d, b, c]));
+                        break 'find;
+                    }
+                }
+            }
+        }
+        let Some((i, j, x, y)) = flip else { return };
+        tris[i] = x;
+        tris[j] = y;
+    }
+}
+
+/// The signed area of a ring in plan (positive counter-clockwise).
+fn ring_area(ring: &[P3]) -> f64 {
+    let n = ring.len();
+    (0..n).map(|i| ring[i][0] * ring[(i + 1) % n][1] - ring[(i + 1) % n][0] * ring[i][1]).sum::<f64>() / 2.0
+}
+
+/// Whether point `p` is inside the ring (a line run out and back counts
+/// twice and cancels).
+fn in_ring(ring: &[P3], p: [f64; 2]) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// A counter-clockwise ring cut in triangles (ears clipped in turn: a
+/// corner that turns left with no other point of the ring in it or on
+/// it), each counter-clockwise; `None` when no corner clips.
+// ponytail: O(n³); faces keep tens of nodes.
+fn ear_clip(ring: &[P3]) -> Option<Vec<[P3; 3]>> {
+    let cross = |a: P3, b: P3, c: P3| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let same = |a: P3, b: P3| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    let mut v = ring.to_vec();
+    let mut out = Vec::new();
+    while v.len() > 3 {
+        let n = v.len();
+        let ear = (0..n).find(|&i| {
+            let (a, b, c) = (v[(i + n - 1) % n], v[i], v[(i + 1) % n]);
+            cross(a, b, c) > 1e-9 && v.iter().all(|&p| same(p, a) || same(p, b) || same(p, c) || cross(a, b, p) < 0.0 || cross(b, c, p) < 0.0 || cross(c, a, p) < 0.0)
+        })?;
+        out.push([v[(ear + n - 1) % n], v[ear], v[(ear + 1) % n]]);
+        v.remove(ear);
+    }
+    if cross(v[0], v[1], v[2]) > 1e-9 {
+        out.push([v[0], v[1], v[2]]);
+    }
+    // A sliver leaves nothing to fill.
+    (!out.is_empty()).then_some(out)
+}
+
+/// An infill's solid: one lump and shell whose faces are the triangles,
+/// each plane and counter-clockwise, sharing their edges (two coedges, one
+/// each way, partners) and corners (as the application writes the face).
+fn infill_solid(triangles: &[[P3; 3]], g: &GradeInfill) -> Vec<u8> {
+    let mut s = Solid(vec![AsmClass::AsmHeader { version: "231.0.0.65535".into() }, AsmClass::Body { head: -1, first_lump: 2, tail: [-1, -1] }]);
+    let (lump, shell) = (s.reserve(), s.reserve());
+    let faces: Vec<i32> = triangles.iter().map(|_| s.reserve()).collect();
+    s.set(lump, AsmClass::Lump { head: -1, next_lump: -1, shell, body: 1 });
+    s.set(shell, AsmClass::Shell { head: [-1, -1, -1], first_face: faces[0], mid: -1, lump });
+    let mut vertices: Vec<(P3, i32)> = Vec::new();
+    // Each edge by its corners' vertices: the edge and its first coedge.
+    let mut edges: Vec<((i32, i32), i32, i32)> = Vec::new();
+    let cross = |p: P3, q: P3| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    for (i, t) in triangles.iter().enumerate() {
+        let normal = unit(cross(sub(t[1], t[0]), sub(t[2], t[1])));
+        let origin = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+        let surface = s.add(AsmClass::PlaneSurface { head: -1, origin, normal, u_direction: unit([normal[2], 0.0, -normal[0]]), unknown: [false; 5] });
+        let lp = s.reserve();
+        s.set(faces[i], AsmClass::Face { prev: -1, next: faces.get(i + 1).copied().unwrap_or(-1), first_loop: lp, shell, mid: -1, surface, sense: false, side: false, third_sense: None });
+        let corner: Vec<i32> = t.iter().map(|p| match vertices.iter().find(|v| v.0 == *p) {
+            Some(v) => v.1,
+            None => {
+                let v = s.reserve();
+                vertices.push((*p, v));
+                v
+            }
+        }).collect();
+        let mut ring_edges = [0; 3];
+        let mut senses = [false; 3];
+        let mut fresh = [false; 3];
+        for k in 0..3 {
+            let (a, b) = (corner[k], corner[(k + 1) % 3]);
+            match edges.iter().find(|e| e.0 == (b, a)) {
+                Some(e) => (ring_edges[k], senses[k]) = (e.1, true),
+                None => (ring_edges[k], fresh[k]) = (s.reserve(), true),
+            }
+        }
+        let co = s.ring((lp, faces[i]), &ring_edges, &senses);
+        for k in 0..3 {
+            let (a, b) = (corner[k], corner[(k + 1) % 3]);
+            if fresh[k] {
+                let (p, q) = (t[k], t[(k + 1) % 3]);
+                let length = dist(p, q);
+                s.edge(ring_edges[k], a, 0.0, b, length, co[k], AsmClass::StraightCurve { head: -1, origin: p, direction: unit(sub(q, p)), parameter_range: Some((0.0, length)) });
+                edges.push(((a, b), ring_edges[k], co[k]));
+                for (v, end, at) in [(a, false, p), (b, true, q)] {
+                    if matches!(s.0[v as usize], AsmClass::Point { .. }) {
+                        s.vertex(v, ring_edges[k], end, at);
+                    }
+                }
+            } else if let Some(&(_, _, other)) = edges.iter().find(|e| e.0 == (b, a)) {
+                for (x, y) in [(co[k], other), (other, co[k])] {
+                    if let AsmClass::Coedge { partner, .. } = &mut s.0[x as usize] {
+                        *partner = y;
+                    }
+                }
+            }
+        }
+    }
+    let m = AsmModel {
+        header: AsmHeader {
+            product_id: g.product.clone(),
+            product_version: "ASM 231.0.0.65535 NT".into(),
+            timestamp: c_locale_time(g.now + f64::from(g.utc_offset)),
+            tolerances: [1.0, 1e-06, 1e-10],
+            ..AsmHeader::default()
+        },
+        entities: s.ordered().into_iter().map(|class| AsmEntity { attribute: -1, class }).collect(),
+    };
+    AsmSabWriter::write(&m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3437,5 +4175,124 @@ mod tests {
             c.write(&n, &g);
             assert_eq!(graph_refs(&c.elements[0].bits), Some(expected));
         }
+    }
+
+    /// An infill's triangles cover the face, a loose line's ends among
+    /// their corners, and its solid closes round them: each inner edge has
+    /// two coedges that name each other, each outer one a lone coedge.
+    #[test]
+    fn an_infill_covers_its_face_and_shares_its_inner_edges() {
+        let p = |x: f64, y: f64| [x, y, 10.0 + x / 10.0];
+        // A square with a line into it from its lower left corner.
+        let ring = vec![p(0.0, 0.0), p(4.0, 4.0), p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)];
+        assert!((ring_area(&ring) - 100.0).abs() < 1e-9);
+        assert!(in_ring(&ring, [9.0, 5.0]) && !in_ring(&ring, [11.0, 5.0]));
+        let line = [p(0.0, 0.0), p(4.0, 4.0)];
+        let mut triangles = ear_clip(&ring).expect("it cuts");
+        delaunay_flips(&mut triangles, &[line]);
+        let area: f64 = triangles.iter().map(|t| ring_area(t)).sum();
+        assert!((area - 100.0).abs() < 1e-9, "{area}");
+        assert!(triangles.iter().all(|t| ring_area(t) > 0.0));
+        let sides: Vec<[P3; 2]> = triangles.iter().flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]).collect();
+        assert!(sides.contains(&line), "the line stays a side");
+        let shared = sides.iter().filter(|s| sides.contains(&[s[1], s[0]])).count();
+        assert_eq!((triangles.len(), sides.len() - shared), (4, 4));
+
+        let g = GradeInfill { group: Handle::NULL, style: Handle::NULL, pick: [9.0, 5.0], now: 1.7e9, utc_offset: 0, product: "acadrust".into() };
+        let solid = crate::entities::acis::asm_sab::AsmSabReader::read(&infill_solid(&triangles, &g)).expect("it reads back");
+        let count = |f: fn(&AsmClass) -> bool| solid.entities.iter().filter(|e| f(&e.class)).count();
+        assert_eq!(count(|c| matches!(c, AsmClass::Face { .. })), 4);
+        assert_eq!(count(|c| matches!(c, AsmClass::Coedge { .. })), 12);
+        assert_eq!(count(|c| matches!(c, AsmClass::Coedge { partner, .. } if *partner >= 0)), shared);
+        // Nothing to fill in a sliver.
+        assert!(ear_clip(&[p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0)]).is_none());
+    }
+
+    /// A grading taken back when a drawing is opened and written again on
+    /// save: as it was onto the same site, and with its new edges once a
+    /// feature line drawn in between took its old ones.
+    #[test]
+    fn a_grading_written_again_names_its_own_edges() {
+        use super::super::site::{add_feature_line, add_site};
+        use crate::types::Vector3;
+        let mut doc = CadDocument::new();
+        // The group's record is edited in place in the form the stages show:
+        // its class numbered below 0x2F0, its handles of two bytes.
+        doc.classes = Default::default();
+        while doc.allocate_handle().value() < 0x1000 {}
+        let site = add_site(&mut doc, "Site", "").unwrap();
+        let line = |doc: &mut CadDocument, name: &str, y: f64| add_feature_line(doc, site, name, &[Vector3::new(0.0, y, 10.0), Vector3::new(100.0, y, 10.0)], None).unwrap();
+        line(&mut doc, "First", -500.0);
+        let footprint = line(&mut doc, "Footprint", 0.0);
+        let [tree, group, style, criteria] = [0; 4].map(|_| doc.allocate_handle());
+        // The empty group as the application saves it.
+        put_object(&mut doc, "AECC_GRADING_GROUP", group, tree, Vec::new(), |w| {
+            for v in [0x8000_0007_u32 as i32, 0, 0, 0x40] {
+                w.write_bit_long(v);
+            }
+            bits(w, &"0".repeat(52));
+            bits(w, "10001000000001101011011101011011110111111001111101001110011101010101000111111");
+        }, Body { refs: vec![soft_pointer(site.value())], strings: vec!["Group".into(), String::new()] }).unwrap();
+        // No writer makes these two from nothing: their classes are the
+        // drawing's.
+        doc.classes.add_or_update(crate::classes::DxfClass::new("AECC_GRADING_STYLE", "AeccDbGradingStyle"));
+        doc.classes.add_or_update(crate::classes::DxfClass::new("AECC_GRADING_CRITERIA", "AeccDbGradingCriteria"));
+        put_object(&mut doc, "AECC_GRADING_STYLE", style, tree, Vec::new(), |w| w.write_bit_long(0), Body { refs: Vec::new(), strings: vec!["Style".into()] }).unwrap();
+        let target = GradeTarget::Distance { distance: 20.0, slope: 0.5 };
+        let mut keys = vec![(0x0D03_3001, KeyValue::Long(target.code()))];
+        keys.extend(target.copy_keys().iter().map(|&id| match id {
+            0x3004 | 0x3121 | 0x3122 => (0x0203_0000 | u32::from(id), KeyValue::Double(1.0)),
+            0x101E | 0x101F => (0x1303_0000 | u32::from(id), KeyValue::Raw(0)),
+            _ => (0x0D03_0000 | u32::from(id), KeyValue::Long(0)),
+        }));
+        let body = CriteriaBody { head: 1, first: Vec::new(), second: Vec::new(), tail_bit: true, tail: Vec::new(), keys };
+        put_object(&mut doc, "AECC_GRADING_CRITERIA", criteria, tree, Vec::new(), |w| body.write(w), Body { refs: vec![soft_pointer(0)], strings: vec!["Criteria".into(), String::new()] }).unwrap();
+        let g = GradeToDistance {
+            feature_line: footprint,
+            group,
+            criteria,
+            style,
+            fill_style: Handle::NULL,
+            left: true,
+            target,
+            daylight: vec![[0.0, 20.0, 20.0], [100.0, 20.0, 20.0]],
+            layer: "0".into(),
+            user: String::new(),
+            now: 1.7e9,
+            utc_offset: 0,
+            product: "acadrust".into(),
+            anchor: [50.0, 10.0, 15.0],
+            second_anchor: None,
+            range: None,
+        };
+        let grading = add_grading_to_distance(&mut doc, &g).unwrap();
+        let written = doc.clone();
+        let kept = remove_grading_to_distance_keeping(&mut doc, grading, &g).unwrap();
+        let civil = |doc: &CadDocument, h: Handle| match doc.get_entity(h) {
+            Some(EntityType::Extended(x)) => match &x.data {
+                ExtendedEntityData::Civil(a) => Some(a.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let edge = |doc: &CadDocument, h: Handle| -> Option<i32> { civil(doc, h)?.feature_line_edge() };
+
+        let mut same = doc.clone();
+        assert_eq!(add_grading_to_distance_as(&mut same, &GradeToDistance { now: 1.8e9, ..g.clone() }, Some(&kept)).unwrap(), grading);
+        for h in kept.lines.iter().chain([&grading]) {
+            assert_eq!(same.get_entity(*h), written.get_entity(*h));
+        }
+        let container = Handle::new(civil(&written, footprint).and_then(|a| a.feature_line_container()).unwrap());
+        for h in [container, criteria, kept.copy] {
+            assert_eq!(same.objects.get(&h), written.objects.get(&h));
+        }
+
+        let drawn = line(&mut doc, "Drawn since", 900.0);
+        assert_eq!(edge(&doc, drawn), edge(&written, kept.lines[0]), "the new line takes the edge id that came free");
+        assert_eq!(add_grading_to_distance_as(&mut doc, &g, Some(&kept)).unwrap(), grading);
+        let site_grading = super::super::site::site_gradings(&doc, container).into_iter().find(|x| x.grading == grading).unwrap();
+        let edges: Vec<_> = kept.lines.iter().map(|h| edge(&doc, *h).unwrap()).collect();
+        assert_eq!(edges, [site_grading.daylight_edge, site_grading.start_edge, site_grading.end_edge]);
+        assert!(!edges.contains(&edge(&doc, drawn).unwrap()));
     }
 }

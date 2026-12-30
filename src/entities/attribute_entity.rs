@@ -136,14 +136,18 @@ impl AttributeEntity {
         if let (Some(mtext), Some(value)) = (embedded_mtext.as_mut(), value.as_ref()) {
             mtext.value = value.clone();
         }
+        let mut common = EntityCommon {
+            layer: attdef.common.layer.clone(),
+            color: attdef.common.color,
+            ..Default::default()
+        };
+        if attdef.common.has_extras() {
+            common.color_name = attdef.common.color_name.clone();
+            common.color_book_handle = attdef.common.color_book_handle;
+            common.release_empty_extras();
+        }
         Self {
-            common: EntityCommon {
-                layer: attdef.common.layer.clone(),
-                color: attdef.common.color,
-                color_name: attdef.common.color_name.clone(),
-                color_book_handle: attdef.common.color_book_handle,
-                ..Default::default()
-            },
+            common,
             tag: attdef.tag.clone(),
             value: value.unwrap_or_else(|| attdef.default_value.clone()),
             insertion_point: attdef.insertion_point,
@@ -579,9 +583,11 @@ mod tests {
 
     #[test]
     fn test_attrib_translate() {
-        let mut attrib = AttributeEntity::default();
-        attrib.insertion_point = Vector3::new(10.0, 20.0, 0.0);
-        attrib.alignment_point = Vector3::new(10.0, 20.0, 0.0);
+        let mut attrib = AttributeEntity {
+            insertion_point: Vector3::new(10.0, 20.0, 0.0),
+            alignment_point: Vector3::new(10.0, 20.0, 0.0),
+            ..AttributeEntity::default()
+        };
 
         attrib.translate(Vector3::new(5.0, 5.0, 0.0));
 

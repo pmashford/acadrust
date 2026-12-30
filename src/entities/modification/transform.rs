@@ -10,12 +10,12 @@ use std::fmt::Write as _;
 /// Compose `transform` into an ACIS body's placement (the SAT `transform`
 /// record) so the solid's actual geometry moves/rotates/scales, instead of
 /// only nudging a reference point. ACIS keeps geometry in body-local space
-/// and a `transform` record places it into the world as `world = scale·(p·M)
-/// + T`; we fold the incoming world transform into that placement and bake
-/// the result into a single 3×3 (scale = 1), which the tessellator applies
-/// verbatim. Binary SAB is decoded, composed, and rewritten as text SAT
-/// (the SAB writer is not lossless for this edit). A parse failure leaves
-/// the data unchanged.
+/// and a `transform` record places it into the world as
+/// `world = scale·(p·M) + T`; we fold the incoming world transform into
+/// that placement and bake the result into a single 3×3 (scale = 1), which
+/// the tessellator applies verbatim. Binary SAB is decoded, composed, and
+/// rewritten as text SAT (the SAB writer is not lossless for this edit). A
+/// parse failure leaves the data unchanged.
 pub(crate) fn compose_acis_placement(acis: &mut AcisData, transform: &Transform) {
     let Some(mut doc) = acis.parse() else {
         return;
@@ -353,23 +353,10 @@ pub(crate) fn transform_text(e: &mut Text, transform: &Transform) {
 
 // ── MText ────────────────────────────────────────────────────────────────────
 
-pub(crate) fn mtext_x_direction(e: &MText) -> Vector3 {
-    e.dwg_x_direction
-        .filter(|direction| {
-            let angle = direction.y.atan2(direction.x);
-            let delta = (angle - e.rotation + std::f64::consts::PI)
-                .rem_euclid(std::f64::consts::TAU)
-                - std::f64::consts::PI;
-            // A vertical direction has no defined angle in the XY plane.
-            direction.x.hypot(direction.y) <= 1e-12 || delta.abs() < 1e-12
-        })
-        .unwrap_or_else(|| Vector3::new(e.rotation.cos(), e.rotation.sin(), 0.0))
-}
-
 pub(crate) fn transform_mtext(e: &mut MText, transform: &Transform) {
     e.common.raw_record = None;
     let old_normal = e.normal;
-    let old_direction = mtext_x_direction(e);
+    let old_direction = e.x_direction();
     e.insertion_point = transform.apply(e.insertion_point);
     let unit_x = Vector3::new(1.0, 0.0, 0.0);
     let transformed_unit = transform.apply_rotation(unit_x);
@@ -388,12 +375,7 @@ pub(crate) fn transform_mtext(e: &mut MText, transform: &Transform) {
         direction = direction.normalize();
     }
     e.normal = new_normal;
-    e.dwg_x_direction = Some(direction);
-    if direction.x.abs() > 1e-12 || direction.y.abs() > 1e-12 {
-        e.rotation = direction.y.atan2(direction.x);
-    } else {
-        e.rotation = 0.0;
-    }
+    e.set_x_direction(direction);
 }
 
 /// Multiplies every absolute `\H<h>;` height code in MTEXT `contents` by

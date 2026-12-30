@@ -113,7 +113,7 @@ fn subdivided(points: Vec<Vector3>, parts: f64) -> Vec<Vector3> {
         high = [high[0].max(p.x), high[1].max(p.y)];
     }
     let limit = ((high[0] - low[0]).hypot(high[1] - low[1]) / parts).max(1e-9);
-    let mut todo: Vec<[Vector3; 3]> = points.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+    let mut todo: Vec<[Vector3; 3]> = points.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     let mut out = Vec::new();
     while let Some(t) = todo.pop() {
         let sides = [(0, 1, 2), (1, 2, 0), (2, 0, 1)];

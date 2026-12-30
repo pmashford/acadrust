@@ -333,10 +333,10 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     EntityType::Line(value) => EmbeddedEntity::Line(value.clone()),
                     EntityType::Arc(value) => EmbeddedEntity::Arc(value.clone()),
                     EntityType::Circle(value) => EmbeddedEntity::Circle(value.clone()),
-                    EntityType::Ellipse(value) => EmbeddedEntity::Ellipse(value.clone()),
-                    EntityType::Spline(value) => EmbeddedEntity::Spline(value.clone()),
+                    EntityType::Ellipse(value) => EmbeddedEntity::Ellipse(value.as_ref().clone()),
+                    EntityType::Spline(value) => EmbeddedEntity::Spline(value.as_ref().clone()),
                     EntityType::LwPolyline(value) => EmbeddedEntity::LwPolyline(value.clone()),
-                    EntityType::Region(value) => EmbeddedEntity::Region(value.clone()),
+                    EntityType::Region(value) => EmbeddedEntity::Region(value.as_ref().clone()),
                     EntityType::Ray(value) => EmbeddedEntity::Ray(value.clone()),
                     EntityType::XLine(value) => EmbeddedEntity::XLine(value.clone()),
                     _ => continue,
@@ -4985,10 +4985,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         self.write_mtext_value(&mtext.value)?;
 
         self.writer.write_string(7, &mtext.style)?;
-        let x_direction = mtext
-            .dwg_x_direction
-            .unwrap_or_else(|| Vector3::new(mtext.rotation.cos(), mtext.rotation.sin(), 0.0));
-        self.writer.write_point3d(11, x_direction)?;
+        self.writer.write_point3d(11, mtext.x_direction())?;
         // Laid-out text extents (output-only). Skipped when never computed so
         // files authored without layout info round-trip unchanged.
         if mtext.extents_width > 0.0 {
@@ -5028,10 +5025,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             let manual_heights = columns.column_type == 2 && !columns.auto_height;
             self.writer.write_string(101, "Embedded Object")?;
             self.writer.write_i16(70, mtext.attachment_point as i16)?;
-            self.writer.write_point3d(
-                10,
-                Vector3::new(mtext.rotation.cos(), mtext.rotation.sin(), 0.0),
-            )?;
+            // The direction again: the reference application obeys this one.
+            self.writer.write_point3d(10, mtext.x_direction())?;
             self.writer.write_point3d(11, mtext.insertion_point)?;
             self.writer.write_double(40, mtext.rectangle_width)?;
             self.writer
@@ -6321,11 +6316,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         if mtext.normal != Vector3::new(0.0, 0.0, 1.0) {
             self.writer.write_point3d(210, mtext.normal)?;
         }
-        if mtext.rotation != 0.0 {
-            let x_direction = mtext
-                .dwg_x_direction
-                .filter(|direction| direction.y.atan2(direction.x) == mtext.rotation)
-                .unwrap_or_else(|| Vector3::new(mtext.rotation.cos(), mtext.rotation.sin(), 0.0));
+        let x_direction = mtext.x_direction();
+        if x_direction != Vector3::UNIT_X {
             self.writer.write_point3d(11, x_direction)?;
         }
         if mtext.extents_width > 0.0 {
@@ -7172,6 +7164,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
     fn write_proxy_body_dxf(
         &mut self,
         proxy_id: i32,
@@ -8382,14 +8375,13 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
         for (handle, obj) in objects {
             if let ObjectType::Dictionary(dict) = obj {
-                if dict.owner.is_null() {
-                    if dict.entries.len() > best_count
-                        || (dict.entries.len() == best_count && handle.value() > best.value())
+                if dict.owner.is_null()
+                    && (dict.entries.len() > best_count
+                        || (dict.entries.len() == best_count && handle.value() > best.value()))
                     {
                         best = *handle;
                         best_count = dict.entries.len();
                     }
-                }
             }
         }
         best
@@ -9871,7 +9863,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                 self.writer.write_bool(code.unwrap_or(290), *value)?;
             }
             VisualStylePropertyValue::Color(value) => {
-                self.writer.write_color(code.unwrap_or(62), value.clone())?;
+                self.writer.write_color(code.unwrap_or(62), *value)?;
                 if let Some(true_color) = value.to_true_color_value() {
                     self.writer.write_i32(420, true_color)?;
                 }
@@ -10001,7 +9993,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
                     self.writer.write_double(469, *item)?;
                 }
                 Some(MaterialProceduralValue::Color(item)) => {
-                    self.writer.write_color(62, item.clone())?;
+                    self.writer.write_color(62, *item)?;
                     if let Some(true_color) = item.to_true_color_value() {
                         self.writer.write_i32(420, true_color)?;
                     }
@@ -10023,6 +10015,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one group code per field of the map it writes; the codes differ for each map")]
     fn write_material_dxf_map(
         &mut self,
         value: &MaterialMap,
@@ -10414,9 +10407,9 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
     /// ACAD does: one matrix row per group of four, translation last
     /// (the bottom row is implied). See `matrix_from_dxf_4x3` in the reader.
     fn write_matrix_4x3(&mut self, m: &crate::types::Matrix4) -> Result<()> {
-        for row in 0..3 {
-            for col in 0..4 {
-                self.writer.write_double(40, m.m[row][col])?;
+        for row in &m.m[..3] {
+            for &value in row {
+                self.writer.write_double(40, value)?;
             }
         }
         Ok(())

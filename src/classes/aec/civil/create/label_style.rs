@@ -296,11 +296,10 @@ pub(super) fn copy_label_style(doc: &mut CadDocument, source: Handle, name: &str
         plan.push((source, Some(e), Some(next_id)));
         next_id += 1;
     }
-    let mut next_block = comps.iter().filter(|c| object(doc, Handle::new(**c)).is_some_and(|o| o.dxf_name == "AECC_LABEL_BLOCK_STYLE")).filter_map(|c| head_id(doc, Handle::new(*c))).filter(|k| !text_id(*k)).max().map_or(FIRST_BLOCK_ID, |k| k.max(FIRST_BLOCK_ID - 1) + 1);
-    for b in style.blocks.iter().filter(|b| b.id == 0) {
+    let first_block = comps.iter().filter(|c| object(doc, Handle::new(**c)).is_some_and(|o| o.dxf_name == "AECC_LABEL_BLOCK_STYLE")).filter_map(|c| head_id(doc, Handle::new(*c))).filter(|k| !text_id(*k)).max().map_or(FIRST_BLOCK_ID, |k| k.max(FIRST_BLOCK_ID - 1) + 1);
+    for (b, next_block) in style.blocks.iter().filter(|b| b.id == 0).zip(first_block..) {
         let source = skeleton.ok_or_else(|| invalid("a label style without text components takes no new block"))?;
         plan.push((source, Some(Edit::Block(b.clone())), Some(next_block)));
-        next_block += 1;
     }
 
     let handle = doc.allocate_handle();
@@ -1279,10 +1278,14 @@ pub fn add_new_label_style(doc: &mut CadDocument, kind: NewLabelKind, name: &str
     Ok(handle)
 }
 
+/// A label style's components by kind: text components, direction
+/// arrows, line components and text iterators.
+type StyleComponents = (Vec<LabelTextComponent>, Vec<LabelArrowComponent>, Vec<LabelLineComponent>, Vec<LabelIteratorComponent>);
+
 /// The kind's default components from its template (the style's text
 /// components, its direction arrows, line components and text
 /// iterators), as `add_new_label_style` offers them to `edit`.
-fn template_components(t: &NewTemplate, unitless: bool, for_default: bool, base: &dyn Fn(u64) -> Vec<u64>) -> Result<(Vec<LabelTextComponent>, Vec<LabelArrowComponent>, Vec<LabelLineComponent>, Vec<LabelIteratorComponent>), DxfError> {
+fn template_components(t: &NewTemplate, unitless: bool, for_default: bool, base: &dyn Fn(u64) -> Vec<u64>) -> Result<StyleComponents, DxfError> {
     let mut defaults = Vec::new();
     let mut arrows = Vec::new();
     let mut lines = Vec::new();
@@ -1319,6 +1322,7 @@ fn template_components(t: &NewTemplate, unitless: bool, for_default: bool, base:
 /// its component records (the template's, the text ones carrying
 /// `style.components`' values), as [`add_new_label_style`] does; the
 /// collection's listing is the caller's [`add_node_child`].
+#[expect(clippy::too_many_arguments, reason = "the shared body of the two label-style writers, which pass the template, the record's fields and their flags through")]
 fn write_style_records(doc: &mut CadDocument, t: &NewTemplate, collection: Handle, id: i32, strings: Vec<String>, style: &LabelStyle, defaults: &[LabelTextComponent], unitless: bool, for_default: bool, by_block: u64) -> Result<Handle, DxfError> {
     let base = |style: u64| -> Vec<u64> {
         let mut v = vec![0; crate::classes::aec::civil::label_style::BASE_REFS];
@@ -1584,7 +1588,8 @@ mod tests {
         // handle section's byte encoding is this crate's own form, as in
         // every civil writer here — the application's acceptance of the
         // form is recorded by the app-side legs of the label CRUD lanes).
-        let record = |doc: &CadDocument, h: Handle| -> Option<(Vec<bool>, Vec<(u64, u8)>, Vec<String>, Option<Vec<u8>>)> {
+        type CarriedRecord = (Vec<bool>, Vec<(u64, u8)>, Vec<String>, Option<Vec<u8>>);
+        let record = |doc: &CadDocument, h: Handle| -> Option<CarriedRecord> {
             let o = object(doc, h)?;
             let (data, fs, fe) = fields_of(o)?;
             let bits: Vec<bool> = (fs..fe).map(|p| data[p / 8] >> (7 - p % 8) & 1 == 1).collect();
@@ -1668,7 +1673,7 @@ mod tests {
         let used = add_new_label_style(&mut doc, NewLabelKind::Point, "ZZU Used Point Label Style", |_| {}).unwrap();
         let spare = add_new_label_style(&mut doc, NewLabelKind::Point, "ZZU Spare Point Label Style", |_| {}).unwrap();
         crate::classes::aec::civil::set_cogo_point_label_style(&mut doc, point, used).unwrap();
-        assert!(matches!(remove_label_style(&mut doc, used), Err(_)));
+        assert!(remove_label_style(&mut doc, used).is_err());
         assert!(label_style(&doc, used).is_some(), "the refused style stays");
         assert!(matches!(remove_label_style(&mut doc, spare), Ok(())));
         assert!(label_style(&doc, spare).is_none(), "the unused style goes");
@@ -1727,7 +1732,9 @@ mod tests {
         // Sorted: the stored order is the listing keys' hash buckets, and
         // the application re-keys them on save (the doc comment's gap).
         // The kind's name stands in for the reference (Debug output).
-        let flat = |v: Vec<(&NewLabelKind, Vec<(String, u64, usize)>)>| -> Vec<(String, Vec<(String, u64, usize)>)> {
+        /// The listed styles: name, handle and component count.
+        type Listed = Vec<(String, u64, usize)>;
+        let flat = |v: Vec<(&NewLabelKind, Listed)>| -> Vec<(String, Listed)> {
             v.into_iter().map(|(k, mut l)| (format!("{k:?}"), { l.sort(); l })).collect()
         };
         let emit = flat(lists(&open("LC3_E0.dwg")));
@@ -1742,7 +1749,7 @@ mod tests {
         let mut doc = CadDocument::new();
         ensure_civil(&mut doc).unwrap();
         crate::classes::aec::civil::add_cogo_point(&mut doc, Some(1), Vector3::new(1.0, 2.0, 3.0), None, None, None).unwrap();
-        assert!(matches!(add_new_label_style(&mut doc, NewLabelKind::ParcelLine, " ", |_| {}), Err(_)));
+        add_new_label_style(&mut doc, NewLabelKind::ParcelLine, " ", |_| {}).unwrap_err();
     }
 
     /// The kinds of [`add_new_label_style`] in the captured E2 order:

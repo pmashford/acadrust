@@ -213,6 +213,12 @@ pub struct DwgObjectWriter<'a> {
     pub(super) live_handles: std::sync::Arc<HashSet<u64>>,
 }
 
+/// Each written object's handle and the byte offset of its record.
+type HandleOffsets = Vec<(u64, u32)>;
+
+/// The SAB data of the ACIS entities written: (entity handle, SAB bytes).
+type SabEntries = Vec<(Handle, Vec<u8>)>;
+
 struct ParallelEntityBatch {
     output: Vec<u8>,
     handle_map: Vec<(u64, u32)>,
@@ -238,12 +244,20 @@ impl<'a> DwgObjectWriter<'a> {
         // document.header.handle_seed may be stale (e.g. DWG roundtrip
         // without resolve_references), so scan all handles and use whichever
         // value is higher.
-        let mut max_h = document.header.handle_seed;
+        let mut max_h = document.header.handle_seed.max(document.next_handle());
         for entity in document.entities() {
-            if let EntityType::PolygonMesh(mesh) = entity {
-                for child in mesh.child_handles() {
-                    max_h = max_h.max(child.value().saturating_add(1));
+            match entity {
+                EntityType::PolygonMesh(mesh) => {
+                    for child in mesh.child_handles() {
+                        max_h = max_h.max(child.value().saturating_add(1));
+                    }
                 }
+                EntityType::PolyfaceMesh(mesh) => {
+                    if let Some(end) = mesh.seqend_handle {
+                        max_h = max_h.max(end.value().saturating_add(1));
+                    }
+                }
+                _ => {}
             }
             let h = entity.common().handle.value() + 1;
             if h > max_h {
@@ -443,6 +457,9 @@ impl<'a> DwgObjectWriter<'a> {
             if let EntityType::PolygonMesh(mesh) = e {
                 s.extend(mesh.child_handles().map(|h| h.value()));
             }
+            if let EntityType::PolyfaceMesh(mesh) = e {
+                s.extend(mesh.seqend_handle.filter(|h| !h.is_null()).map(|h| h.value()));
+            }
             if let EntityType::Polyline2D(p) = e {
                 s.extend(p.vertices.iter().map(|v| v.handle.value()));
                 if let Some(h) = p.seqend_handle { s.insert(h.value()); }
@@ -538,9 +555,9 @@ impl<'a> DwgObjectWriter<'a> {
         self,
     ) -> (
         Vec<u8>,
-        Vec<(u64, u32)>,
+        HandleOffsets,
         Option<BoundingBox3D>,
-        Vec<(Handle, Vec<u8>)>,
+        SabEntries,
     ) {
         let (output, handles, extents, sab_entries, _, _) = self.write_with_class_metadata();
         (output, handles, extents, sab_entries)
@@ -556,9 +573,9 @@ impl<'a> DwgObjectWriter<'a> {
         mut self,
     ) -> (
         Vec<u8>,
-        Vec<(u64, u32)>,
+        HandleOffsets,
         Option<BoundingBox3D>,
-        Vec<(Handle, Vec<u8>)>,
+        SabEntries,
         HashMap<i16, i32>,
         bool,
     ) {
@@ -702,15 +719,14 @@ impl<'a> DwgObjectWriter<'a> {
         #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
         for (handle, obj) in &self.document.objects {
             if let ObjectType::Dictionary(dict) = obj {
-                if dict.owner.is_null() {
-                    if dict.entries.len() > best_entry_count
+                if dict.owner.is_null()
+                    && (dict.entries.len() > best_entry_count
                         || (dict.entries.len() == best_entry_count
-                            && handle.value() > best_handle.value())
+                            && handle.value() > best_handle.value()))
                     {
                         best_handle = *handle;
                         best_entry_count = dict.entries.len();
                     }
-                }
             }
         }
 
@@ -951,7 +967,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_layer_entries(&mut self) {
-        let entries: Vec<_> = self.document.layers.iter().map(|l| l.clone()).collect();
+        let entries: Vec<_> = self.document.layers.iter().cloned().collect();
         for layer in &entries {
             self.write_layer(layer);
         }
@@ -1119,8 +1135,7 @@ impl<'a> DwgObjectWriter<'a> {
         let entries: Vec<_> = self
             .document
             .text_styles
-            .iter()
-            .map(|s| s.clone())
+            .iter().cloned()
             .collect();
         let shape_files = crate::io::dwg::dwg_writer::unnamed_shape_styles(self.document);
         for style in &entries {
@@ -1201,8 +1216,7 @@ impl<'a> DwgObjectWriter<'a> {
         let entries: Vec<_> = self
             .document
             .line_types
-            .iter()
-            .map(|lt| lt.clone())
+            .iter().cloned()
             .collect();
         for lt in &entries {
             self.write_line_type(lt);
@@ -1252,7 +1266,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         for seg in &ltype.elements {
             let c = seg.complex.as_ref();
-            let flags = if let Some(ref cx) = c {
+            let flags = if let Some(cx) = c {
                 let mut f: i16 = cx.source_flags as i16;
                 f &= !(0x01 | 0x02 | 0x04 | 0x08);
                 if cx.is_absolute_rotation() {
@@ -1337,7 +1351,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_view_entries(&mut self) {
-        let entries: Vec<_> = self.document.views.iter().map(|v| v.clone()).collect();
+        let entries: Vec<_> = self.document.views.iter().cloned().collect();
         for view in &entries {
             self.write_view(view);
         }
@@ -1422,9 +1436,9 @@ impl<'a> DwgObjectWriter<'a> {
 
         if self.version.r2000_plus() && view.ucs_associated {
             self.writer
-                .write_handle(DwgReferenceType::HardPointer, view.base_ucs_handle.value());
-            self.writer
                 .write_handle(DwgReferenceType::HardPointer, view.named_ucs_handle.value());
+            self.writer
+                .write_handle(DwgReferenceType::HardPointer, view.base_ucs_handle.value());
         }
 
         if self.version.r2007_plus() {
@@ -1438,7 +1452,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_ucs_entries(&mut self) {
-        let entries: Vec<_> = self.document.ucss.iter().map(|u| u.clone()).collect();
+        let entries: Vec<_> = self.document.ucss.iter().cloned().collect();
         for ucs in &entries {
             self.write_ucs(ucs);
         }
@@ -1689,7 +1703,7 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn write_dimstyle_entries(&mut self) {
-        let entries: Vec<_> = self.document.dim_styles.iter().map(|d| d.clone()).collect();
+        let entries: Vec<_> = self.document.dim_styles.iter().cloned().collect();
         for ds in &entries {
             self.write_dimstyle(ds);
         }
@@ -2065,8 +2079,7 @@ impl<'a> DwgObjectWriter<'a> {
         let block_records: Vec<BlockRecord> = self
             .document
             .block_records
-            .iter()
-            .map(|br| br.clone())
+            .iter().cloned()
             .collect();
 
         for br in &block_records {
@@ -2154,7 +2167,7 @@ impl<'a> DwgObjectWriter<'a> {
                         if safe_to_batch {
                             let worker_count = worker_count();
                             let chunk_size =
-                                ((run.len() + worker_count * 4 - 1) / (worker_count * 4)).max(512);
+                                run.len().div_ceil(worker_count * 4).max(512);
                             let batches: Vec<ParallelEntityBatch> =
                                 map_chunks(run, chunk_size, |chunk| {
                                     self.serialize_parallel_entity_batch(chunk, br.handle)
@@ -2873,6 +2886,26 @@ mod tests {
     use super::*;
     use crate::entities::Line;
     use crate::objects::Dictionary;
+
+    #[test]
+    fn object_writer_allocates_above_an_existing_polyface_end() {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let owner = doc
+            .add_entity(EntityType::PolyfaceMesh(Box::default()))
+            .unwrap();
+        let marker = Handle::new(doc.next_handle());
+        let Some(EntityType::PolyfaceMesh(mesh)) = doc.get_entity_mut(owner) else {
+            panic!("missing polyface mesh");
+        };
+        mesh.seqend_handle = Some(marker);
+
+        let mut writer = DwgObjectWriter::new(&doc).unwrap();
+        let fresh = writer.alloc_handle();
+        assert!(
+            fresh > marker,
+            "object writer allocated {fresh} over marker {marker}"
+        );
+    }
 
     #[test]
     fn object_writer_creates_for_default_document() {
