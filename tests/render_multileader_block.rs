@@ -170,3 +170,28 @@ fn a_null_handle_on_the_leader_leaves_the_contexts() {
     leader.block_content_handle = Some(Handle::NULL);
     circle(&draw((document, leader)));
 }
+
+/// An xref's arrow blocks are named `xref|name` once bound: `_None` still
+/// lets the line run to its point.
+#[test]
+fn a_line_runs_to_the_point_of_an_xrefs_none_arrow() {
+    let mut document = CadDocument::new();
+    let mut record = BlockRecord::new("XR|_None");
+    record.handle = document.allocate_handle();
+    let arrow = record.handle;
+    document.block_records.add(record).unwrap();
+    let mut leader = MultiLeader::with_text(
+        "A",
+        Vector3::new(20.0, 20.0, 0.0),
+        vec![Vector3::ZERO, Vector3::new(15.0, 20.0, 0.0)],
+    );
+    leader.arrowhead_handle = Some(arrow);
+    leader.arrowhead_size = 4.0;
+    leader.context.arrowhead_size = 4.0;
+    let scene = draw((document, leader));
+    let reaches = scene
+        .strokes
+        .iter()
+        .any(|stroke| stroke.points.iter().any(|p| p.length() < 1e-6));
+    assert!(reaches, "the line stops short of its point");
+}
