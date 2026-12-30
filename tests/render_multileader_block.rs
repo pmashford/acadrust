@@ -163,3 +163,10 @@ fn a_byblock_attribute_takes_the_multileaders_layer() {
     assert!(!looks.is_empty(), "no attribute");
     assert!(looks.iter().all(|look| *look == ([0, 255, 0], 0.7)), "{looks:?}");
 }
+
+#[test]
+fn a_null_handle_on_the_leader_leaves_the_contexts() {
+    let (document, mut leader) = drawing();
+    leader.block_content_handle = Some(Handle::NULL);
+    circle(&draw((document, leader)));
+}

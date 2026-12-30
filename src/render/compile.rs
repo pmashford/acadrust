@@ -3247,12 +3247,14 @@ impl Compiler<'_> {
             return;
         };
         let members: Vec<_> = record.entity_handles.iter().filter_map(|h| self.doc.get_entity(*h)).collect();
+        // The insert holds one attribute for each definition that is not
+        // constant, in the block's order; two may share a tag.
+        let mut definitions = members.iter().filter_map(|member| match member {
+            EntityType::AttributeDefinition(d) if !d.flags.constant => Some(d),
+            _ => None,
+        });
         for attribute in &mut insert.attributes {
-            let definition = members.iter().find_map(|member| match member {
-                EntityType::AttributeDefinition(d) if d.tag == attribute.tag => Some(d),
-                _ => None,
-            });
-            if let Some(definition) = definition {
+            if let Some(definition) = definitions.next() {
                 attribute.common.line_weight = definition.common.line_weight;
                 attribute.common.linetype.clone_from(&definition.common.linetype);
             }
