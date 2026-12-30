@@ -31,7 +31,7 @@ fn drawing() -> (CadDocument, MultiLeader) {
     definition.insertion_point = Vector3::new(-2.0, 1.0, 0.0);
     definition.height = 2.5;
     let definition = document
-        .add_entity(EntityType::AttributeDefinition(definition))
+        .add_entity(EntityType::AttributeDefinition(Box::new(definition)))
         .unwrap();
 
     let mut leader = MultiLeader::with_text(
@@ -108,7 +108,7 @@ fn the_attribute_shows_its_own_value_turned_with_the_block() {
     text.height = 5.0;
     text.rotation = std::f64::consts::FRAC_PI_2;
     let mut alone = CadDocument::new();
-    alone.add_entity(EntityType::Text(text)).unwrap();
+    alone.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let wanted = compile(&alone, &CompileOptions::default()).strokes;
     assert!(!wanted.is_empty());
 

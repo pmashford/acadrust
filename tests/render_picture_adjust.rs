@@ -47,7 +47,7 @@ fn drawn(greys: &[u8], brightness: u8, contrast: u8, options: &CompileOptions) -
     image.brightness = brightness;
     image.contrast = contrast;
     let mut document = CadDocument::new();
-    document.add_entity(EntityType::RasterImage(image)).unwrap();
+    document.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
     let scene = compile(&document, options);
     let pixels = scene.pictures[0].image.pixels().unwrap();
     pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect()
@@ -109,7 +109,7 @@ fn one_store_holds_both_readings() {
     let mut image = RasterImage::new(file.0.to_str().unwrap(), Vector3::ZERO, 1.0, 1.0);
     image.brightness = 40;
     let mut document = CadDocument::new();
-    document.add_entity(EntityType::RasterImage(image)).unwrap();
+    document.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
     let first = |options| compile(&document, options).pictures[0].image.pixels().unwrap()[0];
     assert_eq!([first(&ours), first(&theirs)], [55, 40]);
 }

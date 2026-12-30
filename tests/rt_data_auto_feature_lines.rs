@@ -12,7 +12,7 @@
 //! the `BL 1, BL 1` head), so the chain from this record to points stops
 //! at the edge id — pinned as refused, not silently dropped.
 
-#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+#![cfg_attr(feature = "civil", expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does"))]
 #![cfg(feature = "civil")]
 
 use acadrust::classes::ToolsetEntity;
@@ -139,8 +139,10 @@ fn the_corridor_site_container_s_count_form_edges_head_reads() {
 #[test]
 fn the_corridor_feature_line_s_vertices_are_the_container_edge_s_nodes() {
     let mut doc = acadrust::CadDocument::new();
-    let mut common = acadrust::entities::EntityCommon::default();
-    common.handle = doc.allocate_handle();
+    let common = acadrust::entities::EntityCommon {
+        handle: doc.allocate_handle(),
+        ..Default::default()
+    };
     let fl = doc
         .add_entity(acadrust::entities::EntityType::Extended(Box::new(acadrust::entities::ExtendedEntity {
             common,
@@ -183,8 +185,10 @@ fn the_corridor_feature_line_s_vertices_are_the_container_edge_s_nodes() {
 #[test]
 fn the_vertices_read_refuses_without_the_container_or_the_class() {
     let mut doc = acadrust::CadDocument::new();
-    let mut common = acadrust::entities::EntityCommon::default();
-    common.handle = doc.allocate_handle();
+    let common = acadrust::entities::EntityCommon {
+        handle: doc.allocate_handle(),
+        ..Default::default()
+    };
     let fl = doc
         .add_entity(acadrust::entities::EntityType::Extended(Box::new(acadrust::entities::ExtendedEntity {
             common,
@@ -193,8 +197,10 @@ fn the_vertices_read_refuses_without_the_container_or_the_class() {
         .expect("the auto feature line entity");
     assert!(acadrust::classes::aec::civil::auto_feature_line_vertices(&doc, fl).is_none());
 
-    let mut common = acadrust::entities::EntityCommon::default();
-    common.handle = doc.allocate_handle();
+    let common = acadrust::entities::EntityCommon {
+        handle: doc.allocate_handle(),
+        ..Default::default()
+    };
     let not_auto = doc
         .add_entity(acadrust::entities::EntityType::Extended(Box::new(acadrust::entities::ExtendedEntity {
             common,

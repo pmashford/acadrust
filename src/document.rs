@@ -18,7 +18,9 @@
 //! ```
 
 use crate::classes::DxfClassCollection;
-use crate::entities::{Dimension, EntityCommon, EntityType};
+use crate::entities::{
+    Dimension, EntityCommon, EntityType, SubentityData, Vertex2D, Vertex3DPolyline,
+};
 use crate::objects::{
     AssociativeData, BlockEvaluationEdge, BlockEvaluationGraph, BlockEvaluationNode,
     DataObjectData, DynamicBlockData, DynamicBlockObject, MaterialColor, MaterialTexture,
@@ -44,6 +46,70 @@ pub(crate) fn in_key_order<K: Ord, V, S>(map: &HashMap<K, V, S>) -> Vec<(&K, &V)
     let mut entries: Vec<_> = map.iter().collect();
     entries.sort_unstable_by_key(|(key, _)| *key);
     entries
+}
+
+/// The compact VERTEX and SEQEND records carried by a compound entity.
+pub(crate) fn subentity_records(
+    entity: &EntityType,
+) -> impl Iterator<Item = (Handle, Option<&SubentityData>)> {
+    let (vertices_2d, vertices_3d, handle, data): (&[Vertex2D], &[Vertex3DPolyline], _, _) =
+        match entity {
+            EntityType::Polyline2D(p) => {
+                (&p.vertices, &[], p.seqend_handle, p.seqend_data.as_deref())
+            }
+            EntityType::Polyline3D(p) => {
+                (&[], &p.vertices, p.seqend_handle, p.seqend_data.as_deref())
+            }
+            EntityType::PolyfaceMesh(p) => (&[], &[], p.seqend_handle, p.seqend_data.as_deref()),
+            EntityType::PolygonMesh(p) => (&[], &[], p.seqend_handle, p.seqend_data.as_deref()),
+            EntityType::Insert(p) => (&[], &[], p.seqend_handle, p.seqend_data.as_deref()),
+            _ => (&[], &[], None, None),
+        };
+    vertices_2d
+        .iter()
+        .map(|v| (v.handle, v.subentity.as_deref()))
+        .chain(vertices_3d.iter().map(|v| (v.handle, v.subentity.as_deref())))
+        .chain(
+            (handle.is_some() || data.is_some()).then_some((handle.unwrap_or(Handle::NULL), data)),
+        )
+}
+
+/// The records inside a compound entity that have an entity's common data:
+/// the attributes of an INSERT, the vertices and faces of a mesh.
+pub(crate) fn part_commons(entity: &EntityType) -> impl Iterator<Item = &EntityCommon> {
+    let (attributes, mesh, vertices, faces): (&[crate::entities::AttributeEntity], &[_], &[_], &[_]) = match entity {
+        EntityType::Insert(i) => (&i.attributes, &[], &[], &[]),
+        EntityType::PolygonMesh(m) => (&[], &m.vertices, &[], &[]),
+        EntityType::PolyfaceMesh(m) => (&[], &[], &m.vertices, &m.faces),
+        _ => (&[], &[], &[], &[]),
+    };
+    attributes
+        .iter()
+        .map(|a| &a.common)
+        .chain(mesh.iter().map(|v| &v.common))
+        .chain(vertices.iter().map(|v| &v.common))
+        .chain(faces.iter().map(|f| &f.common))
+}
+
+/// [`part_commons`], to change them.
+pub(crate) fn for_each_part_common(entity: &mut EntityType, visit: &mut dyn FnMut(&mut EntityCommon)) {
+    match entity {
+        EntityType::Insert(i) => i.attributes.iter_mut().for_each(|a| visit(&mut a.common)),
+        EntityType::PolygonMesh(m) => m.vertices.iter_mut().for_each(|v| visit(&mut v.common)),
+        EntityType::PolyfaceMesh(m) => {
+            m.vertices.iter_mut().for_each(|v| visit(&mut v.common));
+            m.faces.iter_mut().for_each(|f| visit(&mut f.common));
+        }
+        _ => {}
+    }
+}
+
+/// Drop the references belonging to a source record, leaving its extended data.
+pub(crate) fn clear_subentity_links(data: &mut Option<Box<SubentityData>>) {
+    if let Some(data) = data {
+        data.reactors.clear();
+        data.xdictionary_handle = None;
+    }
 }
 
 #[cfg(test)]
@@ -1652,6 +1718,12 @@ pub struct CadDocument {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) civil_session_crossed: HashSet<(u64, i32)>,
 
+    /// The grading records taken back in this session, as they were: one
+    /// written again from the same record is put back so.
+    #[cfg(feature = "civil")]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) civil_kept_records: Vec<crate::classes::aec::civil::create::KeptRecord>,
+
     /// Section-view style (`AcDbSectionViewStyle`) display fields, decoded from
     /// the DWG for rendering section marks (arrow size, label height, …). A file
     /// normally has one; the first decoded is kept. `None` for new/DXF documents
@@ -1850,6 +1922,8 @@ impl CadDocument {
             civil_session_edges: HashSet::new(),
             civil_session_graded: HashSet::new(),
             civil_session_crossed: HashSet::new(),
+            #[cfg(feature = "civil")]
+            civil_kept_records: Vec::new(),
             section_view_style: None,
             view_rep_refs: HashMap::new(),
             section_view_reps: Vec::new(),
@@ -2160,6 +2234,8 @@ impl CadDocument {
                 _ => false,
             };
             raw || !e.common().extended_data.raw_dwg_eed.is_empty()
+                || subentity_records(e)
+                    .any(|(_, data)| data.is_some_and(|d| !d.extended_data.raw_dwg_eed.is_empty()))
         });
         raw_entities || self.eed_by_handle.values().any(|v| !v.is_empty())
     }
@@ -3843,6 +3919,7 @@ impl CadDocument {
 
     /// [`add_entity`](Self::add_entity), without the `Result` it never fails with.
     pub(crate) fn push_entity(&mut self, mut entity: EntityType) -> Handle {
+        entity.common_mut().release_empty_extras();
         entity.common_mut().raw_record = None; // (re)placed in the document: owner/handle may differ from the source bytes
                                                // Allocate a handle if the entity doesn't have one
         let handle = if entity.common().handle.is_null() {
@@ -4130,6 +4207,12 @@ impl CadDocument {
             part.as_entity_mut().set_handle(h);
             if !owner.is_null() && part.common().owner_handle.is_null() {
                 part.common_mut().owner_handle = owner;
+            }
+            if let EntityType::Insert(insert) = part {
+                for attribute in &mut insert.attributes {
+                    attribute.common.handle = self.allocate_handle();
+                    attribute.common.owner_handle = h;
+                }
             }
         }
         parts
@@ -4875,9 +4958,7 @@ impl CadDocument {
         }
         if dict_handle.is_null() {
             let mut candidates: Vec<Handle> = self
-                .objects
-                .iter()
-                .filter_map(|(_handle, object)| match object {
+                .objects.values().filter_map(|object| match object {
                     ObjectType::Layout(layout) if !layout.owner.is_null() => Some(layout.owner),
                     _ => None,
                 })
@@ -5699,7 +5780,7 @@ impl CadDocument {
             ));
         }
 
-        if let Some(e) = self.get_entity_mut(entity) {
+        if let Some(e) = self.get_entity_mut(entity).filter(|e| e.common().has_extras()) {
             e.common_mut().reactors.retain(|&r| r != group_handle);
         }
 
@@ -5724,7 +5805,7 @@ impl CadDocument {
         };
 
         for &e in &group.entities {
-            if let Some(entity) = self.get_entity_mut(e) {
+            if let Some(entity) = self.get_entity_mut(e).filter(|e| e.common().has_extras()) {
                 entity.common_mut().reactors.retain(|&r| r != group_handle);
             }
         }
@@ -6635,7 +6716,7 @@ impl CadDocument {
 
         // Check objects
         #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
-        for (handle, _) in &self.objects {
+        for handle in self.objects.keys() {
             let h = handle.value();
             if h >= max_handle {
                 max_handle = h + 1;
@@ -6840,6 +6921,41 @@ impl CadDocument {
                 }
             }
         }
+        // The records inside a compound entity (attributes, vertices, faces, SEQEND) are the
+        // file's too. Only those another record may have to give way to are kept, since a
+        // drawing can hold millions of vertices.
+        let part_handles = {
+            let mut movable: HashSet<u64> = self.objects.keys().map(|h| h.value()).collect();
+            movable.extend(self.app_ids.iter().map(|e| e.handle().value()));
+            movable.extend(self.block_records.iter().flat_map(|br| {
+                [br.block_entity_handle.value(), br.block_end_handle.value()]
+            }));
+            movable.extend([
+                self.vports.handle().value(),
+                self.line_types.handle().value(),
+                self.layers.handle().value(),
+                self.text_styles.handle().value(),
+                self.views.handle().value(),
+                self.ucss.handle().value(),
+                self.app_ids.handle().value(),
+                self.dim_styles.handle().value(),
+                self.block_records.handle().value(),
+                self.vx_table.handle().value(),
+            ]);
+            movable.remove(&0);
+            let mut found: HashSet<u64> = HashSet::new();
+            for e in &self.entities {
+                found.extend(
+                    part_commons(e)
+                        .map(|c| c.handle)
+                        .chain(subentity_records(e).map(|(h, _)| h))
+                        .map(|h| h.value())
+                        .filter(|h| movable.contains(h)),
+                );
+            }
+            found
+        };
+        used_handles.extend(&part_handles);
         // Snapshot the handles used by NON-object records. Object keys are
         // unique in `self.objects`, so an object can only truly collide with a
         // record of a different kind (entity, table entry, block record). The
@@ -6849,7 +6965,7 @@ impl CadDocument {
         // orphaning entity->object links like Underlay/RasterImage definitions.
         let non_object_used = used_handles.clone();
         #[expect(clippy::iter_over_hash_type, reason = "fills a set")]
-        for (h, _) in &self.objects {
+        for h in self.objects.keys() {
             let v = h.value();
             if v > 0 {
                 used_handles.insert(v);
@@ -7021,6 +7137,7 @@ impl CadDocument {
         for e in self.entities.iter() {
             taken.insert(e.common().handle.value());
         }
+        taken.extend(&part_handles);
         taken.extend(self.objects.keys().map(|handle| handle.value()));
         for control in [
             self.vports.handle(),
@@ -7078,7 +7195,7 @@ impl CadDocument {
 
             // Update dictionary entry values that reference remapped handles
             #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
-            for (_, obj) in self.objects.iter_mut() {
+            for obj in self.objects.values_mut() {
                 match obj {
                     ObjectType::Dictionary(d) => {
                         if let Some(new_owner) = remap_map.get(&d.owner.value()) {
@@ -7640,11 +7757,13 @@ impl CadDocument {
             // look the definition up by this handle to find the file path).
             for entity in self.entities.iter_mut() {
                 let entity = Arc::make_mut(entity);
-                if let Some(handle) = entity.common_mut().color_book_handle.as_mut() {
-                    remap_object_handle(handle);
-                }
-                if let Some(handle) = entity.common_mut().xdictionary_handle.as_mut() {
-                    remap_object_handle(handle);
+                if let Some(extras) = entity.common_mut().extras.as_deref_mut() {
+                    if let Some(handle) = &mut extras.color_book_handle {
+                        remap_object_handle(handle);
+                    }
+                    if let Some(handle) = &mut extras.xdictionary_handle {
+                        remap_object_handle(handle);
+                    }
                 }
                 match entity {
                     EntityType::Insert(insert) => {

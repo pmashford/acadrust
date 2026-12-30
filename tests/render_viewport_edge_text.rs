@@ -31,7 +31,7 @@ fn window(center: Vector3, view_center: Vector3) -> Viewport {
 fn runs_shown(text: Text, second: bool) -> usize {
     let mut doc = CadDocument::new();
     doc.text_styles.get_mut("Standard").unwrap().font_file = "arial.ttf".to_string();
-    doc.add_entity(EntityType::Text(text)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     if second {
         let empty = window(
             Vector3::new(200.0, 200.0, 0.0),
@@ -111,7 +111,7 @@ fn centred_text_well_clear_of_the_window_is_not_drawn() {
 fn text_crossing_the_window_keeps_it_to_be_clipped_with() {
     let mut doc = CadDocument::new();
     doc.text_styles.get_mut("Standard").unwrap().font_file = "arial.ttf".to_string();
-    doc.add_entity(EntityType::Text(across())).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(across()))).unwrap();
     let viewport = window(Vector3::ZERO, Vector3::new(2.0, 0.0, 0.0));
     doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
         .unwrap();

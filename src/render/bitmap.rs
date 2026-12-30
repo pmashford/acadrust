@@ -195,7 +195,7 @@ impl PictureImage {
         }
         adjust(&mut image, key.brightness, key.contrast, key.as_bricscad, 0);
         if !key.transparency {
-            for pixel in image.pixels.chunks_exact_mut(4) {
+            for pixel in image.pixels.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }
@@ -377,7 +377,7 @@ fn decode_dib(dib: &[u8], pixel_at: Option<usize>) -> Option<RgbaImage> {
         let entry = dib.get(offset..offset + 4)?;
         palette.push([entry[2], entry[1], entry[0], 255]);
     }
-    let stride = ((width as usize * bits as usize + 31) / 32) * 4;
+    let stride = (width as usize * bits as usize).div_ceil(32) * 4;
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
     for row in 0..height as usize {
         let source_row = if top_down {
@@ -435,7 +435,7 @@ pub(crate) fn adjust(
         } else {
             adjusted_values(brightness, contrast)
         };
-        for pixel in image.pixels.chunks_exact_mut(4) {
+        for pixel in image.pixels.as_chunks_mut::<4>().0 {
             for channel in &mut pixel[..3] {
                 *channel = table[usize::from(*channel)];
             }
@@ -495,7 +495,7 @@ mod tests {
     use super::*;
 
     fn bmp_24(width: u32, height: u32, bgr_rows_bottom_first: &[[u8; 3]]) -> Vec<u8> {
-        let stride = ((width as usize * 3 + 3) / 4) * 4;
+        let stride = (width as usize * 3).div_ceil(4) * 4;
         let pixels = stride * height as usize;
         let file_size = 54 + pixels;
         let mut bytes = vec![0u8; file_size];

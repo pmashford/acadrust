@@ -60,7 +60,7 @@ fn draw(
         leader.common.extended_data.add_record(overrides(own));
     }
     document
-        .add_entity_to_layout(EntityType::Leader(leader), "Layout1")
+        .add_entity_to_layout(EntityType::Leader(Box::new(leader)), "Layout1")
         .unwrap();
     let space = DisplaySpace::Layout("Layout1".to_string());
     compile(&document, &CompileOptions { space, as_bricscad, ..CompileOptions::default() })
@@ -198,7 +198,7 @@ fn a_leader_without_a_style_keeps_an_arrow() {
         let mut document = CadDocument::new();
         let mut leader = Leader::two_point(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
         leader.dimension_style = "GONE".to_string();
-        document.add_entity(EntityType::Leader(leader)).unwrap();
+        document.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
         let scene = compile(&document, &CompileOptions { as_bricscad: bricscad, ..CompileOptions::default() });
         assert!(has_line(&scene, (0.18, 0.0), (20.0, 0.0)));
     });
@@ -216,7 +216,7 @@ fn the_hook_line_is_as_long_as_the_leaders_own_arrow() {
     leader.dimension_style = "L".to_string();
     leader.hookline_enabled = true;
     leader.common.extended_data.add_record(overrides(&[(41, XDataValue::Real(5.0))]));
-    document.add_entity(EntityType::Leader(leader)).unwrap();
+    document.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
     let scene = compile(&document, &CompileOptions { as_bricscad: false, ..CompileOptions::default() });
     assert!(has_line(&scene, (15.0, 10.0), (20.0, 10.0)), "{:?}", scene.strokes);
 }

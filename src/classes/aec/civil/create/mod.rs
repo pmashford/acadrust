@@ -58,6 +58,7 @@ mod pressure_fittings;
 mod pressure_sizes;
 mod profile;
 mod profile_view;
+mod proxies;
 mod sample_line_labels;
 mod sample_lines;
 mod section_band;
@@ -108,6 +109,7 @@ pub use single_label_edit::{
     StationOffsetLabelUpdate,
 };
 
+pub use proxies::adopt_proxies;
 pub use alignment::{
     add_alignment, add_alignment_of_kind, add_alignment_with_best_fit_regression,
     add_alignment_with_curves, add_alignment_with_curves_at, add_alignment_with_style,
@@ -220,15 +222,15 @@ pub use valignment_station_labels::{
 pub use bands::{BandKind, BandStagger, ProfileViewBand};
 pub use engine::{set_surface_engine, GridNodes, Overlay, SurfaceEngine, Triangulation};
 pub use grading::{
-    add_grading_criteria_set, add_grading_group_named, add_grading_group_tree,
-    add_grading_group_with_members, set_grading_criteria_flags, set_grading_criteria_values, GradingCriteriaFlags, GradingCriteriaValues,
+    add_grading_criteria_set, add_grading_group_in_site, add_grading_group_named, add_grading_group_tree,
+    add_grading_group_with_members, set_grading_criteria_flags, set_grading_group_name, set_grading_criteria_values, GradingCriteriaFlags, GradingCriteriaValues,
     STANDARD_CRITERIA_SET,
 };
 pub use grading_edit::{
-    grading_tools_criteria, remove_grading, rename_grading_criteria_set, set_grading_criteria, set_grading_group_settings,
+    grading_tools_criteria, remove_grading, rename_grading_criteria_set, set_grading_criteria, set_grading_group_site, set_grading_group_surfaces, set_grading_group_settings,
     set_grading_tools_criteria, GradingCriteriaUpdate,
 };
-pub use grading_add::{add_grading_to_distance, grade_to_distance_of, remove_grading_to_distance, set_grading_styles, GradeTarget, GradeToDistance};
+pub use grading_add::{add_grading_infill, add_grading_to_distance, add_grading_to_distance_as, grade_to_distance_of, infill_group, infill_style, remove_grading_infill, remove_grading_to_distance, remove_grading_to_distance_keeping, set_grading_styles, GradeInfill, GradeTarget, GradeToDistance, GradingHandles, KeptRecord};
 pub use grading_entity::{add_grading_minimal, add_grading_pool_head, grading_anchor, grading_second_anchor, GradingSkeleton};
 pub use grid::{
     add_dem_grid_surface, add_empty_grid_surface, add_grid_volume_surface, add_tin_volume_surface,
@@ -278,7 +280,7 @@ pub use parcel_style::{
 };
 pub use paste::{
     add_tin_surface_composite, rebuild_surfaces_pasting, rebuild_tin_surface,
-    set_tin_surface_definitions, set_tin_surface_stored_triangles, set_tin_surface_triangles,
+    set_tin_surface_definitions, set_tin_surface_grading_group, set_tin_surface_stored_triangles, set_tin_surface_triangles,
 };
 pub use pipe_section_labels::{
     add_pipe_section_label, remove_pipe_section_label, set_pipe_section_label,

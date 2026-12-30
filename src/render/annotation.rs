@@ -119,14 +119,12 @@ pub(crate) fn resolve(doc: &CadDocument, view: &AnnotationView, entity: &EntityT
     let own_fields = leaf.is_default && level.is_none();
     let mut drawn = match (entity, &leaf.kind) {
         (EntityType::Text(t), ObjectContextKind::Text { rotation, insertion, alignment, .. }) if !own_fields => {
-            EntityType::Text(text(t, factor, level.unwrap_or(*rotation), leaf.is_default, *insertion, *alignment))
+            EntityType::Text(Box::new(text(t, factor, level.unwrap_or(*rotation), leaf.is_default, *insertion, *alignment)))
         }
         (EntityType::MText(t), ObjectContextKind::MText(context)) if !own_fields => {
             let mut m: MText = (**t).clone();
-            let direction = context.x_axis_dir;
-            let angle = level.unwrap_or_else(|| direction.y.atan2(direction.x));
-            m.rotation = angle;
-            m.dwg_x_direction = Some(Vector3::new(angle.cos(), angle.sin(), 0.0));
+            let at_angle = |angle: f64| Vector3::new(angle.cos(), angle.sin(), 0.0);
+            m.set_x_direction(level.map_or(context.x_axis_dir, at_angle));
             if !leaf.is_default {
                 m.insertion_point = context.insertion;
                 m.height *= factor;

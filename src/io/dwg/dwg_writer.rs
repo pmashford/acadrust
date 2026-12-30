@@ -34,6 +34,7 @@ use super::dwg_stream_writers::{
 use super::file_headers::{
     section_names, DwgFileHeaderWriterAC15, DwgFileHeaderWriterAC18, DwgFileHeaderWriterAC21,
 };
+use super::size_limits::MAX_DATA_PAGE_SIZE;
 
 // ════════════════════════════════════════════════════════════════════════════
 //  Public API
@@ -72,7 +73,7 @@ impl DwgWriter {
         prepare_multiline_attributes(&mut prepared);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
-        prepare_unique_seqends(&mut prepared);
+        prepare_unique_parts(&mut prepared);
         prepare_references(
             &mut prepared,
             document.dwg_source_version == Some(document.version),
@@ -178,7 +179,7 @@ impl DwgWriter {
         prepare_multiline_attributes(&mut prepared);
         prepare_surface_classes(&mut prepared);
         prepare_map_image_class(&mut prepared);
-        prepare_unique_seqends(&mut prepared);
+        prepare_unique_parts(&mut prepared);
         prepare_references(
             &mut prepared,
             document.dwg_source_version == Some(document.version),
@@ -413,16 +414,71 @@ fn paper_area(layout: &crate::objects::Layout) -> ((f64, f64), (f64, f64)) {
 
 /// A DWG XDATA block is framed by a signed 16-bit size, so one application's
 /// record on one entity holds at most 32,767 bytes. Refuse the save rather
-/// than drop a larger record from the file (#842).
+/// than drop a larger record from the file (#842). The writer adds the pair of
+/// `mark_object_version` to the ACAD data of some objects of an older version,
+/// which counts as well (#1940). Before 2007 a string in it is framed by one
+/// byte: a longer one would break the values around it.
 fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
     let wide = document.version >= DxfVersion::AC1021;
     let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
     let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
-    let check = |handle: Handle, xdata: &crate::xdata::ExtendedData| -> Result<()> {
+    let long_string = |text: &str| -> Option<usize> {
+        if wide {
+            return None;
+        }
+        let bytes = crate::io::dxf::code_page::encode_legacy_string(text, encoding).len();
+        (bytes > u8::MAX as usize).then_some(bytes)
+    };
+    let string_error = |application: &str, handle: Handle, bytes: usize| {
+        DxfError::Encoding(format!(
+            "XDATA of {application} on {handle} has a string of {bytes} bytes; a DWG before 2007 holds at most {}",
+            u8::MAX
+        ))
+    };
+    // Blocks read from a DWG and not edited since are written as they were.
+    let verbatim = |handle: Handle,
+                    xdata: &crate::xdata::ExtendedData,
+                    values: &[crate::xdata::XDataValue]| {
+        document
+            .dwg_source_version
+            .is_none_or(|source| source < DxfVersion::AC1021)
+            && xdata
+                .raw_dwg_eed
+                .iter()
+                .chain(document.eed_by_handle.get(&handle).into_iter().flatten())
+                .any(|(_, raw)| {
+                    crate::io::dwg::eed_codec::decode_values(raw, false, |layer| {
+                        document
+                            .layers
+                            .iter()
+                            .find(|l| l.handle.value() == layer)
+                            .map(|l| l.name.clone())
+                    })
+                    .is_some_and(|decoded| decoded == values)
+                })
+    };
+    let layer_app = crate::tables::layer::LAYER_DESCRIPTION_APP;
+    let check = |handle: Handle, xdata: &crate::xdata::ExtendedData, marked: bool| -> Result<()> {
         for record in xdata.records() {
+            let too_long = record.values.iter().find_map(|value| match value {
+                crate::xdata::XDataValue::String(text) => long_string(text),
+                _ => None,
+            });
+            if let Some(bytes) = too_long {
+                // A layer's description is written from its own field, checked below.
+                let from_field = record.application_name.eq_ignore_ascii_case(layer_app)
+                    && document.layers.iter().any(|l| l.handle == handle);
+                if !from_field && !verbatim(handle, xdata, &record.values) {
+                    return Err(string_error(&record.application_name, handle, bytes));
+                }
+            }
+            let mut values = std::borrow::Cow::Borrowed(&record.values);
+            if marked && record.application_name.eq_ignore_ascii_case("ACAD") {
+                crate::xdata::mark_object_version(values.to_mut(), true);
+            }
             let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
                 wide,
-                &record.values,
+                &values,
                 encoding,
                 code_page,
                 |_| 0,
@@ -439,18 +495,50 @@ fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
         }
         Ok(())
     };
+    // The objects the writer marks: `write_light`, `write_surface`,
+    // `write_dynamic_block` and the visual styles.
+    use crate::objects::ObjectType;
+    let before_r2007 = document.version < DxfVersion::AC1021;
+    let before_r2010 = document.version < DxfVersion::AC1024;
     for entity in document.entities() {
         let common = entity.common();
-        check(common.handle, &common.extended_data)?;
-        if let crate::entities::EntityType::Insert(insert) = entity {
-            for attribute in &insert.attributes {
-                check(attribute.common.handle, &attribute.common.extended_data)?;
+        let marked = match entity {
+            crate::entities::EntityType::Light(_) => before_r2010,
+            crate::entities::EntityType::Surface(surface) => {
+                use crate::entities::SurfaceKind::{Extruded, Swept};
+                before_r2007 && matches!(surface.kind, Extruded | Swept)
+            }
+            _ => false,
+        };
+        check(common.handle, &common.extended_data, marked)?;
+        for part in crate::document::part_commons(entity) {
+            check(part.handle, &part.extended_data, false)?;
+        }
+        for (handle, data) in crate::document::subentity_records(entity) {
+            if let Some(data) = data {
+                check(handle, &data.extended_data, false)?;
             }
         }
     }
     // Table records, dictionaries and other non-entity objects (#849).
     for (handle, xdata) in crate::document::in_key_order(&document.object_xdata) {
-        check(*handle, xdata)?;
+        let marked = match document.objects.get(handle) {
+            Some(ObjectType::VisualStyle(_)) => before_r2010,
+            Some(ObjectType::DynamicBlock(object)) => {
+                before_r2007
+                    && matches!(
+                        object.dxf_name.as_str(),
+                        "ACSH_EXTRUSION_CLASS" | "ACSH_SWEEP_CLASS"
+                    )
+            }
+            _ => false,
+        };
+        check(*handle, xdata, marked)?;
+    }
+    for layer in document.layers.iter() {
+        if let Some(bytes) = long_string(&layer.description) {
+            return Err(string_error(layer_app, layer.handle, bytes));
+        }
     }
     Ok(())
 }
@@ -569,15 +657,14 @@ fn validate_unknown_records(document: &CadDocument) -> Result<()> {
                 let supported = table
                     .fields
                     .iter()
-                    .all(|field| match (field.code, &field.value) {
+                    .all(|field| matches!((field.code, &field.value),
                         (90..=99, crate::objects::BlockPropertiesTableValue::Integer(_))
                         | (170..=179, crate::objects::BlockPropertiesTableValue::Integer(_))
                         | (290..=299, crate::objects::BlockPropertiesTableValue::Boolean(_))
                         | (140..=149, crate::objects::BlockPropertiesTableValue::Real(_))
                         | (300..=309, crate::objects::BlockPropertiesTableValue::Text(_))
-                        | (340..=349, crate::objects::BlockPropertiesTableValue::Handle(_)) => true,
-                        _ => false,
-                    });
+                        | (340..=349, crate::objects::BlockPropertiesTableValue::Handle(_))
+                    ));
                 if !supported {
                     return Err(DxfError::NotImplemented(format!(
                         "Cannot encode Block Properties Table at handle {} as DWG: a field uses an unsupported value type",
@@ -1081,14 +1168,14 @@ fn prepare_multiline_attributes(document: &mut std::borrow::Cow<'_, CadDocument>
     crate::io::dxf::multiline_attributes::drop_line_dictionaries(document);
 }
 
-/// An INSERT's SEQEND is written under a handle no other record of the drawing has.
-/// A block reference copied within or between drawings keeps the SEQEND handle it had (the
-/// copy paths renew its ATTRIB handles only), so two records were written under one handle:
-/// another INSERT's SEQEND, or whatever entity, ATTRIB or object of the target drawing holds
-/// that handle; the reader keeps one, and an ATTRIB lost that way was gone from the saved
-/// drawing. On the output copy, a SEQEND handle already in use is cleared, so the writer
-/// allocates a fresh one; the first claimant keeps it.
-fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
+/// The records inside a compound entity (attributes, vertices, faces, the SEQEND) are written
+/// under handles no other record of the drawing has. An entity copied within or between drawings
+/// can keep the handles its source's records had, so two records were written under one handle;
+/// the reader keeps one, and the copy was without its vertices or attributes, or the source was.
+/// On the output copy, a handle already in use is cleared, so the writer allocates a fresh one;
+/// the first claimant keeps it. The reactors and the extension dictionary stay with it too.
+pub(crate) fn prepare_unique_parts(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    use crate::document::{clear_subentity_links, for_each_part_common, part_commons};
     use crate::entities::EntityType;
     use crate::tables::TableEntry;
     let doc = document.as_ref();
@@ -1116,25 +1203,30 @@ fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
         ]);
     }
     used.extend(doc.objects.keys().map(|h| h.value()));
+    used.extend(doc.entities().map(|e| e.common().handle.value()));
+    let mut claims = |h: Handle| h.is_null() || used.insert(h.value());
+    // Vertices, faces and attributes claim before any SEQEND.
+    let mut parts: std::collections::HashSet<(Handle, usize)> = Default::default();
     for entity in doc.entities() {
-        used.insert(entity.common().handle.value());
+        let owner = entity.common().handle;
+        let mut claim = |n: usize, h: Handle| {
+            if !claims(h) {
+                parts.insert((owner, n));
+            }
+        };
         match entity {
-            EntityType::Insert(i) => {
-                used.extend(i.attributes.iter().map(|a| a.common.handle.value()))
+            EntityType::Polyline3D(p) => {
+                p.vertices.iter().enumerate().for_each(|(n, v)| claim(n, v.handle))
             }
-            EntityType::PolygonMesh(mesh) => {
-                used.extend(mesh.vertices.iter().map(|v| v.common.handle.value()))
-            }
-            EntityType::Polyline3D(p) => used.extend(p.vertices.iter().map(|v| v.handle.value())),
-            _ => {}
+            _ => part_commons(entity).enumerate().for_each(|(n, c)| claim(n, c.handle)),
         }
     }
-    let mut claims = |h: Handle| h.is_null() || used.insert(h.value());
     let clashes: Vec<Handle> = doc
         .entities()
         .filter(|e| match e {
             EntityType::Polyline3D(p) => p.seqend_handle.is_some_and(|h| !claims(h)),
             EntityType::PolygonMesh(mesh) => mesh.seqend_handle.is_some_and(|h| !claims(h)),
+            EntityType::PolyfaceMesh(mesh) => mesh.seqend_handle.is_some_and(|h| !claims(h)),
             EntityType::Insert(i) => i.seqend_handle.is_some_and(|h| !claims(h)),
             // A copied heavy 2D polyline keeps its source's VERTEX and SEQEND handles.
             EntityType::Polyline2D(p) => {
@@ -1146,20 +1238,62 @@ fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
         })
         .map(|e| e.common().handle)
         .collect();
-    if clashes.is_empty() {
+    if clashes.is_empty() && parts.is_empty() {
         return;
     }
     let output = document.to_mut();
+    let mut owners: Vec<Handle> = parts.iter().map(|(owner, _)| *owner).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    for owner in owners {
+        let Some(entity) = output.get_entity_mut(owner) else {
+            continue;
+        };
+        if let EntityType::Polyline3D(p) = entity {
+            for (n, v) in p.vertices.iter_mut().enumerate() {
+                if parts.contains(&(owner, n)) {
+                    v.handle = Handle::NULL;
+                    clear_subentity_links(&mut v.subentity);
+                }
+            }
+            continue;
+        }
+        let mut n = 0;
+        for_each_part_common(entity, &mut |part| {
+            if parts.contains(&(owner, n)) {
+                part.handle = Handle::NULL;
+                part.raw_record = None;
+                part.reactors.clear();
+                part.xdictionary_handle = None;
+            }
+            n += 1;
+        });
+    }
     for handle in clashes {
         match output.get_entity_mut(handle) {
-            Some(EntityType::Polyline3D(p)) => p.seqend_handle = None,
-            Some(EntityType::PolygonMesh(mesh)) => mesh.seqend_handle = None,
-            Some(EntityType::Insert(i)) => i.seqend_handle = None,
+            Some(EntityType::Polyline3D(p)) => {
+                p.seqend_handle = None;
+                clear_subentity_links(&mut p.seqend_data);
+            }
+            Some(EntityType::PolygonMesh(mesh)) => {
+                mesh.seqend_handle = None;
+                clear_subentity_links(&mut mesh.seqend_data);
+            }
+            Some(EntityType::PolyfaceMesh(mesh)) => {
+                mesh.seqend_handle = None;
+                clear_subentity_links(&mut mesh.seqend_data);
+            }
+            Some(EntityType::Insert(i)) => {
+                i.seqend_handle = None;
+                clear_subentity_links(&mut i.seqend_data);
+            }
             Some(EntityType::Polyline2D(p)) => {
                 for v in &mut p.vertices {
                     v.handle = Handle::NULL;
+                    clear_subentity_links(&mut v.subentity);
                 }
                 p.seqend_handle = None;
+                clear_subentity_links(&mut p.seqend_data);
             }
             _ => {}
         }
@@ -1334,10 +1468,10 @@ fn entity_class_name(entity: &crate::entities::EntityType) -> &str {
         crate::entities::EntityType::Insert(insert) if insert.view_rep_handle.is_some() => {
             "ACDBVIEWREPBLOCKREFERENCE"
         }
-        crate::entities::EntityType::RasterImage(crate::entities::RasterImage {
-            stored_class: Some(class),
-            ..
-        }) => &class.dxf_name,
+        crate::entities::EntityType::RasterImage(image) => match &image.stored_class {
+            Some(class) => &class.dxf_name,
+            None => entity.as_entity().entity_type(),
+        },
         _ => entity.as_entity().entity_type(),
     }
 }
@@ -2437,7 +2571,7 @@ fn write_ac18<W: Write + Seek>(
     // it). `add_section` aligns via `write_magic_number` (pads by `pos % 0x20`)
     // then writes a 0x20 page header; the header's preview seeker points at
     // `page + 0x20`, which is where the container lands.
-    let cur = output.seek(std::io::SeekFrom::Current(0))?;
+    let cur = output.stream_position()?;
     let preview_base = (cur + cur % 0x20) + 0x20;
     let preview_data =
         crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
@@ -2452,6 +2586,16 @@ fn write_ac18<W: Write + Seek>(
         false,
         preview_page,
     )?;
+
+    // ── Section: VBAProject ──
+    if let Some(vba) = super::vba_project::write(document) {
+        // One page as far as the reader takes it, sized as AutoCAD does:
+        // the project plus 0x80 (the section itself is 20 bytes longer).
+        let page = (vba.len() - 20 + 0x80)
+            .next_multiple_of(0x20)
+            .min(MAX_DATA_PAGE_SIZE);
+        fhw.add_section(output, section_names::VBA_PROJECT, &vba, false, page)?;
+    }
 
     // ── Section: AppInfo ──
     let app_info_data = app_info_writer::write_app_info(version);
@@ -2616,10 +2760,15 @@ fn write_ac21_impl<W: Write + Seek>(
     // AC21 encoding=1 stores contiguous data followed by RS parity. The preview
     // stays in one page, so its image offsets address the data at this position.
     // Compute them before encoding, since the page CRC covers the final bytes.
-    let preview_base = output.seek(std::io::SeekFrom::Current(0))?;
+    let preview_base = output.stream_position()?;
     let preview_data =
         crate::io::dwg::preview::build_preview(document.preview.as_ref(), preview_base);
     fhw.add_section(output, section_names::PREVIEW, &preview_data)?;
+
+    // VBAProject
+    if let Some(vba) = super::vba_project::write(document) {
+        fhw.add_section(output, section_names::VBA_PROJECT, &vba)?;
+    }
 
     // AppInfo
     let app_info_data = app_info_writer::write_app_info(version);
@@ -3069,7 +3218,7 @@ fn build_acds_data2_segment(entries: &[(Handle, Vec<u8>)]) -> Vec<u8> {
     }
 
     // Padding with 0x70 to 16-byte alignment
-    seg.extend(std::iter::repeat(0x70u8).take(padding));
+    seg.extend(std::iter::repeat_n(0x70u8, padding));
 
     debug_assert_eq!(seg.len(), seg_size);
     seg
@@ -3646,11 +3795,11 @@ mod tests {
             ))))
             .unwrap();
         document
-            .add_entity(EntityType::Wipeout(Wipeout::rectangular(
+            .add_entity(EntityType::Wipeout(Box::new(Wipeout::rectangular(
                 Vector3::ZERO,
                 10.0,
                 5.0,
-            )))
+            ))))
             .unwrap();
 
         let bytes = DwgWriter::write_to_vec(&document).unwrap();
@@ -4336,7 +4485,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1015;
         let solid = Solid3D::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Solid3D(solid));
+        doc.push_entity(EntityType::Solid3D(Box::new(solid)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2000 should succeed");
         assert!(bytes.len() > 200);
@@ -4348,7 +4497,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Solid3D(s) = e {
-                    Some(s)
+                    Some(s.as_ref())
                 } else {
                     None
                 }
@@ -4376,7 +4525,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1018;
         let solid = Solid3D::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Solid3D(solid));
+        doc.push_entity(EntityType::Solid3D(Box::new(solid)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2004 should succeed");
         assert!(bytes.len() > 200);
@@ -4388,7 +4537,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Solid3D(s) = e {
-                    Some(s)
+                    Some(s.as_ref())
                 } else {
                     None
                 }
@@ -4409,7 +4558,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1021;
         let solid = Solid3D::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Solid3D(solid));
+        doc.push_entity(EntityType::Solid3D(Box::new(solid)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2007 should succeed");
         assert!(bytes.len() > 200);
@@ -4421,7 +4570,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Solid3D(s) = e {
-                    Some(s)
+                    Some(s.as_ref())
                 } else {
                     None
                 }
@@ -4443,7 +4592,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1015;
         let region = Region::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Region(region));
+        doc.push_entity(EntityType::Region(Box::new(region)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2000 should succeed");
 
@@ -4454,7 +4603,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Region(r) = e {
-                    Some(r)
+                    Some(r.as_ref())
                 } else {
                     None
                 }
@@ -4474,7 +4623,7 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1018;
         let body = Body::from_sat(make_sat_sample());
-        doc.push_entity(EntityType::Body(body));
+        doc.push_entity(EntityType::Body(Box::new(body)));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2004 should succeed");
 
@@ -4485,7 +4634,7 @@ mod tests {
             .entities()
             .filter_map(|e| {
                 if let EntityType::Body(b) = e {
-                    Some(b)
+                    Some(b.as_ref())
                 } else {
                     None
                 }
@@ -4505,9 +4654,9 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1024;
 
-        doc.push_entity(EntityType::Solid3D(Solid3D::from_sat(make_sat_sample())));
-        doc.push_entity(EntityType::Region(Region::from_sat(make_sat_sample())));
-        doc.push_entity(EntityType::Body(Body::from_sat(make_sat_sample())));
+        doc.push_entity(EntityType::Solid3D(Box::new(Solid3D::from_sat(make_sat_sample()))));
+        doc.push_entity(EntityType::Region(Box::new(Region::from_sat(make_sat_sample()))));
+        doc.push_entity(EntityType::Body(Box::new(Body::from_sat(make_sat_sample()))));
 
         let bytes = DwgWriter::write_to_vec(&doc).expect("write R2010 should succeed");
 

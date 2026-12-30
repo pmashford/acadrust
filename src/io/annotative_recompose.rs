@@ -100,11 +100,10 @@ pub(crate) fn recompose_annotative_objects(
         let listed_handles: HashSet<_> = listed.iter().copied().collect();
         for &(insert, layer) in shard_copies {
             let insert = Handle::new(insert);
-            if listed_handles.contains(&insert) && document.get_entity(insert).is_none() {
-                if scale_info(document, &owned, Handle::new(layer)).is_some() {
+            if listed_handles.contains(&insert) && document.get_entity(insert).is_none()
+                && scale_info(document, &owned, Handle::new(layer)).is_some() {
                     consumed.insert(Handle::new(layer));
                 }
-            }
         }
     }
     let rebuilt: HashSet<Handle> = listed
@@ -300,17 +299,6 @@ fn recompose(
     let mut object =
         mtext_pieces::whole(document, document.get_entity(first.handle)?, &first.pieces).into_owned();
     let factor = scale_factor(document, first.scale);
-    // A decomposed TEXT block holds drawing-unit copies. The rebuilt
-    // object needs the paper height, or the default context scales it twice.
-    // In-place text already owns its own height.
-    if let (Some(_), EntityType::Text(text)) = (&block, &mut object) {
-        let units = factor.filter(|f| f.is_finite() && *f > 0.0)?;
-        let height = text.height / units;
-        if !height.is_finite() || height <= 0.0 {
-            return None;
-        }
-        text.height = height;
-    }
     {
         let common = object.common_mut();
         common.handle = handle;
@@ -382,7 +370,11 @@ fn recompose(
     }
     document.remove_entities(gone.iter().copied());
     if let Some((block_name, _)) = &block {
-        document.block_records.remove(block_name);
+        if let Some(record) = document.block_records.remove(block_name) {
+            for handle in [record.handle, record.block_entity_handle, record.block_end_handle] {
+                forget(document, handle);
+            }
+        }
     }
     let mut spare = copies
         .iter()
@@ -479,6 +471,7 @@ fn annotation_scales(
     };
     for leaf in old {
         document.objects.remove(&leaf);
+        forget(document, leaf);
     }
     scales
 }
@@ -539,9 +532,7 @@ fn context_kind(
         },
         EntityType::MText(mtext) => ObjectContextKind::MText(MTextContext {
             attachment: mtext.attachment_point as i32,
-            x_axis_dir: mtext.dwg_x_direction.unwrap_or_else(|| {
-                Vector3::new(mtext.rotation.cos(), mtext.rotation.sin(), 0.0)
-            }),
+            x_axis_dir: mtext.x_direction(),
             insertion: mtext.insertion_point,
             rect_width: mtext.rectangle_width,
             rect_height: mtext.rectangle_height.unwrap_or(0.0),
@@ -750,6 +741,15 @@ fn redirect_reactors(document: &mut CadDocument, gone: &HashSet<Handle>, handle:
     }
 }
 
+/// Drop what the document keeps by handle for a record that was removed: no
+/// writer reaches it any more, and a new record can get the handle.
+fn forget(document: &mut CadDocument, handle: Handle) {
+    document.object_xdata.remove(&handle);
+    document.eed_by_handle.remove(&handle);
+    document.xdic_by_handle.remove(&handle);
+    document.reactors_by_handle.remove(&handle);
+}
+
 /// Take the rebuilt objects off the recompose record; drop the record when
 /// it lists nothing else.
 fn unlist(document: &mut CadDocument, record: Handle, rebuilt: &HashSet<Handle>) {
@@ -769,6 +769,7 @@ fn unlist(document: &mut CadDocument, record: Handle, rebuilt: &HashSet<Handle>)
     };
     if empty {
         document.objects.remove(&record);
+        forget(document, record);
         if let Some(root) = document.named_objects_dictionary_mut() {
             root.remove(RECOMPOSE_KEY);
         }
@@ -809,9 +810,11 @@ fn drop_unused_layers(document: &mut CadDocument, layers: &HashSet<Handle>) {
         .collect();
     for object in owned {
         document.objects.remove(&object);
+        forget(document, object);
     }
     for name in &names {
         if let Some(layer) = document.layers.remove(name) {
+            forget(document, layer.handle);
             document.recomposed_layers.0.push(layer.handle);
         }
     }

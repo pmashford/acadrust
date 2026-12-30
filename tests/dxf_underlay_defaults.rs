@@ -25,7 +25,7 @@ fn underlay_dxf(kind: UnderlayType) -> (String, Handle) {
     let mut underlay = Underlay::new(kind);
     underlay.flags = UnderlayDisplayFlags::ON | UnderlayDisplayFlags::MONOCHROME;
     (underlay.contrast, underlay.fade) = (60, 40);
-    let handle = doc.add_entity(EntityType::Underlay(underlay)).unwrap();
+    let handle = doc.add_entity(EntityType::Underlay(Box::new(underlay))).unwrap();
     let bytes = DxfWriter::new(&doc).write_to_vec().unwrap();
     (String::from_utf8(bytes).unwrap(), handle)
 }
@@ -35,7 +35,7 @@ fn without(text: &str, codes: &[&str]) -> Vec<u8> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<&str> = Vec::new();
     let mut inside = false;
-    for pair in lines.chunks_exact(2) {
+    for pair in lines.as_chunks::<2>().0 {
         let (code, value) = (pair[0].trim(), pair[1]);
         match code {
             "0" => inside = false,

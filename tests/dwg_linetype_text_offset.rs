@@ -3,7 +3,7 @@
 use acadrust::io::dwg::{DwgReader, DwgWriter};
 use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
 use acadrust::types::DxfVersion;
-use acadrust::{CadDocument, TableEntry};
+use acadrust::CadDocument;
 
 const VERSIONS: [DxfVersion; 3] = [DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032];
 
@@ -16,8 +16,10 @@ fn text_linetype() -> LineType {
     let mut lt = LineType::new("FENCE_TEST");
     lt.add_element(LineTypeElement::dash(10.0));
     for (length, text) in [(-2.0, "/"), (-2.0, "F")] {
-        let mut data = LineTypeComplexData::default();
-        data.content = LineTypeComplexContent::Text { text: text.into() };
+        let data = LineTypeComplexData {
+            content: LineTypeComplexContent::Text { text: text.into() },
+            ..LineTypeComplexData::default()
+        };
         lt.add_element(LineTypeElement { length, complex: Some(data) });
     }
     lt

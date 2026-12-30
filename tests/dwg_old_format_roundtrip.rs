@@ -70,7 +70,7 @@ fn a_multi_line_attribute_definition_and_its_mask_survive_a_write_and_read() {
         def.mtext_flag = MTextFlag::ConstantMultiLine;
         def.line_count = 2;
         def.embedded_mtext = Some(Box::new(masked_mtext()));
-        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
         let back = round_trip(&doc);
         let defs: Vec<_> = back.entities().filter_map(|e| if let EntityType::AttributeDefinition(a) = e { Some(a) } else { None }).collect();
         assert_eq!(defs.len(), 1, "{version:?}: one definition, not one per line");
@@ -103,7 +103,7 @@ fn data_lines(version: DxfVersion) -> CadDocument {
         def.common.owner_handle = block;
         def.insertion_point = Vector3::new(0.0, -(n as f64) * 5.0, 0.0);
         def.height = 3.0;
-        handles.push(doc.add_entity(EntityType::AttributeDefinition(def)).unwrap());
+        handles.push(doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap());
     }
     let mut dictionaries = Vec::new();
     for (n, h) in handles.iter().enumerate() {

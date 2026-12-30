@@ -101,8 +101,11 @@ fn data_field(bits: &mut Bits<'_>) -> Option<(Option<f64>, (usize, usize))> {
     matches!(bits.bit_long()?, 1 | 2).then_some((number, span))
 }
 
+/// A data field's number and the bit span of its `BD`.
+type DataField = (Option<f64>, (usize, usize));
+
 /// `BL n, n x { BL 0, field }`: each field's number and `BD` span.
-fn data_fields_of(bits: &mut Bits<'_>) -> Option<Vec<(Option<f64>, (usize, usize))>> {
+fn data_fields_of(bits: &mut Bits<'_>) -> Option<Vec<DataField>> {
     let n = usize::try_from(bits.bit_long()?).ok().filter(|n| n * 60 <= bits.remaining())?;
     (0..n)
         .map(|_| {
@@ -113,7 +116,7 @@ fn data_fields_of(bits: &mut Bits<'_>) -> Option<Vec<(Option<f64>, (usize, usize
 }
 
 /// The fields of a part definition record (see the module docs).
-fn definition_fields(data: &[u8], start: usize, end: usize) -> Option<Vec<(Option<f64>, (usize, usize))>> {
+fn definition_fields(data: &[u8], start: usize, end: usize) -> Option<Vec<DataField>> {
     let mut bits = Bits::new(data, start, end);
     for want in [80, 0, 80, 80] {
         (bits.bit_long()? == want).then_some(())?;
@@ -130,11 +133,15 @@ pub(super) fn part_fields(data: &[u8], start: usize, end: usize, strings: &[Stri
         .collect()
 }
 
+/// A number field of a part definition: (code, context, unit, bit range
+/// of the value's `BD`, value).
+pub(super) type NumberFieldSlot = (String, String, String, (usize, usize), f64);
+
 /// The number fields of a part definition, with the bit range of each
 /// value's `BD`: (code, context, unit, range, value). Empty when the record
 /// is not laid out as the module docs describe or its fields do not match
 /// the text stream's groups.
-pub(super) fn number_field_slots(data: &[u8], start: usize, end: usize, strings: &[String]) -> Vec<(String, String, String, (usize, usize), f64)> {
+pub(super) fn number_field_slots(data: &[u8], start: usize, end: usize, strings: &[String]) -> Vec<NumberFieldSlot> {
     let Some(fields) = definition_fields(data, start, end) else {
         return Vec::new();
     };
@@ -618,7 +625,7 @@ pub(crate) fn raw_at_span(data: &[u8], span: (usize, usize)) -> Option<f64> {
 /// record's head does not fit (the head's words are 10-bit `bit_long`s
 /// closing a 16-bit `bit_short` word, and the tag is 6 bits), the head
 /// here is its own read.
-
+///
 /// The network record's typed walk; see
 /// [`ToolsetEntity::network_fields`].
 #[derive(Debug, Clone, PartialEq)]
@@ -951,7 +958,7 @@ pub fn network_preview_points(data: &crate::classes::ToolsetEntity) -> Option<Ve
         // to guess; the captures have none.
         let needed = 4usize.checked_add(count.checked_mul(24)?)?;
         (needed == data.len()).then_some(())?;
-        for (index, chunk) in data[4..].chunks_exact(24).enumerate() {
+        for (index, chunk) in data[4..].as_chunks::<24>().0.iter().enumerate() {
             let le = |b: &[u8]| -> Option<f64> { Some(f64::from_le_bytes(b.try_into().ok()?)) };
             let point = Vector3::new(le(&chunk[0..8])?, le(&chunk[8..16])?, le(&chunk[16..24])?);
             (point.x.is_finite() && point.y.is_finite() && point.z.is_finite()).then_some(())?;
@@ -976,7 +983,7 @@ impl crate::classes::ToolsetEntity {
             return None;
         }
         let (data, start, end) = self.main_stream()?;
-        network_fields(&data, start, end)
+        network_fields(data, start, end)
     }
 
     /// The record's [`NetworkPreviewPoint`]s — every point of the
@@ -995,7 +1002,7 @@ mod tests {
     /// Bits as written, padded to whole bytes.
     fn bytes(bits: &str) -> Vec<u8> {
         let mut bits = bits.to_string();
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push('0');
         }
         bits.as_bytes()

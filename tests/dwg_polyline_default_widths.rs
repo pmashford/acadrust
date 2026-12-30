@@ -21,7 +21,7 @@ fn document(version: DxfVersion, widths: &[(f64, f64)], spline: bool) -> CadDocu
     let mut polyline = Polyline2D::new();
     (polyline.start_width, polyline.end_width) = (0.2, 0.1);
     if spline {
-        polyline.flags = polyline.flags | PolylineFlags::SPLINE_FIT;
+        polyline.flags |= PolylineFlags::SPLINE_FIT;
     }
     for (i, &(start, end)) in widths.iter().enumerate() {
         let mut vertex = Vertex2D::new(Vector3::new(i as f64, 0.0, 0.0));
@@ -33,7 +33,7 @@ fn document(version: DxfVersion, widths: &[(f64, f64)], spline: bool) -> CadDocu
         polyline.vertices.push(vertex);
     }
     let mut doc = CadDocument::with_version(version);
-    doc.add_entity(EntityType::Polyline2D(polyline))
+    doc.add_entity(EntityType::Polyline2D(Box::new(polyline)))
         .expect("add the polyline");
     doc
 }

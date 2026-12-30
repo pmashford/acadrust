@@ -472,6 +472,11 @@ impl QualifiedLabel {
     }
 }
 
+/// The fields an update writer carries or rewrites over a qualified
+/// corridor label: the entity's common part, the decoded body, the
+/// reference list as `(handle, flag)` pairs and the class texts.
+type CorridorQualified = (EntityCommon, QualifiedLabel, Vec<(u64, u8)>, Vec<String>);
+
 /// The qualified record behind an existing corridor feature line
 /// label: the common data, the decoded body, the reference slots and
 /// the class texts. This is the all-or-nothing gate of both edit
@@ -494,7 +499,7 @@ impl QualifiedLabel {
 fn qualified_corridor_label(
     doc: &CadDocument,
     label: Handle,
-) -> Result<(EntityCommon, QualifiedLabel, Vec<(u64, u8)>, Vec<String>), DxfError> {
+) -> Result<CorridorQualified, DxfError> {
     let Some(EntityType::Extended(x)) = doc.get_entity(label) else {
         return Err(invalid("the general segment label was not found"));
     };
@@ -1376,10 +1381,7 @@ mod tests {
             inserted_bits: body_bits - 99,
         };
         // the stage's target is a feature line — refused by kind
-        assert!(matches!(
-            add_general_segment_note(&mut doc, target, &note(183), style, style, None),
-            Err(_)
-        ));
+        add_general_segment_note(&mut doc, target, &note(183), style, style, None).unwrap_err();
         let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
         let dir = std::path::PathBuf::from(dir);
         let Ok(mut read) = DwgReader::from_file(dir.join("Survey-4D.dwg")) else { return };
@@ -1396,24 +1398,15 @@ mod tests {
         }).expect("the corpus's note records carry a figure and styles");
         // a body run of a width that is not 99 + one of the five note
         // run widths
-        assert!(matches!(
-            add_general_segment_note(&mut doc, labeled, &note(100), style, alt_style, None),
-            Err(_)
-        ));
+        add_general_segment_note(&mut doc, labeled, &note(100), style, alt_style, None).unwrap_err();
         // a ratio past the traverse
         let mut past = note(183);
         past.ratio = 100.5;
-        assert!(matches!(
-            add_general_segment_note(&mut doc, labeled, &past, style, alt_style, None),
-            Err(_)
-        ));
+        add_general_segment_note(&mut doc, labeled, &past, style, alt_style, None).unwrap_err();
         // a 0 double (the bit writer's short BD form)
         let mut zero = note(183);
         zero.anchor_point = [0.0, 7.5];
-        assert!(matches!(
-            add_general_segment_note(&mut doc, labeled, &zero, style, alt_style, None),
-            Err(_)
-        ));
+        add_general_segment_note(&mut doc, labeled, &zero, style, alt_style, None).unwrap_err();
         // the correct form writes and reads back as the figure form's
         // note layout (the written record decodes to the same values)
         let h = add_general_segment_note(&mut doc, labeled, &note(183), style, alt_style, None).unwrap();

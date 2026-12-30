@@ -141,8 +141,8 @@ pub(super) fn elements(vertices: &[Vector2], curves: &[VertexCurve]) -> Vec<Alig
     // records: the fit's fixed arc, then the floating spiral-spiral-curve
     // running to the last vertex).
     let mut steps: Vec<(bool, usize)> = Vec::new();
-    for j in 0..n {
-        if !dropped[j] {
+    for (j, &is_dropped) in dropped.iter().enumerate() {
+        if !is_dropped {
             steps.push((true, j));
         }
         if curves.get(j).map(|c| c.is_some()).unwrap_or(false) {
@@ -243,7 +243,7 @@ pub(super) fn default_style(doc: &CadDocument) -> Option<u64> {
     let tree = root_node(doc, 31)?;
     let o = object(doc, tree)?;
     let (data, start, end) = fields_of(o)?;
-    let mut b = super::super::bits::Bits::new(&data, start, end);
+    let mut b = super::super::bits::Bits::new(data, start, end);
     (b.bit_long()? == 31).then_some(())?;
     let n = usize::try_from(b.bit_long()?).ok()?;
     let keys = (0..n).map(|_| b.bit_long()).collect::<Option<Vec<_>>>()?;
@@ -436,6 +436,7 @@ fn path_of(elements: &[AlignmentElement]) -> Vec<PathPoint> {
 /// An offset profile's companion has no path (`BL 1, BL 0, BL 0` for the
 /// nodes, segment flags 48, faces `BL 2, BL 0, BL 0`) and refers to the
 /// profile and one empty soft pointer (OP01, OB01).
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the companion record it writes")]
 fn write_companion(doc: &mut CadDocument, handle: Handle, owner: Handle, tag: u32, alignment: Handle, path: &[PathPoint], name: &str, offset: bool) -> Result<(), DxfError> {
     let n = path.len();
     let first = if n == 0 { 0 } else if offset { 2 * n as i32 + 1 } else { 1 };
@@ -2929,7 +2930,8 @@ fn write_offset_alignment(doc: &mut CadDocument, parent: Handle, name: &str, off
     };
     // The pieces in station order: (stretch, parent element (none for a
     // transition), kind, bulge, own length).
-    let mut pieces: Vec<(usize, Option<i32>, AlignmentElementKind, Option<f64>, f64)> = Vec::new();
+    type OffsetPiece = (usize, Option<i32>, AlignmentElementKind, Option<f64>, f64);
+    let mut pieces: Vec<OffsetPiece> = Vec::new();
     for (si, st) in stretches.iter().enumerate() {
         if let Some(to_offset) = st.ramp {
             let (a, b) = (at(st.from, st.offset).ok_or_else(|| invalid("a transition cannot be placed"))?, at(st.to, to_offset).ok_or_else(|| invalid("a transition cannot be placed"))?);
@@ -3262,13 +3264,17 @@ pub fn add_station_equations(doc: &mut CadDocument, alignment: Handle, equations
     add_timing(doc, alignment, equations.iter().map(|(r, a, i)| (*r, None, Some((*a, *i)))).collect())
 }
 
+/// What [`add_timing`] adds at a raw station: a design speed or a station
+/// equation (ahead, increasing).
+type TimingItem = (f64, Option<f64>, Option<(f64, bool)>);
+
 /// Writes `alignment` again with design speeds (`Some` speed) or station
 /// equations (`Some` (ahead, increasing)) at the given raw stations. The
 /// equations join the alignment's table in station order wherever they
 /// fall (the application inserts them out of order the same way,
 /// 2026-12-07) and every equation's station back is recomputed over the
 /// merged table.
-fn add_timing(doc: &mut CadDocument, alignment: Handle, items: Vec<(f64, Option<f64>, Option<(f64, bool)>)>) -> Result<(), DxfError> {
+fn add_timing(doc: &mut CadDocument, alignment: Handle, items: Vec<TimingItem>) -> Result<(), DxfError> {
     let (written, profiles) = rewritable(doc, alignment, |h| super::profile::identifier(doc, h)).ok_or_else(|| invalid("the alignment is not one this crate writes"))?;
     let seed = written.common.handle.value() ^ (written.anchors.len() as u64) << 20;
     let mut extra = Vec::new();
@@ -3479,7 +3485,7 @@ pub(super) fn rewritable(doc: &CadDocument, alignment: Handle, profile_id: impl 
     let d = a.decode();
     let name = d.strings.get(3)?.clone();
     let (data, start, end) = a.main_stream()?;
-    let mut b = super::super::bits::Bits::new(&data, start, end);
+    let mut b = super::super::bits::Bits::new(data, start, end);
     for _ in 0..6 {
         b.bit_long()?;
     }
@@ -3647,6 +3653,7 @@ fn rewrite_adding(doc: &mut CadDocument, alignment: Handle, w: Written, before: 
 /// [`rewrite_adding`] with the alignment's full new timing (the update
 /// writers merge the tables themselves: an equation inserted before
 /// later ones changes the stations back they store).
+#[expect(clippy::too_many_arguments, reason = "one argument per part of the alignment record it rewrites, like `rewrite_adding`")]
 fn rewrite_with_timing(doc: &mut CadDocument, alignment: Handle, w: Written, before: &[ProfileRef], profiles: &[ProfileRef], views: Option<&[u64]>, groups: &[u64], extra: &[AlignmentAnchor], timing: Timing) -> Result<(), DxfError> {
     let bits_of = |doc: &CadDocument| -> Option<Vec<u8>> {
         match doc.get_entity(alignment)? {
@@ -3676,7 +3683,7 @@ fn rewrite_with_timing(doc: &mut CadDocument, alignment: Handle, w: Written, bef
     for p in profiles.iter().filter(|p| p.id != [0; 16] && w.anchors.iter().all(|a| a.id != p.id)) {
         anchors.push(anchor_at(&w.elements, start, PROFILE_ANCHOR, p.id, start).ok_or_else(|| invalid("the alignment's start cannot be placed"))?);
     }
-    anchors.sort_by(|a, b| a.id.cmp(&b.id));
+    anchors.sort_by_key(|a| a.id);
     // New superelevation curves replace the alignment's; the keys carry
     // the superelevation type key when the record gains its block.
     let keys = if timing.superelevation.is_empty() { &w.keys } else { &w.keys_superelevation };
@@ -4585,10 +4592,7 @@ mod subrow_update {
         };
         let mut windows: Vec<(usize, usize)> = Vec::new();
         for d in [&doc, &app] {
-            match keys_span(d) {
-                Some((lo, hi)) => windows.push((lo, hi)),
-                None => {}
-            }
+            if let Some((lo, hi)) = keys_span(d) { windows.push((lo, hi)) }
         }
         // Mask windows from both records' known identifiers: decode each
         // record's anchors and timing-with-ids via a full read.
