@@ -664,6 +664,11 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// The box of what a block draws and how far its linetypes reach, if it draws anything.
+type Reach = Option<((Vector3, Vector3), f64)>;
+/// [`Reach`] by block name.
+type ReachCache = HashMap<String, Reach>;
+
 impl Compiler<'_> {
     fn walk_block(
         &mut self,
@@ -911,7 +916,7 @@ impl Compiler<'_> {
             return Some(0);
         };
         let ctx = BoundsCtx::new(self.doc);
-        let mut block_cache: HashMap<String, Option<((Vector3, Vector3), f64)>> = HashMap::new();
+        let mut block_cache = ReachCache::new();
         let mut visiting: HashSet<String> = HashSet::new();
         visiting.insert("*model_space".to_string());
         bounds.reserve(record.entity_handles.len());
@@ -3596,9 +3601,6 @@ impl Compiler<'_> {
             Some(MTextScalar::Absolute(v)) => v.max(1e-9),
             None => base,
         };
-        // TEXT heights are cap heights; `text_advance` takes a TrueType
-        // height as the em size.
-        let cap = self.cap_ratio(&mtext.style);
         let template = Text {
             common: mtext.common.clone(),
             value: String::new(),
@@ -3701,11 +3703,11 @@ impl Compiler<'_> {
                     .filter(|v| *v > 0.0)
                     .collect();
             }
-            align = props.alignment.clone().or(align);
+            align = props.alignment.or(align);
             // Spacing is in text heights and falls between paragraphs only.
             before = props.spacing_before.map_or(before, |v| v * base);
             after = props.spacing_after.map_or(after, |v| v * base);
-            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align: align.clone(), column_break, gap: 0.0 };
+            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align, column_break, gap: 0.0 };
             let mut line = new_line(paragraph.starts_column);
             line.gap = below + before;
             below = after;
@@ -6936,6 +6938,7 @@ fn whole_pattern(
 ///
 /// With `patterns`, a curve whose pattern can be drawn stays one stroke that
 /// carries it ([`LinetypeMode::Pattern`](super::LinetypeMode::Pattern)).
+#[expect(clippy::too_many_arguments, reason = "the strokes, the line and how its pattern is drawn")]
 fn emit_chain(
     strokes: &mut Vec<Stroke>,
     points: &[Vector3],
@@ -9726,9 +9729,9 @@ impl<'a> BoundsCtx<'a> {
         block_name: &str,
         parent_layer: &str,
         parent_lt_reach: f64,
-        cache: &mut HashMap<String, Option<((Vector3, Vector3), f64)>>,
+        cache: &mut ReachCache,
         visiting: &mut HashSet<String>,
-    ) -> Option<((Vector3, Vector3), f64)> {
+    ) -> Reach {
         let key = block_name.to_ascii_lowercase();
         if parent_lt_reach == 0.0 {
             if let Some(&cached) = cache.get(&key) {
@@ -9777,9 +9780,9 @@ impl<'a> BoundsCtx<'a> {
         entity: &EntityType,
         parent_layer: &str,
         parent_lt_reach: f64,
-        cache: &mut HashMap<String, Option<((Vector3, Vector3), f64)>>,
+        cache: &mut ReachCache,
         visiting: &mut HashSet<String>,
-    ) -> Option<((Vector3, Vector3), f64)> {
+    ) -> Reach {
         let common = entity.common();
         if common.invisible {
             return None;

@@ -272,9 +272,9 @@ fn header_size(path: &Path) -> Result<(u32, u32), Option<&'static str>> {
 /// What is said of a picture that will not decode.
 fn undecoded(bytes: &[u8]) -> &'static str {
     match bytes {
-        value if value.starts_with(&[0xFF, 0xD8, 0xFF]) => "jpeg pixels were not decoded",
+        [0xFF, 0xD8, 0xFF, ..] => "jpeg pixels were not decoded",
         value if value.starts_with(b"GIF8") => "gif pixels were not decoded",
-        value if value.starts_with(&[0x89, b'P', b'N', b'G']) => "png pixels were not decoded",
+        [0x89, b'P', b'N', b'G', ..] => "png pixels were not decoded",
         value if value.starts_with(b"II*\0") || value.starts_with(b"MM\0*") => {
             "tiff pixels were not decoded"
         }
@@ -555,12 +555,12 @@ mod tests {
                 adjust(&mut image, brightness, contrast, false, 0);
                 let shift = (brightness as f32 - 50.0) / 50.0;
                 let gain = contrast as f32 / 50.0;
-                for (value, pixel) in (0..=255u8).zip(image.pixels.chunks_exact(4)) {
+                for (value, pixel) in (0..=255u8).zip(image.pixels.as_chunks::<4>().0) {
                     let was = value as f32 / 255.0;
                     let now = ((was - 0.5) * gain + 0.5 + shift * 0.5).clamp(0.0, 1.0);
                     let expected = (now * 255.0).round() as u8;
                     assert_eq!(
-                        pixel,
+                        *pixel,
                         [expected, expected, expected, value],
                         "{value} at {brightness}/{contrast}"
                     );
