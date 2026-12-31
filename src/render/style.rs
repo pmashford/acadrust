@@ -77,7 +77,8 @@ impl ViewportLayers {
                 }
             }
             if let Some(XRecordValue::Int32(weight)) = value(KnownXRecordKind::LayerViewportLineweightOverride) {
-                if let Ok(weight) = i16::try_from(weight) {
+                // -3 is the default; a layer cannot be ByLayer or ByBlock.
+                if let Some(weight) = i16::try_from(weight).ok().filter(|w| *w == -3 || *w >= 0) {
                     looks.line_weight = LineWeight::from_value(weight);
                     differs = true;
                 }
@@ -89,7 +90,9 @@ impl ViewportLayers {
                 }
             }
             if let Some(XRecordValue::Handle(handle)) = value(KnownXRecordKind::LayerViewportLinetypeOverride) {
-                if let Some(linetype) = doc.line_types.iter().find(|l| l.handle == handle) {
+                if let Some(linetype) = doc.line_types.iter().find(|l| {
+                    l.handle == handle && !l.name.eq_ignore_ascii_case("ByLayer") && !l.name.eq_ignore_ascii_case("ByBlock")
+                }) {
                     looks.line_type.clone_from(&linetype.name);
                     differs = true;
                 }
@@ -114,7 +117,8 @@ fn unpacked_color(packed: i32) -> Option<Color> {
     let [method, r, g, b] = packed.to_be_bytes();
     match method {
         0xC2 => Some(Color::Rgb { r, g, b }),
-        0xC3 if b != 0 => Some(Color::Index(b)),
+        // 256 and 257 are ByLayer and none.
+        0xC3 if [r, g] == [0, 0] && b != 0 => Some(Color::Index(b)),
         _ => None,
     }
 }
