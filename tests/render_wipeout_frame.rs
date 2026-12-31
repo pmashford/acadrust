@@ -16,10 +16,10 @@ fn triangle() -> Wipeout {
 fn scene(doc: &mut CadDocument, wipeout: Wipeout, on_sheet: bool) -> Scene {
     let mut options = CompileOptions::default();
     if on_sheet {
-        doc.add_entity_to_layout(EntityType::Wipeout(wipeout), "Layout1").unwrap();
+        doc.add_entity_to_layout(EntityType::Wipeout(Box::new(wipeout)), "Layout1").unwrap();
         options.space = DisplaySpace::Layout("Layout1".to_string());
     } else {
-        doc.add_entity(EntityType::Wipeout(wipeout)).unwrap();
+        doc.add_entity(EntityType::Wipeout(Box::new(wipeout))).unwrap();
     }
     compile(doc, &options)
 }
@@ -88,7 +88,7 @@ fn the_frame_is_drawn_in_the_turn_of_the_wipeout() {
     let mut doc = CadDocument::new();
     let line = |y| EntityType::Line(Line::from_coords(-10.0, y, 0.0, 50.0, y, 0.0));
     doc.add_entity_to_layout(line(10.0), "Layout1").unwrap();
-    let mask = doc.add_entity_to_layout(EntityType::Wipeout(triangle()), "Layout1").unwrap();
+    let mask = doc.add_entity_to_layout(EntityType::Wipeout(Box::new(triangle())), "Layout1").unwrap();
     doc.add_entity_to_layout(line(12.0), "Layout1").unwrap();
     let options = CompileOptions { space: DisplaySpace::Layout("Layout1".to_string()), ..CompileOptions::default() };
     let scene = compile(&doc, &options);
