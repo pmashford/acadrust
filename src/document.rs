@@ -2757,6 +2757,16 @@ impl CadDocument {
             .unwrap_or(1)
     }
 
+    /// OLE frame mode of the drawing (OLEFRAME): 0 = hidden, 1 = displayed and
+    /// plotted, 2 = displayed but not plotted, which is what a drawing that
+    /// does not say has.
+    pub fn ole_frame(&self) -> i16 {
+        self.drawing_variable("OLEFRAME")
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|mode| (0..=2).contains(mode))
+            .unwrap_or(2)
+    }
+
     /// Sets the wipeout frame mode of the drawing (see [`Self::wipeout_frame`]),
     /// creating the `ACAD_WIPEOUT_VARS` object when the drawing has none.
     pub fn set_wipeout_frame(&mut self, mode: i16) {

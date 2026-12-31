@@ -2320,6 +2320,137 @@ fn viewport_clip_boundary_replaces_the_rectangle() {
     }));
 }
 
+/// Model space seen through a viewport whose outline goes round a
+/// hole: out along a bridge, round the hole, and back along the same bridge.
+#[test]
+fn viewport_boundary_with_a_bridged_hole_leaves_only_the_hole_out() {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Line(Line::from_coords(-20.0, 1.0, 0.0, 20.0, 1.0, 0.0))).unwrap();
+    let mut boundary = LwPolyline::new();
+    boundary.is_closed = true;
+    boundary.vertices = [
+        (10.0, 10.0),
+        (10.0, 0.0),
+        // The bridge to the hole, the hole, and the bridge back.
+        (4.0, 0.5),
+        (4.0, 3.0),
+        (-3.0, 3.0),
+        (-3.0, -3.0),
+        (4.0, -3.0),
+        (4.0, 0.5),
+        (10.0, 0.0),
+        (10.0, -10.0),
+        (-10.0, -10.0),
+        (-10.0, 10.0),
+    ]
+    .map(|(x, y)| LwVertex::new(Vector2::new(x, y)))
+    .to_vec();
+    let boundary_handle = doc.add_entity_to_layout(EntityType::LwPolyline(boundary), "Layout1").unwrap();
+    let mut viewport = model_window(Vector3::ZERO, 40.0, 40.0, 40.0);
+    viewport.clip_boundary_handle = boundary_handle;
+    viewport.status.non_rectangular_clipping = true;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1").unwrap();
+
+    let scene = compile(&doc, &layout("Layout1"));
+    let mut shown: Vec<_> = two_point_strokes(&scene)
+        .into_iter()
+        .filter(|stroke| stroke.points.iter().all(|p| (p.y - 1.0).abs() < 1e-6))
+        .map(|stroke| (stroke.points[0].x.min(stroke.points[1].x), stroke.points[0].x.max(stroke.points[1].x)))
+        .collect();
+    shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let joined = shown.iter().fold(Vec::<(f64, f64)>::new(), |mut all, s| {
+        match all.last_mut() {
+            Some(last) if (last.1 - s.0).abs() < 1e-6 => last.1 = s.1,
+            _ => all.push(*s),
+        }
+        all
+    });
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    assert!(joined.len() == 2 && near(joined[0], (-10.0, -3.0)) && near(joined[1], (4.0, 10.0)), "{joined:?}");
+}
+
+/// A layer can have a colour, lineweight, linetype and transparency of its own
+/// in one viewport (AutoCAD's VP Color and the rest): that viewport draws
+/// what is ByLayer with them, and nothing else does.
+#[test]
+fn a_layers_viewport_overrides_draw_in_that_viewport_alone() {
+    use crate::objects::{KnownXRecordKind as Kind, XRecordValue};
+    let mut doc = doc();
+    doc.header.lineweight_display = true;
+    add_dashed(&mut doc);
+    let mut layer = Layer::new("Walls");
+    layer.color = Color::RED;
+    layer.line_weight = LineWeight::Value(50);
+    layer.set_handle(doc.allocate_handle());
+    let layer_handle = layer.handle;
+    doc.layers.add(layer).unwrap();
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+    line.common.layer = "Walls".to_string();
+    doc.add_entity(EntityType::Line(line.clone())).unwrap();
+    // Its own colour and lineweight win over the viewport's.
+    line.start.y = 2.0;
+    line.end.y = 2.0;
+    line.common.color = Color::BLUE;
+    line.common.line_weight = LineWeight::Value(100);
+    line.common.linetype = "Continuous".to_string();
+    doc.add_entity(EntityType::Line(line.clone())).unwrap();
+    // On the paper, the layer is itself.
+    line.common = EntityCommon { layer: "Walls".to_string(), ..EntityCommon::default() };
+    line.start.y = -30.0;
+    line.end.y = -30.0;
+    doc.add_entity_to_layout(EntityType::Line(line), "Layout1").unwrap();
+    let mut views = Vec::new();
+    for x in [0.0, 100.0] {
+        let viewport = model_window(Vector3::new(x, 0.0, 0.0), 20.0, 20.0, 20.0);
+        views.push(doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1").unwrap());
+    }
+    let dashed = doc.allocate_handle();
+    doc.line_types.get_mut("DASHED").unwrap().set_handle(dashed);
+    // Colours are packed as in the file: 0xC3 an index, 0xC2 red, green, blue.
+    for (kind, value) in [
+        (Kind::LayerViewportColorOverride, XRecordValue::Int32(0xC300_0003_u32 as i32)),
+        (Kind::LayerViewportLineweightOverride, XRecordValue::Int32(18)),
+        (Kind::LayerViewportLinetypeOverride, XRecordValue::Handle(dashed)),
+        (Kind::LayerViewportAlphaOverride, XRecordValue::Int32(0x0200_007F)),
+    ] {
+        assert!(doc.set_layer_viewport_override(layer_handle, kind, views[1], value));
+    }
+
+    let look = |doc: &CadDocument, low: f64, y: f64| {
+        let scene = compile(doc, &layout("Layout1"));
+        let on: Vec<_> = scene
+            .strokes
+            .iter()
+            .filter(|s| s.style.layer == "Walls" && s.points.iter().all(|p| (p.y - y).abs() < 1e-6 && p.x > low - 1.0 && p.x < low + 9.0))
+            .collect();
+        let style = &on.first().expect("drawn").style;
+        (style.rgb, style.lineweight_mm, (style.opacity * 100.0).round(), on.len() > 1 || on[0].pattern.is_some())
+    };
+    assert_eq!(look(&doc, 0.0, 0.0), ([255, 0, 0], 0.5, 100.0, false), "the other viewport");
+    assert_eq!(look(&doc, 100.0, 0.0), ([0, 255, 0], 0.18, 50.0, true), "the viewport");
+    assert_eq!(look(&doc, 100.0, 2.0), ([0, 0, 255], 1.0, 50.0, false), "an object's own");
+    assert_eq!(look(&doc, 0.0, -30.0), ([255, 0, 0], 0.5, 100.0, false), "the paper");
+
+    let rgb = XRecordValue::Int32(0xC20A_141E_u32 as i32);
+    assert!(doc.set_layer_viewport_override(layer_handle, Kind::LayerViewportColorOverride, views[1], rgb));
+    assert_eq!(look(&doc, 100.0, 0.0).0, [10, 20, 30]);
+
+    // What a layer cannot have is no override: colour "none" (257), a
+    // lineweight or linetype ByLayer.
+    let by_layer = doc.allocate_handle();
+    doc.line_types.get_mut("ByLayer").unwrap().set_handle(by_layer);
+    for (kind, value) in [
+        (Kind::LayerViewportColorOverride, XRecordValue::Int32(0xC300_0101_u32 as i32)),
+        (Kind::LayerViewportLineweightOverride, XRecordValue::Int32(-1)),
+        (Kind::LayerViewportLinetypeOverride, XRecordValue::Handle(by_layer)),
+        (Kind::LayerViewportAlphaOverride, XRecordValue::Int32(0x0200_00FF)),
+    ] {
+        assert!(doc.set_layer_viewport_override(layer_handle, kind, views[1], value));
+    }
+    doc.layers.get_mut("Walls").unwrap().line_type = "DASHED".to_string();
+    assert_eq!(look(&doc, 100.0, 0.0), ([255, 0, 0], 0.5, 100.0, true), "as the layer is");
+}
+
 #[test]
 fn viewport_freeze_hides_only_the_model_picture() {
     let mut doc = doc();
@@ -5948,6 +6079,51 @@ fn genuine_text_and_shape_marks_still_draw() {
 }
 
 #[test]
+fn a_shape_mark_is_drawn_from_its_own_file_when_two_styles_share_a_name() {
+    // A drawing with xrefs holds one shape style called "SHAPE|REF" for each
+    // shape file of theirs.
+    let mut doc = doc();
+    let mut handles = Vec::new();
+    for file in ["other.shp", "marks.shp"] {
+        let mut shapes = TextStyle::new("SHAPE|REF");
+        shapes.font_file = file.to_string();
+        shapes.is_shape_file = true;
+        shapes.set_handle(doc.allocate_handle());
+        handles.push(shapes.handle);
+        doc.text_styles.add_allow_duplicate(shapes);
+    }
+    for (i, (name, style)) in ["OTHER", "MARKS"].into_iter().zip(handles).enumerate() {
+        let mut dash = LineTypeElement::dash(4.0);
+        dash.complex = Some(crate::tables::LineTypeComplexData {
+            content: crate::tables::LineTypeComplexContent::Shape { shape_number: 65 },
+            style_handle: style,
+            scale: 6.0,
+            source_flags: 0x04,
+            ..crate::tables::LineTypeComplexData::default()
+        });
+        add_linetype(&mut doc, name, vec![dash]);
+        let y = i as f64 * 100.0;
+        let mut line = Line::from_coords(0.0, y, 0.0, 24.0, y, 0.0);
+        line.common.linetype = name.to_string();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    // Only one of the two files is there.
+    let mut options = CompileOptions::default();
+    options.font_files.push((
+        "marks.shp".to_string(),
+        b"*0,4,TEST\n6,2,0,0\n*65,12,A\n1,8,(4,6),8,(4,-6),2,8,(2,0),0\n".to_vec(),
+    ));
+    let scene = compile(&doc, &options);
+    let above = |y: f64| {
+        let points = scene.strokes.iter().flat_map(|stroke| &stroke.points);
+        points.filter(|p| p.y > y + 1.0 && p.y < y + 50.0).count()
+    };
+    assert_eq!(above(0.0), 0, "drawn from the other style's file");
+    assert!(above(100.0) > 0, "the shape is not drawn");
+    assert_eq!(scene.missing_fonts, ["other.shp"]);
+}
+
+#[test]
 fn shape_mark_in_a_truetype_style_emits_no_empty_glyph_run() {
     // A TrueType font has no shape numbers: whatever the mark, no glyph run
     // without text reaches the scene.
@@ -6297,6 +6473,40 @@ fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
     assert_eq!(lines(8.10), 2);
 }
 
+
+#[test]
+fn lineweights_are_scaled_when_asked() {
+    let mut doc = doc();
+    doc.header.lineweight_display = true;
+    for weight in [LineWeight::Value(50), LineWeight::Default] {
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.line_weight = weight;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let options = CompileOptions { lineweight_scale: 0.5, ..CompileOptions::default() };
+    let widths: Vec<f64> = compile(&doc, &options).strokes.iter().map(|s| s.style.lineweight_mm).collect();
+    assert_eq!(widths, [0.25, 0.125]);
+}
+
+/// Measured in BricsCAD V27 at heights 1, 5 and 100: up to a tenth of the text
+/// height the width is no width, and just above it each word has a line.
+#[test]
+fn bricscad_does_not_wrap_text_to_a_tenth_of_its_height() {
+    let wide = |width: f64, as_bricscad: bool| {
+        let mut doc = doc();
+        let mut mtext = MText::with_value("BRUCE HIGHWAY", Vector3::ZERO).with_height(5.0);
+        mtext.rectangle_width = width;
+        doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+        let options = CompileOptions { as_bricscad, solid_style: SolidStyle::Wireframe, ..CompileOptions::default() };
+        let scene = compile(&doc, &options);
+        let ys = || scene.strokes.iter().flat_map(|s| &s.points).map(|p| p.y);
+        assert!(ys().count() > 0, "nothing drawn");
+        ys().fold(f64::MIN, f64::max) - ys().fold(f64::MAX, f64::min) < 6.0
+    };
+    assert!(wide(0.0, true) && wide(0.06, true) && wide(0.5, true), "one line");
+    assert!(!wide(0.55, true), "wrapped");
+    assert!(!wide(0.06, false), "the library's own reading");
+}
 
 #[test]
 fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
