@@ -128,9 +128,13 @@ fn label(bits: &mut Bits<'_>) -> Option<SectionDataBandLabel> {
     Some(SectionDataBandLabel { keys, run, ids })
 }
 
+/// A group's settings: its words, doubles, stagger, range and band number
+/// (see [`SectionDataBandGroup`]).
+type BandSettings = ((u32, u32), [f64; 4], u32, (u32, f64, f64), i32);
+
 /// The settings after the labels (the standard label settings with no
 /// keys of its own), the range and the band number.
-fn settings(bits: &mut Bits<'_>) -> Option<((u32, u32), [f64; 4], u32, (u32, f64, f64), i32)> {
+fn settings(bits: &mut Bits<'_>) -> Option<BandSettings> {
     (bits.bit_long()? == 0).then_some(())?;
     let words = (bits.bit_long()? as u32, bits.bit_long()? as u32);
     // The standard label settings' doubles: the anchor value and the
@@ -153,7 +157,7 @@ pub(super) fn group(data: &[u8], start: usize, end: usize) -> Option<SectionData
     header(&mut bits, &mut guid)?;
     let labels = (0..bits.bit_long()?).map(|_| label(&mut bits)).collect::<Option<Vec<_>>>()?;
     let (words, doubles, stagger, range, band) = settings(&mut bits)?;
-    (bits.bit()? == false).then_some(())?;
+    (!bits.bit()?).then_some(())?;
     (bits.bit_short()? == 0x04BE && bits.remaining() == 0).then_some(())?;
     Some(SectionDataBandGroup { labels, words, doubles, stagger, range, band, guid })
 }
@@ -165,7 +169,7 @@ mod tests {
     /// Bits as written, padded to whole bytes.
     fn bytes(bits: &str) -> Vec<u8> {
         let mut bits = bits.to_string();
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push('0');
         }
         bits.as_bytes()

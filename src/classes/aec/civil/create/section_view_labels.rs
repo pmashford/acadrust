@@ -76,6 +76,7 @@ fn is_section_view(doc: &CadDocument, view: Handle) -> bool {
 /// reader's own byte form (a length other than
 /// `run_bits.div_ceil(8)` bytes, or padding bits in the last byte — a
 /// run the reader would read back as different bytes).
+#[expect(clippy::too_many_arguments, reason = "the checks two label classes share, each passing the parts of its own record")]
 fn qualify(
     doc: &CadDocument,
     view: Handle,
@@ -543,7 +544,7 @@ mod tests {
                 let style = if depth { Handle::new(0) } else { Handle::new(refs[7].0) };
                 let off = (!depth).then(|| a.offset_elevation_label().unwrap());
                 let dep = depth.then(|| a.section_view_depth_label().unwrap());
-                typed.push((off.unwrap_or_else(|| corpus_offset()), dep, view, collector, style, layer));
+                typed.push((off.unwrap_or_else(corpus_offset), dep, view, collector, style, layer));
             }
             assert_eq!(typed.len(), count, "{file}: the corpus's label census");
             let source_bodies = class_bodies(&doc, class);

@@ -53,7 +53,7 @@ fn picture(boundary: ClipBoundary) -> RasterImage {
 fn draw(image: RasterImage) -> Scene {
     let _file = TempFile(image.file_path.clone().into());
     let mut document = CadDocument::new();
-    document.add_entity(EntityType::RasterImage(image)).unwrap();
+    document.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
     compile(&document, &CompileOptions::default())
 }
 

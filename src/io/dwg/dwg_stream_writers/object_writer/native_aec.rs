@@ -303,10 +303,19 @@ impl DwgObjectWriter<'_> {
         type_code: i16,
         handle: Handle,
         owner: Handle,
+        reactors: &[Handle],
         body: NewClassBody,
     ) -> (Vec<u8>, i64) {
-        self.write_common_non_entity_data(type_code, handle, owner, &[owner], &None);
+        self.write_common_non_entity_data(type_code, handle, owner, reactors, &None);
         self.write_new_class_body(body, Vec::new(), handle, None);
+        self.finish_aec_record()
+    }
+
+    /// An entity record that has not been stored before, with its class body.
+    #[cfg(feature = "aec")]
+    pub(crate) fn new_aec_entity(&mut self, type_code: i16, common: &EntityCommon, body: NewClassBody) -> (Vec<u8>, i64) {
+        self.entity_preamble(type_code, common);
+        self.write_new_class_body(body, Vec::new(), common.handle, None);
         self.finish_aec_record()
     }
 
@@ -501,6 +510,7 @@ impl DwgObjectWriter<'_> {
     /// record the application saved with a relative owner chunk, and the
     /// chunk is part of the bytes the captures prove.
     #[cfg(feature = "civil")]
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the object header it writes, plus the body writer")]
     pub(crate) fn encode_civil_object_with_owner_form(
         &mut self,
         type_code: i16,

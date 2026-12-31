@@ -60,8 +60,10 @@ fn drawing() -> (CadDocument, Handle) {
     data.dwg_handle_bits = handle_bits;
     data.dwg_type_code = class_number;
     data.dwg_source_version = Some(doc.version);
-    let mut common = EntityCommon::default();
-    common.handle = original;
+    let common = EntityCommon {
+        handle: original,
+        ..EntityCommon::default()
+    };
     let handle = doc
         .add_entity(EntityType::Extended(Box::new(ExtendedEntity {
             common,
@@ -400,7 +402,7 @@ fn dxf_export_omits_arch_objects_without_a_dxf_body() {
         .unwrap()
         .read()
         .unwrap();
-    assert!(saved.objects.get(&handle).is_none());
+    assert!(!saved.objects.contains_key(&handle));
     let ObjectType::Dictionary(dictionary) = &saved.objects[&root] else {
         panic!()
     };
@@ -440,7 +442,7 @@ fn dxf_export_drops_xdata_handles_that_point_at_omitted_arch_objects() {
         .map(|pair| pair[1])
         .collect();
     assert!(
-        !handles.iter().any(|value| *value == "1000"),
+        !handles.contains(&"1000"),
         "omitted Arch handle was written: {handles:?}"
     );
     assert!(

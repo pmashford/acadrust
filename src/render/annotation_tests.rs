@@ -156,7 +156,7 @@ fn text_kind(x: f64, y: f64, rotation: f64) -> ObjectContextKind {
 fn text(x: f64, y: f64) -> EntityType {
     let mut text = Text::with_value("HHHH", Vector3::new(x, y, 0.0));
     text.height = 2.0;
-    EntityType::Text(text)
+    EntityType::Text(Box::new(text))
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn centred_text_is_centred_on_its_representations_alignment_point() {
         insertion: Vector2::new(-0.4, y),
         alignment: Vector2::new(x, y),
     };
-    let owner = sheet.annotative(EntityType::Text(centred), vec![(s500, at(100.0, 100.0)), (s2000, at(400.0, 300.0))]);
+    let owner = sheet.annotative(EntityType::Text(Box::new(centred)), vec![(s500, at(100.0, 100.0)), (s2000, at(400.0, 300.0))]);
     let (low, high) = extent(&sheet.show_at(s2000), owner);
     assert!(((low.x + high.x) * 0.5 - 400.0).abs() < 4.0, "{low:?} {high:?}");
     assert!((low.y - 300.0).abs() < 2.0, "{low:?} {high:?}");
@@ -304,6 +304,35 @@ fn mtext_heights_written_into_the_text_scale_with_it() {
     let owner = sheet.annotative(EntityType::MText(Box::new(mtext)), vec![(s500, at.clone()), (s2000, at)]);
     let (low, high) = extent(&sheet.show_at(s2000), owner);
     assert!(high.y - low.y > 9.5, "3 becomes 12: {low:?} {high:?}");
+}
+
+/// A paragraph that runs straight up a wall has no angle seen from above. From there only the height of its letters is
+/// seen, not the length of its line.
+#[test]
+fn mtext_runs_up_a_wall_at_every_scale() {
+    let mut sheet = sheet();
+    let (s500, s2000) = (sheet.s500, sheet.s2000);
+    let mut mtext = MText::with_value("HHHH", Vector3::new(100.0, 100.0, 0.0));
+    mtext.height = 2.0;
+    mtext.normal = -Vector3::UNIT_Y;
+    mtext.dwg_x_direction = Some(Vector3::UNIT_Z);
+    let at = ObjectContextKind::MText(MTextContext {
+        attachment: 1,
+        x_axis_dir: Vector3::UNIT_Z,
+        insertion: Vector3::new(100.0, 100.0, 0.0),
+        rect_width: 0.0,
+        rect_height: 0.0,
+        extents_width: 0.0,
+        extents_height: 0.0,
+        column_type: 0,
+        columns: None,
+    });
+    let owner = sheet.annotative(EntityType::MText(Box::new(mtext)), vec![(s500, at.clone()), (s2000, at)]);
+    for (scale, height) in [(s500, 2.0), (s2000, 8.0)] {
+        let (low, high) = extent(&sheet.show_at(scale), owner);
+        assert!((high.x - low.x - height).abs() < 0.5, "{height} tall: {low:?} {high:?}");
+        assert!(high.y - low.y < 1e-9, "in its wall: {low:?} {high:?}");
+    }
 }
 
 fn dimension_block(doc: &mut CadDocument, name: &str, x: f64) -> Handle {
@@ -450,7 +479,7 @@ fn a_leader_draws_the_vertices_and_arrow_of_the_viewports_scale() {
             endpoint_projection: Vector3::ZERO,
         })
     };
-    let owner = sheet.annotative(EntityType::Leader(leader), vec![(s500, at(150.0)), (s2000, at(400.0))]);
+    let owner = sheet.annotative(EntityType::Leader(Box::new(leader)), vec![(s500, at(150.0)), (s2000, at(400.0))]);
     let near = sheet.show_at(s500);
     let (low, high) = extent(&near, owner);
     assert!((high.x - 150.0).abs() < 0.5, "{low:?} {high:?}");
@@ -475,7 +504,7 @@ fn a_tolerance_is_placed_and_sized_for_the_viewports_scale() {
         location: Vector3::new(x, 100.0, 0.0),
         horizontal_direction: Vector3::UNIT_X,
     };
-    let owner = sheet.annotative(EntityType::Tolerance(frame), vec![(s500, at(100.0)), (s2000, at(500.0))]);
+    let owner = sheet.annotative(EntityType::Tolerance(Box::new(frame)), vec![(s500, at(100.0)), (s2000, at(500.0))]);
     let (low, high) = extent(&sheet.show_at(s500), owner);
     let small = high.y - low.y;
     assert!((low.x - 100.0).abs() < 2.0 && (small - 2.0).abs() < 0.6, "{low:?} {high:?}");
@@ -576,7 +605,7 @@ fn a_leaders_dimscale_override_does_not_size_its_arrow() {
         insertion_offset: Vector3::ZERO,
         endpoint_projection: Vector3::ZERO,
     });
-    let owner = sheet.annotative(EntityType::Leader(leader), vec![(s500, context)]);
+    let owner = sheet.annotative(EntityType::Leader(Box::new(leader)), vec![(s500, context)]);
     let (low, high) = extent(&sheet.show_at(s500), owner);
     let height = high.y - low.y;
     // An arrow 2 long is a third of that across.
@@ -604,7 +633,7 @@ fn a_leader_too_short_for_its_arrow_at_the_viewports_scale_is_drawn_without_one(
             endpoint_projection: Vector3::ZERO,
         })
     };
-    let owner = sheet.annotative(EntityType::Leader(leader), vec![(s500, context()), (s2000, context())]);
+    let owner = sheet.annotative(EntityType::Leader(Box::new(leader)), vec![(s500, context()), (s2000, context())]);
     let (low, high) = extent(&sheet.show_at(s500), owner);
     assert!(high.y - low.y > 0.3, "with its arrow: {low:?} {high:?}");
     let (low, high) = extent(&sheet.show_at(s2000), owner);
@@ -623,7 +652,7 @@ fn a_label_inside_a_reference_is_drawn_where_its_scale_puts_it() {
     label.common_mut().owner_handle = block;
     let label = sheet.annotative(label, vec![(s500, text_kind(100.0, 100.0, 0.0)), (s2000, text_kind(9000.0, 9000.0, 0.0))]);
     let insert = crate::entities::Insert::new("XR", Vector3::ZERO);
-    sheet.doc.add_entity(EntityType::Insert(insert)).unwrap();
+    sheet.doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     // The window is on the 1:2000 copy; the stored one is far outside it.
     let viewport = sheet.viewport;
     let Some(EntityType::Viewport(v)) = sheet.doc.get_entity_mut(viewport) else {
@@ -648,7 +677,7 @@ fn text_matching_the_layout_stays_level_in_a_reference_placed_turned() {
     label.common_mut().extended_data.add_record(orientation);
     let label = sheet.annotative(label, vec![(s500, text_kind(100.0, 100.0, 0.0))]);
     let insert = crate::entities::Insert::new("XR", Vector3::ZERO).with_rotation(0.7);
-    sheet.doc.add_entity(EntityType::Insert(insert)).unwrap();
+    sheet.doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let (low, high) = extent(&sheet.show_at(s500), label);
     assert!(high.y - low.y < 2.6, "level: {low:?} {high:?}");
 }

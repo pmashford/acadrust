@@ -101,7 +101,7 @@ fn parabola_a(param: i32, value: f64, sag: bool) -> Option<f64> {
         0x2002 => value / 100.0,
         _ => return None,
     };
-    (k > 0.0 && k.is_finite()).then(|| if sag { 1.0 } else { -1.0 } / (200.0 * k))
+    (k > 0.0 && k.is_finite()).then_some(if sag { 1.0 } else { -1.0 } / (200.0 * k))
 }
 
 fn sag_or_crest(flag: i32) -> Option<bool> {
@@ -687,7 +687,7 @@ pub(super) fn criteria_bits(data: &[u8], start: usize, end: usize) -> Option<[bo
 pub(super) fn keys_with_values(data: &[u8], start: usize, end: usize) -> Option<Vec<(u32, super::alignment::KeyValue)>> {
     let mut bits = Bits::new(data, start, end);
     (super::alignment::class_header(&mut bits)? == super::alignment::KEYED).then_some(())?;
-    let n = usize::try_from(bits.bits_value(8)?).ok()?;
+    let n = usize::from(bits.bits_value(8)?);
     (0..n).map(|_| super::alignment::read_key(&mut bits)).collect()
 }
 
@@ -792,6 +792,10 @@ pub struct OffsetProfile {
     pub anchors: Vec<(f64, [u8; 16])>,
 }
 
+/// An offset profile's data as [`after_entities`] reads it: its slope,
+/// its entity map and its parent anchors (see [`OffsetProfile`]).
+type OffsetData = (f64, Vec<(i32, Vec<i32>)>, Vec<(f64, [u8; 16])>);
+
 /// After a design profile's entity list: `2 bits 10`, its identifier (16
 /// bytes), then (`OFFSET_PRE`, `BD slope`, `OFFSET_MID`)
 ///
@@ -806,7 +810,7 @@ pub struct OffsetProfile {
 ///
 /// (a layout profile: slope 0 and every list empty). Returns the
 /// identifier and the offset data (`None` without regions).
-pub(super) fn after_entities(data: &[u8], start: usize, end: usize) -> Option<([u8; 16], Option<(f64, Vec<(i32, Vec<i32>)>, Vec<(f64, [u8; 16])>)>)> {
+pub(super) fn after_entities(data: &[u8], start: usize, end: usize) -> Option<([u8; 16], Option<OffsetData>)> {
     let (_, list) = section(data, start, end)?;
     let (_, at) = record_list_at(data, list, end)?;
     let mut bits = Bits::new(data, at, end);
@@ -881,9 +885,13 @@ pub(super) fn offset_profile(data: &[u8], start: usize, end: usize) -> Option<Of
     Some(OffsetProfile { source: 0, slope: slope?, offset: own[4], parent_length, entity_map, anchors })
 }
 
+/// A design profile's entity: id, kind, the points at its start, middle
+/// station and end, and its curve.
+type EntityPoints = (i32, ProfilePiece, [Vector2; 3], ProfileCurve);
+
 /// A design profile's entities in link order, run after run: id, kind, the
 /// points at its start, middle station and end, and its curve.
-pub(super) fn entity_points(data: &[u8], start: usize, end: usize) -> Option<Vec<(i32, ProfilePiece, [Vector2; 3], ProfileCurve)>> {
+pub(super) fn entity_points(data: &[u8], start: usize, end: usize) -> Option<Vec<EntityPoints>> {
     let mut out = Vec::new();
     for run in runs(data, start, end) {
         let segments = solve(&run)?;
@@ -1466,7 +1474,7 @@ pub(super) fn graph_head(bits: &mut Bits<'_>) -> Option<i32> {
             bits.pos += 128;
             Some(closed)
         }
-        _ => return None,
+        _ => None,
     }
 }
 
@@ -1811,23 +1819,23 @@ pub(super) fn curve_minimum_k(data: &[u8], start: usize, end: usize) -> Vec<Curv
         .collect()
 }
 
-/// The `AECC_PROFILE_VIEW` class body (`AeccDbGraphProfile`), read as a
-/// typed walk from the class body's first bit: the decode-model ruling of
-/// PR #1646. The walk arrives at the graph-list count by position; it is
-/// never scanned for.
-///
-/// The walk is pinned. Its fields are `bit_short`s whose length and value
-/// are fixed by the four captured delete records (the view at handle
-/// `476F` in `ENTDEL_d9pipe_1/2` and `ENTDEL_d9structure_1/2`): the
-/// records' selector bits are identical in all four, and every row's
-/// value but the graph-list count is constant. Fields whose meaning is
-/// not studied keep their measured shape and value; nothing is invented.
-/// The head is [`graph_head`]'s shape with one difference: these records
-/// close the head's second value in a 16-bit word (`bit_short`), where
-/// [`graph_head`] reads a 32-bit `bit_long` and fails. The run between
-/// the two row tables closes no field walk (every field form the crate
-/// reads dead-ends there), so it is skipped by length, the way
-/// `alignment::read_keys` skips its 65-bit run.
+// The `AECC_PROFILE_VIEW` class body (`AeccDbGraphProfile`), read as a
+// typed walk from the class body's first bit: the decode-model ruling of
+// PR #1646. The walk arrives at the graph-list count by position; it is
+// never scanned for.
+//
+// The walk is pinned. Its fields are `bit_short`s whose length and value
+// are fixed by the four captured delete records (the view at handle
+// `476F` in `ENTDEL_d9pipe_1/2` and `ENTDEL_d9structure_1/2`): the
+// records' selector bits are identical in all four, and every row's
+// value but the graph-list count is constant. Fields whose meaning is
+// not studied keep their measured shape and value; nothing is invented.
+// The head is [`graph_head`]'s shape with one difference: these records
+// close the head's second value in a 16-bit word (`bit_short`), where
+// [`graph_head`] reads a 32-bit `bit_long` and fails. The run between
+// the two row tables closes no field walk (every field form the crate
+// reads dead-ends there), so it is skipped by length, the way
+// `alignment::read_keys` skips its 65-bit run.
 
 /// One pinned row of the view body walk: a `bit_short` and the length
 /// and value it must take.

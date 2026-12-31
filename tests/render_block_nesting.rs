@@ -99,7 +99,7 @@ fn a_leader_in_its_own_arrow() {
             let mut leader = Leader::two_point(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
             leader.dimension_style = "L".to_string();
             leader.common.owner_handle = owner;
-            document.add_entity(EntityType::Leader(leader)).unwrap();
+            document.add_entity(EntityType::Leader(Box::new(leader))).unwrap();
         }
         draw(&document);
     });

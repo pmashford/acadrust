@@ -255,6 +255,7 @@ pub(super) fn write_line(doc: &mut CadDocument, l: &Line) -> Result<Handle, DxfE
 /// lineweight, linetype ByBlock; no class data. With these the collection
 /// (style tree key 0xCD5) and its default style (id 30) equal WL13's
 /// records apart from the dates and the users.
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the style record it writes, as the other style writers take them")]
 fn line_style(doc: &mut CadDocument, handle: Handle, owner: Handle, id: i32, children: &[(i32, Handle)], own: u64, layer: u64, by_block: u64) -> Result<(), DxfError> {
     let c = |index: i32, visible: bool| Component { index, visible, color: Color::ByLayer, lineweight: -1, linetype: by_block, scale: 1.0 };
     let lists = [vec![c(0, true), c(1, false)], vec![c(0, false), c(1, false)], Vec::new(), Vec::new()];
@@ -383,7 +384,7 @@ pub(super) fn read_group(doc: &CadDocument, group: Handle) -> Option<Group> {
     let is_line = |h: u64| arch(doc, Handle::new(h)).is_some_and(|l| l.dxf_name == "AECC_SAMPLE_LINE");
     let n = middle.iter().take_while(|h| is_line(**h)).count();
     let rest = &middle[n..];
-    (rest.len() % 2 == 0).then_some(())?;
+    rest.len().is_multiple_of(2).then_some(())?;
     let sources: Vec<(u64, u64)> = rest.chunks(2).map(|c| (c[0], c[1])).collect();
     let strings = a.decode().strings;
     let mut want = vec![String::new()];
@@ -927,7 +928,7 @@ fn sections_count_slot(data: &ToolsetEntity) -> Option<(usize, i32)> {
     } else {
         return None;
     };
-    crate::classes::aec::civil::sample_lines::sections_count_at(&stream, start, end)
+    crate::classes::aec::civil::sample_lines::sections_count_at(stream, start, end)
 }
 
 /// Decrements the packed `BL` at the payload's bit offset `at` by `by`,
@@ -1594,6 +1595,92 @@ pub fn remove_sample_line_group(doc: &mut CadDocument, group: Handle) -> Result<
     Ok(())
 }
 
+/// Writes the group's record again with one text more than the create
+/// form keeps, so [`read_group`] refuses it and the update writer treats
+/// it as the application's save form.
+#[cfg(test)]
+fn application_form_group(doc: &mut CadDocument, g: Handle) {
+    let group = read_group(doc, g).unwrap();
+    assert!(group.sources.is_empty() && group.plots.is_empty());
+    let mut refs = vec![soft_pointer(0), Ref(DwgReferenceType::HardOwnership, 0), hard_pointer(group.alignment), hard_pointer(0)];
+    refs.extend(group.lines.iter().map(|&l| soft_pointer(l)));
+    refs.extend([soft_pointer(0), soft_pointer(0), soft_pointer(0), hard_pointer(group.line_style), hard_pointer(group.label_style)]);
+    let mut strings = vec!["AeccImpSampleLineGroup".to_string(), String::new(), group.name.clone(), String::new()];
+    strings.push("saved".to_string());
+    let common = group.common;
+    put_entity(
+        doc,
+        "AECC_SAMPLE_LINE_GROUP",
+        common,
+        |w| {
+            head(w, WORD_GROUP);
+            bits(w, "0101");
+            bits(w, "00000001");
+            for v in [STAMP, 2, 0, 0] {
+                w.write_bit_long(v);
+            }
+            bits(w, GROUP_HEAD);
+            w.write_bit_long(2);
+            w.write_bit_long(0);
+            bits(w, &GROUP_TAIL[..2]);
+            w.write_bit_long(0);
+            bits(w, &GROUP_TAIL[4..]);
+        },
+        Body { refs, strings },
+    )
+    .unwrap();
+}
+
+/// Writes `h`'s sample line record in the application's save form (the
+/// tests'): the head without the class word, a carried 281-bit prefix
+/// whose first word is the application's line word, then the station, the
+/// sides, the counts and `tail`, with the record's references and texts.
+#[cfg(test)]
+fn app_form_line(doc: &mut CadDocument, h: Handle, station: f64, left: &[(f64, f64)], right: &[(f64, f64)], tail: &str) {
+    use std::fmt::Write as _;
+    let l = read_line(doc, h).unwrap();
+    let mut prefix = String::from("00");
+    for b in 0x4000_813Du32.to_le_bytes() {
+        write!(prefix, "{b:08b}").unwrap();
+    }
+    prefix.push_str(&"0100110101".repeat(24));
+    prefix.push_str("0100110");
+    assert_eq!(prefix.len(), APP_PREFIX_BITS);
+    let sides = [left.to_vec(), right.to_vec()];
+    let mut refs = vec![soft_pointer(0), Ref(DwgReferenceType::HardOwnership, 0), hard_pointer(0)];
+    refs.extend(sides.iter().flatten().map(|_| soft_pointer(0)));
+    refs.extend([hard_pointer(l.style), hard_pointer(l.group)]);
+    refs.extend(l.sections.iter().chain(&l.views).map(|&v| soft_pointer(v)));
+    let strings = ["AeccImpSampleLine", "", l.name.as_str(), ""].iter().map(|s| s.to_string()).collect();
+    let sections = l.sections.len();
+    let views = l.views.len();
+    put_entity(
+        doc,
+        "AECC_SAMPLE_LINE",
+        l.common.clone(),
+        |w| {
+            for v in [80, 0, 80, 80, 0, 0x1002_5F04] {
+                w.write_bit_long(v);
+            }
+            bits(w, &prefix);
+            w.write_bit_double(station);
+            for side in &sides {
+                w.write_bit_long(side.len() as i32);
+                for (offset, delta) in side {
+                    w.write_bit_double(0.0);
+                    w.write_bit_double(*offset);
+                    w.write_bit_double(*delta);
+                }
+            }
+            w.write_bit_long(sections as i32);
+            w.write_bit_long(views as i32);
+            bits(w, tail);
+        },
+        Body { refs, strings },
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2062,8 +2149,7 @@ mod tests {
             g,
             &[SampleLineUpdate { line: a, station: Some(90.0), swath: None }],
         )
-        .err()
-        .expect("a move across the neighbours must refuse");
+        .expect_err("a move across the neighbours must refuse");
         assert!(
             err.to_string().contains("the application's save form of the group"),
             "the refusal names the group's save form: {err}"
@@ -2111,14 +2197,12 @@ mod tests {
         // would have been written by now under a write-as-you-qualify
         // order.
         let err = set_sample_line_stations(&mut doc, g, &[upd(a, 40.0), upd(b, 45.0), upd(c, 150.0)])
-            .err()
-            .expect("the last line must refuse");
+            .expect_err("the last line must refuse");
         assert!(err.to_string().contains("off the alignment"), "{err}");
         assert_eq!(before, [g, a, b, c].map(|h| raw(&doc, h)).to_vec());
         // The same with a not-a-number station.
         let err = set_sample_line_stations(&mut doc, g, &[upd(a, 40.0), upd(b, 45.0), upd(c, f64::NAN)])
-            .err()
-            .expect("the last line must refuse");
+            .expect_err("the last line must refuse");
         assert!(err.to_string().contains("not a finite number"), "{err}");
         assert_eq!(before, [g, a, b, c].map(|h| raw(&doc, h)).to_vec());
     }
@@ -2312,8 +2396,7 @@ mod tests {
                         swath: None,
                     }],
                 )
-                .err()
-                .expect("{name}: a move across the neighbours must refuse");
+                .expect_err("{name}: a move across the neighbours must refuse");
                 println!("  {name}: the reorder refusal: {err}");
                 assert_eq!(before, all(&probe), "{name}: the refused move changed records");
                 reorder_refused += 1;
@@ -2470,90 +2553,4 @@ mod tests {
         app_form_line(&mut doc, b, 600.0, &[], &[(300.0, 0.0)], LINE_TAIL);
         assert!(read_line(&doc, b).is_none());
     }
-}
-
-/// Writes the group's record again with one text more than the create
-/// form keeps, so [`read_group`] refuses it and the update writer treats
-/// it as the application's save form.
-#[cfg(test)]
-fn application_form_group(doc: &mut CadDocument, g: Handle) {
-    let group = read_group(doc, g).unwrap();
-    assert!(group.sources.is_empty() && group.plots.is_empty());
-    let mut refs = vec![soft_pointer(0), Ref(DwgReferenceType::HardOwnership, 0), hard_pointer(group.alignment), hard_pointer(0)];
-    refs.extend(group.lines.iter().map(|&l| soft_pointer(l)));
-    refs.extend([soft_pointer(0), soft_pointer(0), soft_pointer(0), hard_pointer(group.line_style), hard_pointer(group.label_style)]);
-    let mut strings = vec!["AeccImpSampleLineGroup".to_string(), String::new(), group.name.clone(), String::new()];
-    strings.push("saved".to_string());
-    let common = group.common;
-    put_entity(
-        doc,
-        "AECC_SAMPLE_LINE_GROUP",
-        common,
-        |w| {
-            head(w, WORD_GROUP);
-            bits(w, "0101");
-            bits(w, "00000001");
-            for v in [STAMP, 2, 0, 0] {
-                w.write_bit_long(v);
-            }
-            bits(w, GROUP_HEAD);
-            w.write_bit_long(2);
-            w.write_bit_long(0);
-            bits(w, &GROUP_TAIL[..2]);
-            w.write_bit_long(0);
-            bits(w, &GROUP_TAIL[4..]);
-        },
-        Body { refs, strings },
-    )
-    .unwrap();
-}
-
-/// Writes `h`'s sample line record in the application's save form (the
-/// tests'): the head without the class word, a carried 281-bit prefix
-/// whose first word is the application's line word, then the station, the
-/// sides, the counts and `tail`, with the record's references and texts.
-#[cfg(test)]
-fn app_form_line(doc: &mut CadDocument, h: Handle, station: f64, left: &[(f64, f64)], right: &[(f64, f64)], tail: &str) {
-    use std::fmt::Write as _;
-    let l = read_line(doc, h).unwrap();
-    let mut prefix = String::from("00");
-    for b in 0x4000_813Du32.to_le_bytes() {
-        write!(prefix, "{b:08b}").unwrap();
-    }
-    prefix.push_str(&"0100110101".repeat(24));
-    prefix.push_str("0100110");
-    assert_eq!(prefix.len(), APP_PREFIX_BITS);
-    let sides = [left.to_vec(), right.to_vec()];
-    let mut refs = vec![soft_pointer(0), Ref(DwgReferenceType::HardOwnership, 0), hard_pointer(0)];
-    refs.extend(sides.iter().flatten().map(|_| soft_pointer(0)));
-    refs.extend([hard_pointer(l.style), hard_pointer(l.group)]);
-    refs.extend(l.sections.iter().chain(&l.views).map(|&v| soft_pointer(v)));
-    let strings = ["AeccImpSampleLine", "", l.name.as_str(), ""].iter().map(|s| s.to_string()).collect();
-    let sections = l.sections.len();
-    let views = l.views.len();
-    put_entity(
-        doc,
-        "AECC_SAMPLE_LINE",
-        l.common.clone(),
-        |w| {
-            for v in [80, 0, 80, 80, 0, 0x1002_5F04] {
-                w.write_bit_long(v);
-            }
-            bits(w, &prefix);
-            w.write_bit_double(station);
-            for side in &sides {
-                w.write_bit_long(side.len() as i32);
-                for (offset, delta) in side {
-                    w.write_bit_double(0.0);
-                    w.write_bit_double(*offset);
-                    w.write_bit_double(*delta);
-                }
-            }
-            w.write_bit_long(sections as i32);
-            w.write_bit_long(views as i32);
-            bits(w, tail);
-        },
-        Body { refs, strings },
-    )
-    .unwrap();
 }

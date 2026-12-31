@@ -835,7 +835,7 @@ fn type_end(data: &[u8], pos: usize, end: usize) -> Option<usize> {
 
 fn raw_bit_long(bits: &mut Bits<'_>) -> Option<i32> {
     // Only the full-width BL form: a type written compactly is not a header.
-    (bits.bit()? == false && bits.bit()? == false).then_some(())?;
+    (!bits.bit()? && !bits.bit()?).then_some(())?;
     bits.raw_long()
 }
 
@@ -1745,11 +1745,15 @@ pub(super) fn pieces_with_curvature(elements: &[AlignmentElement]) -> Vec<(Piece
         .collect()
 }
 
+/// The pieces of one solved run: the range of its points, their kind and
+/// the signed curvature of a curve.
+type RunPieces = Vec<(usize, usize, Piece, f64)>;
+
 /// Solve the elements, then split each run into pieces whose kind is the
 /// one their element made them (see [`WALKED`]); a piece no element
 /// walked (a fixed or floating line, a moved copy) keeps the kind its
 /// points show.
-fn solved_pieces(elements: &[AlignmentElement]) -> (Vec<Vec<Vector2>>, Vec<Vec<(usize, usize, Piece, f64)>>) {
+fn solved_pieces(elements: &[AlignmentElement]) -> (Vec<Vec<Vector2>>, Vec<RunPieces>) {
     WALKED.with(|w| w.borrow_mut().clear());
     let raw = raw_polylines(elements);
     let walked = WALKED.with(|w| std::mem::take(&mut *w.borrow_mut()));
@@ -2637,6 +2641,7 @@ fn close(points: &mut Vec<Vector2>, pending: &mut Option<PendingLine>, end: Vect
 /// sweep solves where its arc's circle passes through `end`; the smallest
 /// sweep in `(0, TAU)` is the design's (the live oracle's recorded
 /// junction is the short way round). `None` when no sweep reaches.
+#[expect(clippy::too_many_arguments, reason = "one argument per parameter of the geometry it computes")]
 pub(super) fn reverse_curve_leave(
     center: Vector2,
     radius: f64,
@@ -2924,6 +2929,7 @@ fn arc_leaving_line(p: Vector2, u: Vector2, radius: f64, end: Vector2, after_p: 
 /// travelled `ccw`, arriving along it. Of the arcs that do, the one whose
 /// ends lie nearest `near_line` and `near_circle`. Returns where it leaves
 /// the line, where it meets the circle, and its curvature.
+#[expect(clippy::too_many_arguments, reason = "one argument per parameter of the geometry it computes: the line, the circle, the fillet radius and the two nearest-end hints")]
 fn fillet_line_circle(
     p: Vector2,
     u: Vector2,
@@ -3113,7 +3119,7 @@ fn spiral_line_spiral(from: State, to: State) -> Option<(Vec<Vector2>, State)> {
             let miss = end_of(a, l).distance(&to.point);
             let b = b_of(a);
             if a >= -1e-6 && l >= -1e-6 && b >= -1e-6 && miss < TOLERANCE
-                && best.map_or(true, |(_, _, m)| miss < m)
+                && best.is_none_or(|(_, _, m)| miss < m)
             {
                 best = Some((a.max(0.0), l.max(0.0), miss));
             }
@@ -3125,6 +3131,7 @@ fn spiral_line_spiral(from: State, to: State) -> Option<(Vec<Vector2>, State)> {
 
 /// Spiral-curve-spiral fitted between the pending line (or the solved end)
 /// and the next element's line.
+#[expect(clippy::too_many_arguments, reason = "the solver's walk state (points, pending line, solved end, next element) and the spiral-curve-spiral's own parameters")]
 fn fitted_curve(
     points: &mut Vec<Vector2>,
     pending: &mut Option<PendingLine>,
@@ -3216,7 +3223,7 @@ fn reverse_curves(
                 ],
             );
             let miss = cross(solved.1.point - b, v).abs();
-            if miss < TOLERANCE && best.as_ref().map_or(true, |(m, _)| miss < *m) {
+            if miss < TOLERANCE && best.as_ref().is_none_or(|(m, _)| miss < *m) {
                 best = Some((miss, solved));
             }
         }
@@ -3558,9 +3565,13 @@ fn post_cache_at(
     read(pos)
 }
 
+/// The station equations and the design speeds, each with the identifier
+/// of the anchor it ties to.
+type AnchoredEquationsAndSpeeds = (Vec<(StationEquation, [u8; 16])>, Vec<(DesignSpeed, [u8; 16])>);
+
 /// [`equations_and_speeds`] with the identifiers of the anchors they tie
 /// to (see [`anchors`]).
-pub(super) fn equations_and_speeds_with_ids(data: &[u8], start: usize, end: usize, first: f64, last: f64) -> Option<(Vec<(StationEquation, [u8; 16])>, Vec<(DesignSpeed, [u8; 16])>)> {
+pub(super) fn equations_and_speeds_with_ids(data: &[u8], start: usize, end: usize, first: f64, last: f64) -> Option<AnchoredEquationsAndSpeeds> {
     let at = post_cache_starts(data, start, end)?.into_iter().find(|pos| post_cache_at(data, *pos, end, first, last, true).is_some())?;
     let mut bits = Bits::new(data, at, end);
     let k = bits.bit_long()?;
@@ -4623,6 +4634,10 @@ fn start_of(next: Option<&AlignmentElement>) -> Option<(Vector2, f64)> {
     }
 }
 
+/// Curve parts as [`end_of`] walks them: start curvature, end curvature
+/// and length of each.
+type CurveParts = Vec<(f64, f64, f64)>;
+
 /// A widening transition from `begin` to `to` arriving along `to_heading`:
 /// `parts(sign, a, b)` lays its curves for the first curve's turn `sign`
 /// and two free values; the shortest solution.
@@ -4633,7 +4648,7 @@ fn widening_transition(
     parts: impl Fn(f64, f64, f64, f64) -> Option<Vec<(f64, f64, f64)>>,
 ) -> Option<(Vec<Vector2>, State)> {
     let turn = normalize(to_heading - begin.heading);
-    let mut best: Option<(f64, Vec<(f64, f64, f64)>)> = None;
+    let mut best: Option<(f64, CurveParts)> = None;
     for sign in [1.0, -1.0] {
         let seeds: Vec<(f64, f64)> = [0.05, 0.2, 0.5, 1.0]
             .iter()
@@ -4785,7 +4800,7 @@ fn arc_to_direction(p: Vector2, u: Vector2, end: Vector2, d: Vector2) -> Option<
     }
     let sign = offset.signum();
     let radius = offset / (sign * den);
-    if !(radius > 0.0) {
+    if radius.is_nan() || radius <= 0.0 {
         return None;
     }
     let center = end + left(d) * (sign * radius);
@@ -4910,7 +4925,7 @@ fn reverse_from_circle(
     let (c1, k1, end_angle) = arc_circle(arc.0, arc.1, arc.2)?;
     let parts = |r: f64| [(k1, 0.0, spiral_out), (0.0, -k1.signum() / r, spiral_in)];
     let lay = |angle: f64, r: f64| -> Option<(State, Vec<Vector2>, State)> {
-        if !(r > 0.0) {
+        if r.is_nan() || r <= 0.0 {
             return None;
         }
         let from = on_circle(c1, k1, angle);
@@ -5096,9 +5111,11 @@ mod tests {
         // — so a replay must carry them, not invent them.
         assert_eq!(before_radius, "0011111111111111111111111111111111010000111110010000001100100001000010100000100");
         assert_eq!(after_radius, "001100110010000100101010100010100001111010101010101101000100000010111001011110010011001111100001111001100101111010101100010000000011111111111111111111111111111111");
+        /// A source point, then its projection and its offset.
+        type SourcePoint = ((f64, f64), (f64, f64, f64));
         // The regression order and every source point: the drawing's 16
         // COGO points, exact to the last digit.
-        let source: [((f64, f64), (f64, f64, f64)); 16] = [
+        let source: [SourcePoint; 16] = [
             ((4946.598537323272, 3531.644439264879), (4940.790223638506, 3508.8046586739692, -23.56675805666822)),
             ((4934.870765300845, 3478.5644648740818), (4942.314243486424, 3508.4209006164824, 30.770312360118908)),
             ((5000.698226307105, 3471.947815951843), (5002.393705140944, 3499.137748957991, 27.2427440863583)),

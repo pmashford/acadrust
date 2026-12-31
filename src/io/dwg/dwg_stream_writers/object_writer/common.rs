@@ -437,6 +437,7 @@ impl DwgObjectWriter<'_> {
     ///
     /// Field order must match the C# reference exactly because both the
     /// main-stream and handle-stream are order-sensitive.
+    #[expect(clippy::too_many_arguments, reason = "public API: one argument per common entity field it writes; grouping them would break callers")]
     pub fn write_common_entity_data(
         &mut self,
         type_code: i16,
@@ -691,12 +692,12 @@ impl DwgObjectWriter<'_> {
             || lt_lower.is_empty()
             || lt_lower == "byblock"
             || lt_lower == "continuous";
-        if resolved_linetype.is_some() && (has_preserved_handle || !is_builtin) {
+        if let Some(resolved) = resolved_linetype.filter(|_| has_preserved_handle || !is_builtin) {
             self.writer.write_2bits(0b11);
             self.write_header_handle(
                 DwgReferenceType::HardPointer,
                 handle,
-                resolved_linetype.unwrap().value(),
+                resolved.value(),
                 &mut stored,
             );
         } else if lt_lower == "bylayer" || lt_lower.is_empty() {
@@ -942,6 +943,7 @@ impl DwgObjectWriter<'_> {
     /// present choice, the absolute soft pointer. The civil rewrite keeps
     /// the records it touches on their captured owner chunks.
     #[cfg(feature = "civil")]
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the common object data it writes")]
     pub(super) fn write_common_non_entity_data_owner_formed(
         &mut self,
         type_code: i16,
@@ -1021,6 +1023,7 @@ impl DwgObjectWriter<'_> {
     /// `owner_form` is the reference form the record's own bytes used for the
     /// owner (see [`HandleRefForm`]); `None` keeps the crate's present
     /// choice, the absolute soft pointer.
+    #[expect(clippy::too_many_arguments, reason = "one argument per field of the common object data it writes")]
     pub(super) fn write_complete_non_entity_data(
         &mut self,
         type_code: i16,
@@ -1047,6 +1050,7 @@ impl DwgObjectWriter<'_> {
         );
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the shared body of the common object data writers, which pass their fields and options through")]
     fn write_common_non_entity_data_eed_internal(
         &mut self,
         type_code: i16,
@@ -1521,7 +1525,7 @@ impl DwgObjectWriter<'_> {
     // ── entity-mode helper ──────────────────────────────────────────
     /// Returns the 2-bit entity-mode value (per ODA spec §19.4.4):
     /// - 0 = owned (owner handle present) — VERTEX, ATTRIB, SEQEND,
-    ///       or entity inside a named block
+    ///   or entity inside a named block
     /// - 1 = paper-space entity (BB 01 -> the active paper-space block)
     /// - 2 = model-space entity (BB 10 → *Model_Space)
     ///

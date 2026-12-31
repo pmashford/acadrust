@@ -115,9 +115,9 @@ fn hatch_of(document: &CadDocument, insert: &Insert, dropped_apps: &[u64]) -> Op
     let base = document
         .block_records
         .get(&insert.block_name)
-        .and_then(|record| match document.get_entity(record.block_entity_handle) {
-            Some(EntityType::Block(block)) => Some(block.base_point),
-            _ => Some(record.base_point),
+        .map(|record| match document.get_entity(record.block_entity_handle) {
+            Some(EntityType::Block(block)) => block.base_point,
+            _ => record.base_point,
         })
         .unwrap_or(Vector3::ZERO);
     let to_world = Transform::from_matrix(
@@ -378,7 +378,7 @@ mod tests {
         let mut tag = ExtendedDataRecord::new("AcDbBlockRepETag");
         tag.values = vec![XDataValue::Integer16(1), XDataValue::Integer32(324)];
         insert.common.extended_data.add_record(tag);
-        let handle = document.add_entity(EntityType::Insert(insert)).expect("insert");
+        let handle = document.add_entity(EntityType::Insert(Box::new(insert))).expect("insert");
 
         convert_r14_hatches(&mut document);
 

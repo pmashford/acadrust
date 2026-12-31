@@ -347,9 +347,14 @@ pub(super) fn color_word(c: Color) -> u32 {
 /// Writes the point style collection, the COGO point class node and the
 /// points settings when the drawing has none of the style tree, class
 /// nodes and settings. Returns `false` (and writes nothing) when one of
-/// them exists: the drawing then holds a tree the application built.
+/// them exists: the drawing then holds a tree the application built. `true`
+/// as well when the drawing's own tree was kept as proxies and is back.
 pub(super) fn ensure_point_tree(doc: &mut CadDocument) -> Result<bool, DxfError> {
+    let had = root_node(doc, KEY_STYLES).is_some();
     let root = ensure_civil(doc)?;
+    if !had && root_node(doc, KEY_STYLES).is_some() {
+        return Ok(true);
+    }
     if [KEY_STYLES, KEY_CLASSES, KEY_SETTINGS].iter().any(|k| root_node(doc, *k).is_some()) {
         return Ok(false);
     }
@@ -432,6 +437,7 @@ const ALIGNMENT_STYLE_KEYS: [(u32, Value); 29] = [
 /// An alignment style (`AECC_ALIGNMENT_STYLE`): the default style's
 /// components (indices 0-5, 11 and 20 in plan, visible but 11, and hidden
 /// in model; index 9 in section), no class data.
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the style record it writes, as the other style writers take them")]
 fn alignment_style(doc: &mut CadDocument, handle: Handle, owner: Handle, id: i32, children: &[(i32, Handle)], own: u64, layer: u64, by_block: u64) -> Result<(), DxfError> {
     let indices = [0, 1, 2, 3, 4, 5, 11, 20];
     let view = |shown: bool| -> Vec<Component> { indices.iter().map(|i| Component { index: *i, visible: shown && *i != 11, color: Color::ByLayer, lineweight: -1, linetype: by_block, scale: 1.0 }).collect() };
@@ -718,6 +724,7 @@ const SURFACE_STYLE_KEYS: [(u32, Value); 216] = [
 /// A surface style (`AECC_SURFACE_STYLE`): the default style's components
 /// (twelve in plan and model, the border (2) drawn in plan and the
 /// triangles (1) in model; one in section), class data `RC 0`.
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the style record it writes, as the other style writers take them")]
 fn surface_style(doc: &mut CadDocument, handle: Handle, owner: Handle, id: i32, children: &[(i32, Handle)], own: u64, layer: u64, by_block: u64) -> Result<(), DxfError> {
     let colors = [Some(1), Some(4), Some(2), Some(3), Some(42), None, Some(6), None, None, None, None, None];
     let view = |shown: i32| -> Vec<Component> {

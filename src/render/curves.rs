@@ -70,7 +70,7 @@ pub(crate) fn ellipse_points(ellipse: &Ellipse) -> Vec<Vector3> {
 }
 
 pub(crate) fn spline_points(spline: &Spline) -> Vec<Vector3> {
-    let lines = crate::entities::EntityType::Spline(spline.clone()).flatten();
+    let lines = crate::entities::EntityType::Spline(Box::new(spline.clone())).flatten();
     let mut points = Vec::new();
     for entity in lines {
         if let crate::entities::EntityType::Line(line) = entity {
@@ -417,6 +417,7 @@ fn arc_points_stepped(
     points
 }
 
+#[expect(clippy::too_many_arguments, reason = "one argument per parameter of the geometry it computes")]
 fn arc_points_xy(
     center: Vector2,
     radius_x: f64,
@@ -1487,9 +1488,7 @@ fn insert_knot(degree: usize, knots: &mut Vec<f64>, control: &mut Vec<[f64; 4]>,
     let span = find_span(degree, knots, u);
     let mut next = vec![[0.0; 4]; control.len() + 1];
     let head = span.saturating_sub(degree);
-    for index in 0..=head {
-        next[index] = control[index];
-    }
+    next[..=head].copy_from_slice(&control[..=head]);
     for index in (span - degree + 1)..=span {
         let denom = knots[index + degree] - knots[index];
         let alpha = if denom.abs() < 1e-14 {
@@ -1501,9 +1500,7 @@ fn insert_knot(degree: usize, knots: &mut Vec<f64>, control: &mut Vec<[f64; 4]>,
             (1.0 - alpha) * control[index - 1][channel] + alpha * control[index][channel]
         });
     }
-    for index in (span + 1)..=(n + 1) {
-        next[index] = control[index - 1];
-    }
+    next[span + 1..=n + 1].copy_from_slice(&control[span..=n]);
     knots.insert(span + 1, u);
     *control = next;
 }

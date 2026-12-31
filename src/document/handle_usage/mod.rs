@@ -125,6 +125,8 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
         civil_session_edges: _,
         civil_session_graded: _,
         civil_session_crossed: _,
+        #[cfg(feature = "civil")]
+        civil_kept_records: _,
         section_view_style: _,
         view_rep_refs: _,
         section_view_reps: _,
@@ -203,7 +205,6 @@ pub(super) fn census(d: &CadDocument) -> Result<u64> {
     for k in d.r12_table_usage.keys() {
         u.protect(*k);
     }
-    #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
     for k in d.r12_block_tags.keys().chain(d.r12_paper_markers.keys()) {
         u.protect(*k);
     }

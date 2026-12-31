@@ -102,7 +102,7 @@ fn parse_template(
     let bytes = &data[2..measurement_offset];
     let description = if character_width == 2 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -152,7 +152,7 @@ fn ac21_page_layout(
             total_size, compressed_size, correction_factor, aligned
         )));
     }
-    let factor = (total_size + block_size - 1) / block_size;
+    let factor = total_size.div_ceil(block_size);
     Ok((total_size, factor, factor * 255))
 }
 
@@ -311,6 +311,7 @@ pub struct DwgPageCrcInfo {
 /// `mesh-face-budget` diagnostic.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Default)]
 pub struct DwgReadOptions {
     /// When `true`, recover as much data as possible from corrupt files.
     pub failsafe: bool,
@@ -374,22 +375,23 @@ pub struct DwgReadOptions {
     /// byte for byte.
     #[cfg_attr(feature = "serde", serde(default))]
     pub skip_roundtrip_data: bool,
+    /// When `true`, the decoded XDATA of non-entity objects and table records
+    /// is not built: `CadDocument::object_xdata` stays empty. That saves the
+    /// decode time and memory on drawings whose objects carry large EED (for
+    /// example `DgnLineStyle` ACAD records), for readers that only draw or
+    /// query the document and never save it.
+    ///
+    /// The map is also where readers find some records: an annotative block's
+    /// `AcadAnnotative` and `AcDbBlockRepBTag` records in its block record,
+    /// and an annotative layout's `AcadAnnoAV` record. A DWG written from the
+    /// document still carries the object XDATA (the raw EED is kept), while a
+    /// DXF written from it leaves the object XDATA out.
+    ///
+    /// The default (`false`) decodes the map, as a DXF read does.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skip_object_xdata: bool,
 }
 
-impl Default for DwgReadOptions {
-    fn default() -> Self {
-        Self {
-            failsafe: false,
-            max_mesh_faces: None,
-            max_mesh_face_indices: None,
-            max_decompressed_bytes: None,
-            max_section_bytes: None,
-            password: None,
-            defer_solid_reference_point: false,
-            skip_roundtrip_data: false,
-        }
-    }
-}
 
 impl DwgReadOptions {
     /// Create options with failsafe mode enabled.
@@ -450,6 +452,13 @@ impl DwgReadOptions {
     /// (see [`Self::skip_roundtrip_data`]).
     pub fn without_roundtrip_data(mut self) -> Self {
         self.skip_roundtrip_data = true;
+        self
+    }
+
+    /// Read without decoding the object XDATA map
+    /// (see [`Self::skip_object_xdata`]).
+    pub fn without_object_xdata(mut self) -> Self {
+        self.skip_object_xdata = true;
         self
     }
 
@@ -754,7 +763,7 @@ fn read_t16(
     if utf16 {
         let bytes = count.saturating_mul(2).min(cur.len());
         let units: Vec<u16> = cur[..bytes]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         *cur = &cur[bytes..];
@@ -1323,6 +1332,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
     }
 
+    #[expect(clippy::type_complexity, reason = "an optional borrowed entity-visitor closure; an alias for the `dyn FnMut` would need a lifetime parameter to keep the borrow's object lifetime and would hide the closure's signature")]
     fn read_with_optional_visitor(
         &mut self,
         visit: Option<
@@ -1347,6 +1357,7 @@ impl<R: Read + Seek> DwgReader<R> {
         }
     }
 
+    #[expect(clippy::type_complexity, reason = "an optional borrowed entity-visitor closure; an alias for the `dyn FnMut` would need a lifetime parameter to keep the borrow's object lifetime and would hide the closure's signature")]
     fn read_drawing(
         &mut self,
         visit: Option<
@@ -1374,11 +1385,26 @@ impl<R: Read + Seek> DwgReader<R> {
         if magic == *b"AC1009" || magic == *b"AD1009" || magic == *b"AC1006" {
             let mut bytes = Vec::new();
             self.stream.read_to_end(&mut bytes)?;
-            let mut document = match crate::io::dwg::r12::read_document(
+            let mut recovery = crate::io::dwg::r12::TableRecovery::default();
+            let read = crate::io::dwg::r12::read_document(
                 &bytes,
                 self.legacy_font_resolver.as_deref(),
                 self.r12_code_page.as_deref(),
-            ) {
+            )
+            .or_else(|error| {
+                if !failsafe {
+                    return Err(error);
+                }
+                // Whatever else is wrong fails again; report the first error.
+                crate::io::dwg::r12::recover_document(
+                    &bytes,
+                    self.legacy_font_resolver.as_deref(),
+                    self.r12_code_page.as_deref(),
+                    &mut recovery,
+                )
+                .map_err(|_still_unreadable| error)
+            });
+            let mut document = match read {
                 Ok(document) => document,
                 Err(error) if failsafe => {
                     report_read_error(
@@ -1449,15 +1475,44 @@ impl<R: Read + Seek> DwgReader<R> {
             }
             self.report_progress(1000);
             crate::document::sync_dimension_arrow_header(&mut document);
+            let recovered = !recovery.unmarked.is_empty() || recovery.appid_rows.is_some();
+            for table in &recovery.unmarked {
+                report_read_error(
+                    &mut self.notifications,
+                    &mut diagnostics,
+                    "legacy-table-sentinels-missing",
+                    ReadStage::RecordStream,
+                    Some(table),
+                    format!(
+                        "Failsafe: AC1009 {table} table has no sentinels; \
+                         its rows were checked by their own CRCs"
+                    ),
+                );
+            }
+            let lost_rows = recovery.appid_rows.map_or(0, |(rows, reason)| {
+                report_read_error(
+                    &mut self.notifications,
+                    &mut diagnostics,
+                    "legacy-table-rows-skipped",
+                    ReadStage::RecordStream,
+                    Some("APPID"),
+                    format!("Failsafe: AC1009 APPID rows could not be read: {reason}"),
+                );
+                rows
+            });
+            document
+                .notifications
+                .extend(std::mem::take(&mut self.notifications));
+            let entities = document.entities().count();
             let stats = crate::io::read::ReadStats::from_document(
                 &document,
                 SourceFormat::Dwg,
                 1,
-                document.entities().count(),
-                document.entities().count(),
-                0,
+                entities + lost_rows,
+                entities,
+                lost_rows,
                 true,
-                false,
+                recovered,
                 true,
                 diagnostics,
             );
@@ -1630,18 +1685,10 @@ impl<R: Read + Seek> DwgReader<R> {
                 Err(error) => return Err(error),
             }
         }
-        let empty_sparse_dependencies = info.is_ac18_format
-            && info.section_descriptors.iter().any(|s| {
-                s.name == "AcDb:FileDepList"
-                    && s.compressed_size == 8
-                    && s.page_count == 0
-                    && s.pages.is_empty()
-            });
-        if !empty_sparse_dependencies
-            && info
-                .section_descriptors
-                .iter()
-                .any(|s| s.name == "AcDb:FileDepList")
+        if info
+            .section_descriptors
+            .iter()
+            .any(|s| s.name == "AcDb:FileDepList")
         {
             // The section map marks this section 2 ("unknown") where other
             // sections hold 0; without a password its pages are plain.
@@ -1784,6 +1831,7 @@ impl<R: Read + Seek> DwgReader<R> {
                         let mut builder = crate::io::dwg::dwg_document_builder::DwgDocumentBuilder::new(obj_reader);
                         builder.set_failsafe(failsafe);
                         builder.set_skip_roundtrip_data(self.options.skip_roundtrip_data);
+                        builder.set_skip_object_xdata(self.options.skip_object_xdata);
                         if let Some(progress) = &self.progress {
                             builder.set_progress_callback(std::sync::Arc::clone(progress));
                         }
@@ -1822,6 +1870,34 @@ impl<R: Read + Seek> DwgReader<R> {
                     Some("AcDb:AcDbObjects"),
                     format!("Failed to extract objects section: {}", e),
                 ),
+            }
+        }
+        // From R2004 on the VBA project's bytes are in a section of their own.
+        // A damaged one costs the project, never the drawing.
+        if super::vba_project::wanted(&mut document)
+            && Self::find_section(&info, "AcDb:VBAProject").is_some()
+        {
+            // Marked 2 like AcDb:FileDepList above; plain without a password.
+            if self.decryption_key.is_none() {
+                for s in &mut info.section_descriptors {
+                    if s.name == "AcDb:VBAProject" && s.encrypted == 2 {
+                        s.encrypted = 0;
+                    }
+                }
+            }
+            let result = self
+                .get_section_buffer("AcDb:VBAProject", &info)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| super::vba_project::read(&mut document, &bytes));
+            if let Err(message) = result {
+                report_read_error(
+                    &mut self.notifications,
+                    &mut diagnostics,
+                    "vba-project-decode-failed",
+                    ReadStage::Objects,
+                    Some("AcDb:VBAProject"),
+                    message,
+                );
             }
         }
         self.report_progress(930);
@@ -2902,7 +2978,7 @@ impl<R: Read + Seek> DwgReader<R> {
                 cursor.read_exact(&mut name_bytes)?;
                 // Decode UTF-16LE
                 let words: Vec<u16> = name_bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 String::from_utf16_lossy(&words)
@@ -3469,7 +3545,12 @@ impl<R: Read + Seek> DwgReader<R> {
         let page_capacity = page_count
             .saturating_mul(max_page_size)
             .max(furthest_page_end);
-        if total_size > page_capacity {
+        // Some programs store no page at all for these two when they are empty:
+        // 4 and 8 bytes of zeros.
+        let is_empty_without_pages = section.page_count == 0
+            && total_size <= 8
+            && matches!(section_name, "AcDb:Template" | "AcDb:FileDepList");
+        if total_size > page_capacity && !is_empty_without_pages {
             // Some AC1032 writers include a small amount of section padding in the
             // declared size, beyond the sum of the parsed page capacities. Keep the
             // bounded allocation and zero-filled tail, while rejecting a declaration
@@ -3852,7 +3933,7 @@ impl std::fmt::Display for CrcExtractionReport {
 /// its 20-byte header with the checksum field as zero, then of its data.
 fn system_page_checksum(header: [i32; 4], data: &[u8]) -> u32 {
     let mut bytes = [0u8; 20];
-    for (slot, value) in bytes.chunks_exact_mut(4).zip(header) {
+    for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(header) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
     adler32_checksum(adler32_checksum(0, &bytes), data)
@@ -3878,8 +3959,10 @@ mod field_xdata_tests {
             apps.push(handle.value());
         }
         let handle = doc.allocate_handle();
-        let mut field = Field::default();
-        field.handle = handle;
+        let mut field = Field {
+            handle,
+            ..Field::default()
+        };
         let mut class = crate::classes::DxfClass::new("FIELD", "AcDbField");
         class.proxy_flags = crate::classes::ProxyFlags(1152);
         doc.classes.add_or_update(class);
@@ -3935,7 +4018,7 @@ mod dwg_reader_tests {
         assert_eq!(section_name_from_field(&[0u8; 64]), "");
     }
 
-    use crate::entities::{Body, EntityType, Region, Solid3D};
+    use crate::entities::{EntityType, Solid3D};
     use crate::types::{Transform, Vector3};
 
     /// The SAB of a body whose two vertex points have the bounding-box centre
@@ -3960,12 +4043,12 @@ mod dwg_reader_tests {
         let sab = centred_sab();
         let mut document = crate::document::CadDocument::new();
         let solid = document
-            .add_entity(EntityType::Solid3D(Solid3D::new()))
+            .add_entity(EntityType::Solid3D(Box::default()))
             .unwrap();
         let region = document
-            .add_entity(EntityType::Region(Region::new()))
+            .add_entity(EntityType::Region(Box::default()))
             .unwrap();
-        let body = document.add_entity(EntityType::Body(Body::new())).unwrap();
+        let body = document.add_entity(EntityType::Body(Box::default())).unwrap();
         let handles = [solid, region, body];
         let blobs = handles.iter().map(|h| (h.value(), sab.clone())).collect();
         assert_eq!(
@@ -4031,7 +4114,7 @@ mod dwg_reader_tests {
         let mut document = crate::document::CadDocument::new();
         let mut solid = Solid3D::new();
         solid.point_of_reference = Vector3::new(1.0, 2.0, 3.0);
-        let handle = document.add_entity(EntityType::Solid3D(solid)).unwrap();
+        let handle = document.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap();
         let blobs = vec![(handle.value(), centred_sab())];
         assert_eq!(
             super::attach_acds_record_blobs(&mut document, blobs, true),
@@ -4539,9 +4622,9 @@ pub(crate) fn restored_text(
 ) -> Option<String> {
     use crate::objects::{ObjectType, XRecordValue};
 
-    let Some(xd) = m.common.xdictionary_handle else { return None };
+    let xd = m.common.xdictionary_handle?;
     let Some(ObjectType::Dictionary(d)) = document.objects.get(&xd) else { return None };
-    let Some(rt) = d.get("ACAD_MTEXT_2008_RT") else { return None };
+    let rt = d.get("ACAD_MTEXT_2008_RT")?;
     let Some(ObjectType::XRecord(xr)) = document.objects.get(&rt) else { return None };
     let Some(XRecordValue::Double(sum)) = xr.entries.first().filter(|e| e.code == 40).map(|e| &e.value)
     else {

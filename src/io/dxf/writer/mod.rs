@@ -536,6 +536,7 @@ impl<'a> DxfWriter<'a> {
         // DXF and DWG share the same ownership graph. Repair table-backed
         // entities before either writer snapshots handles, otherwise an
         // ACAD_TABLE can emit a null/nonexistent block-record pointer.
+        crate::io::dwg::dwg_writer::prepare_unique_parts(&mut prepared);
         crate::io::dwg::dwg_writer::prepare_database_references(&mut prepared);
         crate::io::dwg::dwg_writer::prepare_xdata_apps(&mut prepared);
         // An in-place table rename leaves the entry keyed under its old name,
@@ -670,7 +671,7 @@ impl<'a> DxfWriter<'a> {
 
     /// Get a reference to the document
     pub fn document(&self) -> &CadDocument {
-        &self.document
+        self.document
     }
 }
 
@@ -732,8 +733,8 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
                     count += 1;
                 }
             }
-            EntityType::Insert(insert) => {
-                if insert.has_attributes() {
+            EntityType::Insert(insert)
+                if insert.has_attributes() => {
                     count += insert
                         .attributes
                         .iter()
@@ -742,7 +743,6 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
                     // SEQEND for attribute sequence
                     count += 1;
                 }
-            }
             _ => {}
         }
     }
@@ -789,7 +789,7 @@ fn compute_max_handle(document: &CadDocument) -> u64 {
         }
     }
     #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
-    for (handle, _) in &document.objects {
+    for handle in document.objects.keys() {
         let h = handle.value();
         if h >= max {
             max = h + 1;

@@ -321,7 +321,7 @@ impl PointQuery {
             }
             PointQuery::Names(patterns) => p.name.as_deref().is_some_and(|n| patterns.iter().any(|q| wildcard(q, n, case))),
             PointQuery::ElevationRange(a, b) => elevated(p) && (*a..=*b).contains(&p.position.z),
-            PointQuery::Excluding(include, exclude) => include.as_ref().map_or(true, |q| q.selects(p, case, groups)) && !exclude.selects(p, case, groups),
+            PointQuery::Excluding(include, exclude) => include.as_ref().is_none_or(|q| q.selects(p, case, groups)) && !exclude.selects(p, case, groups),
             PointQuery::Custom(e) => e.selects(p, case),
             PointQuery::CaseSensitive(q) => q.selects(p, true, groups),
             PointQuery::WithGroups(rule, names) => {
@@ -798,7 +798,7 @@ fn read_query(doc: &CadDocument, query: Handle) -> Option<PointQuery> {
                 names.push(text);
                 continue;
             }
-            (!group && head.map_or(true, |h| h == (*value_type, *flags))).then_some(())?;
+            (!group && head.is_none_or(|h| h == (*value_type, *flags))).then_some(())?;
             head = Some((*value_type, *flags));
             values.push(text);
             ranges.push(*kind == Kind::Range);
@@ -857,7 +857,7 @@ fn query_part(nodes: &[&str]) -> Option<(Comparison, Vec<Kind>, usize)> {
             }
         } else {
             let c = Comparison::ALL.into_iter().find(|c| nodes.get(at) == Some(&c.code().1))?;
-            (comparison.map_or(true, |p| p == c) && leaf(at, c.code().1)).then_some(())?;
+            (comparison.is_none_or(|p| p == c) && leaf(at, c.code().1)).then_some(())?;
             comparison = Some(c);
             at += 3;
             kinds.push(Kind::Plain);
@@ -866,9 +866,13 @@ fn query_part(nodes: &[&str]) -> Option<(Comparison, Vec<Kind>, usize)> {
     Some((comparison.unwrap_or(Comparison::Equal), kinds, at))
 }
 
+/// A statement's part: excluded or not, its comparison and its constant
+/// kinds.
+type QueryPart = (bool, Comparison, Vec<Kind>);
+
 /// A statement's node texts: `AND part NOT part`, `NOT part` or `part`
 /// (excluded or not, comparison, constant kinds) and the texts used.
-fn query_parts(nodes: &[&str]) -> Option<(Vec<(bool, Comparison, Vec<Kind>)>, usize)> {
+fn query_parts(nodes: &[&str]) -> Option<(Vec<QueryPart>, usize)> {
     let mut parts = Vec::new();
     let both = nodes.first() == Some(&"AeccQueryNodeAND");
     let mut at = usize::from(both);

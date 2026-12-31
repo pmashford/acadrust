@@ -793,7 +793,7 @@ impl Renderer {
                     let next = source + row as usize;
                     upload[dest..dest + row as usize].copy_from_slice(&rgba[source..next]);
                     if picture.opacity < 0.999 {
-                        for pixel in upload[dest..dest + row as usize].chunks_exact_mut(4) {
+                        for pixel in upload[dest..dest + row as usize].as_chunks_mut::<4>().0 {
                             pixel[3] = (pixel[3] as f32 * picture.opacity).round() as u8;
                         }
                     }
@@ -1545,8 +1545,8 @@ fn invert4(m: &[f32; 16]) -> [f32; 16] {
         }
         a.swap(column, pivot);
         let divisor = a[column][column];
-        for entry in 0..8 {
-            a[column][entry] /= divisor;
+        for entry in &mut a[column] {
+            *entry /= divisor;
         }
         for row in 0..4 {
             if row == column {

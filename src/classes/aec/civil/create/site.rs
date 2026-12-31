@@ -154,6 +154,7 @@ pub(super) fn write_site_node(doc: &mut CadDocument, node: Handle, owner: Handle
 // ponytail: the 121 zero bits and the cache run are written as the
 // application writes them for an empty site (WT01, kavsak); name their
 // fields once a writer needs them.
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
 pub(super) fn write_site(doc: &mut CadDocument, common: EntityCommon, tag: u32, name: &str, description: &str, layer: u64, node: Handle, container: Handle, style: u64) -> Result<Handle, DxfError> {
     let byte = |w: &mut crate::io::dwg::dwg_stream_writers::DwgMergedWriter, v: u8| bits(w, &format!("{v:08b}"));
     let refs = vec![
@@ -511,7 +512,10 @@ fn piece_order(a: &Arrangement, before: &Arrangement, k: usize, new: &[usize]) -
     let at = |n: i32| a.nodes[n as usize - 1].0;
     // ponytail: the segments before are taken as chords; arcs' crossings
     // are not measured.
-    let touch: Vec<(Vec<i32>, Option<(i32, i32)>)> = line
+    /// The faces a line's vertex touches, and the (entered, left) faces
+    /// where it crosses a line before.
+    type Touch = (Vec<i32>, Option<(i32, i32)>);
+    let touch: Vec<Touch> = line
         .iter()
         .enumerate()
         .map(|(i, v)| {
@@ -935,7 +939,7 @@ fn reopened_entries(arrangement: &mut Arrangement, old: &Arrangement, k: usize, 
                 if !split {
                     let joined = face_cycles(old, o).len() > face_cycles(a, f).len();
                     match intact.and_then(|e| round.iter().position(|h| *h == e)) {
-                        Some(i) if joined => (i..i + round.len()).map(|s| round[s % round.len()]).filter(|h| on_line(*h)).last(),
+                        Some(i) if joined => (i..i + round.len()).map(|s| round[s % round.len()]).rfind(|h| on_line(*h)),
                         Some(i) => Some(round[i]),
                         None => after(),
                     }
@@ -1324,7 +1328,7 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
     let on_feature_lines: Vec<i32> = members.iter().zip(&arrangement.edges).filter(|(m, _)| m.kind == MemberKind::FeatureLine).flat_map(|(_, e)| e.vertices.iter().map(|v| v.node)).collect();
     let splits = new_line.is_some_and(|k| arrangement_of(&members[..k], next.outside).is_ok_and(|before| before.faces.len() < arrangement.faces.len()));
     let met_by_new: Vec<bool> = arrangement.edges.iter().map(|e| new_line.is_some_and(|k| e.vertices.iter().any(|v| arrangement.edges[k].vertices.iter().any(|w| w.node == v.node)))).collect();
-    if let Some((k, _)) = members.iter().enumerate().last().filter(|(_, m)| m.kind == MemberKind::FeatureLine && m.ids.is_empty()) {
+    if let Some((k, _)) = members.iter().enumerate().next_back().filter(|(_, m)| m.kind == MemberKind::FeatureLine && m.ids.is_empty()) {
         let on_feature_lines: Vec<i32> = members.iter().zip(&arrangement.edges).filter(|(m, _)| m.kind == MemberKind::FeatureLine).flat_map(|(_, e)| e.vertices.iter().filter(|v| v.inserted).map(|v| v.node)).collect();
         let lot_lines: Vec<&super::arrangement::Edge> = members.iter().zip(&arrangement.edges).filter(|(m, _)| matches!(m.kind, MemberKind::LotLine { .. })).map(|(_, e)| e).collect();
         let new_line = &arrangement.edges[k];
@@ -1540,7 +1544,10 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
             // The attached lot lines' entries (form 15) share the table.
             let attached: Vec<&crate::classes::aec::civil::LotLineAttachment> = next.attachments.iter().filter(|a| edge_ids.contains(&a.edge)).collect();
             let order = hash_order(table.len() + attached.len());
-            let mut entries: Vec<(i32, Option<(usize, f64)>, Option<&crate::classes::aec::civil::LotLineAttachment>)> = table.iter().map(|&(key, index, z)| (key, Some((index, z)), None)).collect();
+            /// A table entry: its key, then an elevation point (index, z)
+            /// or an attached lot line.
+            type Entry<'a> = (i32, Option<(usize, f64)>, Option<&'a crate::classes::aec::civil::LotLineAttachment>);
+            let mut entries: Vec<Entry<'_>> = table.iter().map(|&(key, index, z)| (key, Some((index, z)), None)).collect();
             entries.extend(attached.iter().map(|a| (a.key, None, Some(*a))));
             entries.sort_by_key(|t| (order(t.0), t.0));
             let next_key = next_key.max(attached.iter().map(|a| a.key + 1).max().unwrap_or(0));
@@ -1732,7 +1739,7 @@ pub(super) fn write_container_arranged(doc: &mut CadDocument, handle: Handle, si
                             if meets(edge.vertices.last()) {
                                 edge.vertices.len().checked_sub(2)
                             } else if meets(edge.vertices.first()) {
-                                Some(1).filter(|_| edge.vertices.len() > 1)
+                                (edge.vertices.len() > 1).then_some(1)
                             } else {
                                 None
                             }
@@ -2300,10 +2307,14 @@ fn ungraded(next: &NextIds) -> Result<(), DxfError> {
     Ok(())
 }
 
+/// What [`members_of`] reads of a site: its container, its members, the
+/// parcels of its faces, its feature line style and its next ids.
+type SiteMembers = (Handle, Vec<Member>, Vec<u64>, u64, NextIds);
+
 /// A site's container, the members it lists and the parcels of its faces
 /// (face 2 on), when the container is one this crate writes: writing it
 /// from what is read gives back its record.
-fn members_of(doc: &mut CadDocument, site: Handle) -> Result<(Handle, Vec<Member>, Vec<u64>, u64, NextIds), DxfError> {
+fn members_of(doc: &mut CadDocument, site: Handle) -> Result<SiteMembers, DxfError> {
     let refused = || invalid("the site is not one this crate writes");
     let Some(EntityType::Extended(x)) = doc.get_entity(site) else { return Err(invalid("site not found")) };
     let ExtendedEntityData::Civil(a) = &x.data else { return Err(refused()) };
@@ -2890,7 +2901,8 @@ fn grading_faces(doc: &CadDocument, container: Handle) -> Vec<(SiteGrading, Vec<
 /// of 3D points bounding it: of the faces beside its daylight line, the
 /// ones whose every boundary segment lies on the grading's own edges (its
 /// daylight line, footprint and end projections; see [`SiteGrading`]) or
-/// between two such faces.
+/// between two such faces. An infill's (a grading naming no edge): the
+/// face it fills.
 /// Read from the container's
 /// topology, so it holds for any form a grading takes, the ones
 /// [`super::grade_to_distance_of`] does not read too. `None` when the
@@ -2903,13 +2915,15 @@ fn grading_faces(doc: &CadDocument, container: Handle) -> Vec<(SiteGrading, Vec<
 // ponytail: a face beside the daylight line that also meets another
 // record's edge (other than lying on one of its own) is left out; walk
 // the face elements if those faces need to reach a surface.
-pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<([f64; 3], f64)>>> {
+pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<FaceRing>> {
     let (container, site) = doc.objects.iter().filter(|(_, o)| matches!(o, crate::objects::ObjectType::Civil(a) if a.dxf_name == "AECC_FEATURE_STYLE")).find_map(|(h, _)| {
         site_gradings(doc, *h).into_iter().find(|x| x.grading == grading).map(|x| (*h, x))
     })?;
     let Some(crate::objects::ObjectType::Civil(o)) = doc.objects.get(&container) else { return None };
     let t = o.topology()?;
     let own: Vec<i32> = [site.daylight_edge, site.footprint_edge, site.start_edge, site.end_edge].into_iter().filter(|e| *e != 0).collect();
+    // An infill names no edge: it fills the face its record names.
+    let filled = own.is_empty();
     // Every segment: its edge, its end nodes and points, its two faces.
     let mut segments = Vec::new();
     for (k, edge) in t.edges.iter().enumerate() {
@@ -2927,7 +2941,10 @@ pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<
         0 => [site.start_edge, site.end_edge].into_iter().filter(|e| *e != 0).collect(),
         d => vec![d],
     };
-    let mut faces: Vec<i32> = segments.iter().filter(|s| seeds.contains(&s.0)).flat_map(|s| [s.3 .0, s.3 .1]).filter(|f| *f > 1).collect();
+    let mut faces: Vec<i32> = match filled {
+        true => super::grading_entity::grading_faces(doc, grading)?.into_iter().map(i32::from).collect(),
+        false => segments.iter().filter(|s| seeds.contains(&s.0)).flat_map(|s| [s.3 .0, s.3 .1]).filter(|f| *f > 1).collect(),
+    };
     faces.sort_unstable();
     faces.dedup();
     let mut rings = Vec::new();
@@ -2943,7 +2960,7 @@ pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<
     // (measured: one graded onto another feature line, its far side that
     // line's edge) keeps the face between them, whatever else bounds it.
     let between = |f: i32| site.daylight_edge == 0 && seeds.len() == 2 && seeds.iter().all(|e| segments.iter().any(|s| s.0 == *e && on(f, s)));
-    for f in faces.iter().copied().filter(|f| between(*f) || segments.iter().filter(|s| on(*f, s)).all(kept)) {
+    for f in faces.iter().copied().filter(|f| filled || between(*f) || segments.iter().filter(|s| on(*f, s)).all(kept)) {
         // Each segment run with the face on its same side, so a node many
         // segments meet at (a zero length projection's) is left the right
         // way.
@@ -2954,6 +2971,11 @@ pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<
                 sides.push(side);
             }
         }
+        // A line inside the face it fills (the face on both its sides) is
+        // walked there and back, so the ring goes round it.
+        if filled {
+            sides.extend(segments.iter().filter(|s| s.3 == (f, f)).map(|s| (s.2, s.1, -s.4)));
+        }
         rings.extend(joined(sides));
     }
     Some(rings)
@@ -2961,6 +2983,10 @@ pub fn grading_face_rings(doc: &CadDocument, grading: Handle) -> Option<Vec<Vec<
 
 /// A node of a face's boundary and its point.
 type FaceNode = (i32, [f64; 3]);
+
+/// A face ring of [`grading_face_rings`]: its nodes, each with the bulge of
+/// the segment that starts there.
+type FaceRing = Vec<([f64; 3], f64)>;
 
 /// The rings `sides` make, end to start by their nodes: each side from a
 /// node to a node with its bulge, each ring's nodes with the bulge of the
@@ -3576,6 +3602,11 @@ fn add_feature_line_on(doc: &mut CadDocument, site: Handle, name: &str, vertices
     Ok(line)
 }
 
+/// What [`split_keepers`] finds: the faces (index, point) whose id goes
+/// with the part at their westmost corner, and the faces whose grading
+/// goes to the part holding their old label (id, label, face).
+type SplitKeepers = (Vec<(usize, Vector2)>, Vec<(i32, Vector2, i32)>);
+
 /// For each face of `old` no parcel covers that the new line splits
 /// (`was`: the face of `old` each part of `new` lies in; `graded`: the
 /// parts no parcel covers): the faces (index, point) whose id goes with
@@ -3589,7 +3620,7 @@ fn add_feature_line_on(doc: &mut CadDocument, site: Handle, name: &str, vertices
 /// and through its corners): (id, label, face).
 // ponytail: a westmost corner on the new line itself leaves the id where
 // the arrangement put it.
-fn split_keepers(old: &Arrangement, new: &Arrangement, was: &[Option<i32>], graded: &[usize]) -> (Vec<(usize, Vector2)>, Vec<(i32, Vector2, i32)>) {
+fn split_keepers(old: &Arrangement, new: &Arrangement, was: &[Option<i32>], graded: &[usize]) -> SplitKeepers {
     let (mut keeps, mut moves) = (Vec::new(), Vec::new());
     let mut faces: Vec<i32> = graded.iter().filter_map(|i| was[*i]).collect();
     faces.sort_unstable();
@@ -3992,6 +4023,7 @@ fn write_lot_line(
 const PARCEL_GRAPHIC_KIND: u32 = 3;
 const PARCEL_GRAPHIC_WORD: &str = "AeccDbFace (AeccLand130)";
 
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
 fn write_parcel(doc: &mut CadDocument, common: EntityCommon, site: Handle, number: i32, face: i32, outline: &[Vec<Vector3>], label: Vector2, style: u64, label_style: u64) -> Result<Handle, DxfError> {
     write_parcel_over(doc, common, site, number, &[face], outline, label, 0.0, style, label_style)
 }
@@ -5643,9 +5675,12 @@ pub struct SiteSettings {
     pub next_auto: i32,
 }
 
+/// A record's keys as (key, value) pairs.
+type RecordKeys = Vec<(u32, crate::classes::aec::civil::alignment::KeyValue)>;
+
 /// The site record's keys: where they start (after their count), the
 /// keys, and where they end.
-fn site_keys(data: &[u8], start: usize, end: usize) -> Option<(usize, Vec<(u32, crate::classes::aec::civil::alignment::KeyValue)>, usize)> {
+fn site_keys(data: &[u8], start: usize, end: usize) -> Option<(usize, RecordKeys, usize)> {
     let mut b = crate::classes::aec::civil::bits::Bits::new(data, start, end);
     for _ in 0..6 {
         b.bit_long()?;
@@ -5688,7 +5723,7 @@ pub fn site_settings(doc: &CadDocument, site: Handle) -> Option<SiteSettings> {
 /// keys included), so a refusal leaves the drawing as it was.
 pub fn set_site_settings(doc: &mut CadDocument, site: Handle, settings: &SiteSettings) -> Result<(), DxfError> {
     use crate::classes::aec::civil::alignment::KeyValue;
-    if !settings.elevation.is_finite() || !(settings.tessellation > 0.0) || settings.next_manual < 1 || settings.next_auto < 1 {
+    if !settings.elevation.is_finite() || settings.tessellation.is_nan() || settings.tessellation <= 0.0 || settings.next_manual < 1 || settings.next_auto < 1 {
         return Err(invalid("the elevation must be finite, the tessellation positive and the counters from 1"));
     }
     let before = site_settings(doc, site).ok_or_else(|| invalid("the record is not a site this crate reads"))?;
@@ -7387,7 +7422,7 @@ mod tests {
         // The surviving piece stands; the rewritten line re-bases its
         // station at its own first point (the piece's `station` is the
         // distance along the line from the line's first point).
-        assert_eq!((after[0].start, after[0].end, after[0].bulge, after[0].length), ((pieces[1].start, pieces[1].end, pieces[1].bulge, pieces[1].length)));
+        assert_eq!((after[0].start, after[0].end, after[0].bulge, after[0].length), (pieces[1].start, pieces[1].end, pieces[1].bulge, pieces[1].length));
         assert_eq!(after[0].station, 0.0);
         let path = std::env::temp_dir().join(format!("civil-lot-piece-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
@@ -7395,7 +7430,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let read = lot_line_pieces(&back, t_line).expect("the line survives the round trip");
         assert_eq!(read.len(), 1);
-        assert_eq!((read[0].start, read[0].end, read[0].bulge, read[0].length), ((pieces[1].start, pieces[1].end, pieces[1].bulge, pieces[1].length)));
+        assert_eq!((read[0].start, read[0].end, read[0].bulge, read[0].length), (pieces[1].start, pieces[1].end, pieces[1].bulge, pieces[1].length));
     }
     /// What the application changes when a parcel is erased (the
     /// 2026-12-13 user-click pair; the drawing is read under
@@ -7617,7 +7652,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            v.sort_by(|a, b| a.0.value().cmp(&b.0.value()));
+            v.sort_by_key(|a| a.0.value());
             v
         };
         let parcels_of = |doc: &CadDocument| {
@@ -7634,7 +7669,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            v.sort_by(|a, b| a.0.value().cmp(&b.0.value()));
+            v.sort_by_key(|a| a.0.value());
             v
         };
         let before_sites = sites_of(&before);

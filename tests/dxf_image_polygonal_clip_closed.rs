@@ -11,7 +11,7 @@ fn pairs(bytes: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     lines
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| (c[0].to_string(), c[1].to_string()))
         .collect()
 }
@@ -57,7 +57,7 @@ fn clipped(vertices: Vec<Vector2>) -> (CadDocument, Handle) {
     let mut image = RasterImage::new("photo.png", Vector3::ZERO, 64.0, 32.0);
     image.clipping_enabled = true;
     image.clip_boundary = ClipBoundary::polygonal(vertices);
-    let handle = doc.add_entity(EntityType::RasterImage(image)).unwrap();
+    let handle = doc.add_entity(EntityType::RasterImage(Box::new(image))).unwrap();
     (doc, handle)
 }
 

@@ -117,7 +117,7 @@ pub(super) fn sized_structure(part: &Family, sizes: &StructureSizes, fields: &[(
     // Changed values are written raw.
     let mut out: Vec<u8> = Vec::new();
     let mut put = |b: u8, n: &mut usize| {
-        if *n % 8 == 0 {
+        if (*n).is_multiple_of(8) {
             out.push(0);
         }
         let last = out.len() - 1;
@@ -380,7 +380,7 @@ pub(super) const STRUCTURE_SIZES: &[StructureSizes] = &[
             d.set("SVPC", d.g("SFH") + d.g("SCH") + d.g("SBPC"));
             d.set("WPOf1", d.g("SFH"));
             d.set("WPOf2", d.g("SFH") + d.g("SCH"));
-            if !(d.g("SID") > d.g("BdyD2")) {
+            if d.g("SID").partial_cmp(&d.g("BdyD2")) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
             Some(format!("Eccentric Structure {:.0} dia {:.0} x {:.0} frame {:.0} cone {:.0} wall {:.0} floor", d.g("SID"), d.g("SFL"), d.g("SFW"), d.g("SCH"), d.g("WTh"), d.g("FTh")))
@@ -402,7 +402,7 @@ pub(super) const STRUCTURE_SIZES: &[StructureSizes] = &[
             d.set("SVPC", d.g("SFH") + d.g("SCH") + d.g("SBPC"));
             d.set("WPOf1", d.g("SFH"));
             d.set("WPOf2", d.g("SFH") + d.g("SCH"));
-            if !(d.g("SID") > d.g("BdyD2")) {
+            if d.g("SID").partial_cmp(&d.g("BdyD2")) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
             Some(format!("Eccentric Structure {:.0} dia {:.0} frame {:.0} cone {:.0} wall {:.0} floor", d.g("SID"), d.g("SFD"), d.g("SCH"), d.g("WTh"), d.g("FTh")))
@@ -463,10 +463,10 @@ pub(super) const STRUCTURE_SIZES: &[StructureSizes] = &[
             d.set("WPOf1", d.g("SRS") - (d.g("SBH") + d.g("SCH")));
             d.set("WPOf2", d.g("SRS") - d.g("SBH"));
             d.set("WPOf3", d.g("SFH"));
-            if !(d.g("SRS") > (d.g("SBH") + d.g("SCH"))) {
+            if d.g("SRS").partial_cmp(&(d.g("SBH") + d.g("SCH"))) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
-            if !(d.g("SID") > d.g("BdyD2")) {
+            if d.g("SID").partial_cmp(&d.g("BdyD2")) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
             Some(format!("Eccentric Two Tier Structure {:.0} dia {:.0} x {:.0} frame {:.0} cone {:.0} wall {:.0} floor", d.g("SID"), d.g("SFL"), d.g("SFW"), d.g("SCH"), d.g("WTh"), d.g("FTh")))
@@ -489,10 +489,10 @@ pub(super) const STRUCTURE_SIZES: &[StructureSizes] = &[
             d.set("WPOf1", d.g("SRS") - (d.g("SBH") + d.g("SCH")));
             d.set("WPOf2", d.g("SRS") - d.g("SBH"));
             d.set("WPOf3", d.g("SFH"));
-            if !(d.g("SID") > d.g("BdyD2")) {
+            if d.g("SID").partial_cmp(&d.g("BdyD2")) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
-            if !(d.g("SRS") > (d.g("SBH") + d.g("SCH"))) {
+            if d.g("SRS").partial_cmp(&(d.g("SBH") + d.g("SCH"))) != Some(std::cmp::Ordering::Greater) {
                 return None;
             }
             Some(format!("Eccentric Two Tier Structure {:.0} dia {:.0} frame {:.0} cone {:.0} wall {:.0} floor", d.g("SID"), d.g("SFD"), d.g("SCH"), d.g("WTh"), d.g("FTh")))
