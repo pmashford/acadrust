@@ -15,7 +15,7 @@ use super::dash::{fit_stretch, polyline_length, runs_for, runs_on_segments, Run,
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
-use super::style::{layer_is_hidden, layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache};
+use super::style::{layer_is_hidden, layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache, ViewportLayers};
 use super::visual_style;
 use super::CompileOptions;
 
@@ -77,6 +77,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         view_height: 0.0,
         view_turn: 0.0,
         viewport_frozen: HashSet::new(),
+        viewport_layers: ViewportLayers::default(),
         layers: doc
             .layers
             .iter()
@@ -320,6 +321,8 @@ struct Compiler<'a> {
     /// How far the viewport being drawn turns the model on the paper.
     view_turn: f64,
     viewport_frozen: HashSet<Handle>,
+    /// The layers the current viewport draws in its own way.
+    viewport_layers: ViewportLayers,
     /// What the layer table says of each layer, looked up once: asked for every
     /// entity in every viewport.
     layers: HashMap<String, LayerInfo>,
@@ -1099,6 +1102,7 @@ impl Compiler<'_> {
         // Measured with every layer thawed: an entity frozen in the viewport
         // that triggers the measure may show in the next one.
         let saved_frozen = std::mem::take(&mut self.viewport_frozen);
+        let saved_layers = std::mem::take(&mut self.viewport_layers);
         // Curves are measured continuous (see `Self::measured_marks`): dashes
         // do not move a curve's extents, and the viewport's pattern scale,
         // applied here to model units, would cut every dashed curve into
@@ -1151,6 +1155,7 @@ impl Compiler<'_> {
         self.measuring = false;
         self.decorated_sources.clear();
         self.viewport_frozen = saved_frozen;
+        self.viewport_layers = saved_layers;
         self.fonts.retain(|name, _| known_fonts.contains(name));
         // Each cache is trimmed on its own: the order reaches nothing.
         self.other_docs.iter_mut().for_each(|(id, caches)| match known_xref_fonts.get(id) {
@@ -1659,6 +1664,7 @@ impl Compiler<'_> {
                 if hatch.is_solid || hatch.gradient_color.is_enabled() {
                     let style = self.styles.share(resolve_style(
                         self.doc,
+                        &self.viewport_layers,
                         entity.common(),
                         frame,
                         &self.visual,
@@ -1735,6 +1741,7 @@ impl Compiler<'_> {
                 }
                 let style = self.styles.share(resolve_style(
                     self.doc,
+                    &self.viewport_layers,
                     entity.common(),
                     frame,
                     &self.visual,
@@ -1742,6 +1749,7 @@ impl Compiler<'_> {
                 ));
                 let marks = pattern_elements(
                     self.doc,
+                    &self.viewport_layers,
                     entity.common(),
                     frame,
                     &self.visual,
@@ -2162,6 +2170,8 @@ impl Compiler<'_> {
         let along = to_paper.apply(Vector3::UNIT_X) - to_paper.apply(Vector3::ZERO);
         let paper_turn = std::mem::replace(&mut self.view_turn, along.y.atan2(along.x));
         let saved_frozen = std::mem::replace(&mut self.viewport_frozen, frozen);
+        let own_layers = ViewportLayers::of(self.doc, viewport.common.handle);
+        let saved_layers = std::mem::replace(&mut self.viewport_layers, own_layers);
         let saved_visual = self.visual.clone();
         self.visual = if !viewport.visual_style_handle.is_null() {
             visual_style::resolve(
@@ -2225,6 +2235,7 @@ impl Compiler<'_> {
         self.view_turn = paper_turn;
         self.pattern_scale = saved_scale;
         self.viewport_frozen = saved_frozen;
+        self.viewport_layers = saved_layers;
         self.visual = saved_visual;
         self.scene.visual_style = self.visual.clone();
         clip_viewport_depth(
@@ -2696,6 +2707,7 @@ impl Compiler<'_> {
             let points = world(anchor_transform, super::text_draw::quick_box(label));
             let style = self.styles.share(resolve_style(
                 self.doc,
+                &self.viewport_layers,
                 entity.common(),
                 frame,
                 &self.visual,
@@ -2743,7 +2755,7 @@ impl Compiler<'_> {
                 source: source.clone(),
             });
         }
-        let mut style = resolve_style(self.doc, entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
@@ -3257,7 +3269,7 @@ impl Compiler<'_> {
     /// the multileader's layer, not theirs.
     fn resolve_block_attributes(&self, insert: &mut Insert, frame: &Frame) {
         let within = Frame::from_insert(frame, &insert.common);
-        let layer = self.doc.layers.get(&within.layer);
+        let layer = self.viewport_layers.row(self.doc, &within.layer);
         let Some(record) = self.doc.block_records.get(&insert.block_name) else {
             return;
         };
@@ -4529,6 +4541,7 @@ impl Compiler<'_> {
     ) {
         let style = self.styles.share(resolve_style(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -4536,6 +4549,7 @@ impl Compiler<'_> {
         ));
         let marks = pattern_elements(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -4718,6 +4732,7 @@ impl Compiler<'_> {
     ) {
         let style = self.styles.share(resolve_style(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -4746,6 +4761,7 @@ impl Compiler<'_> {
     ) {
         let style = self.styles.share(resolve_style(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -4753,6 +4769,7 @@ impl Compiler<'_> {
         ));
         let marks = pattern_elements(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -4803,6 +4820,7 @@ impl Compiler<'_> {
     ) {
         let marks = pattern_elements(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -4915,7 +4933,7 @@ impl Compiler<'_> {
             self.fallback(entity, frame, source);
             return;
         }
-        let mut style = resolve_style(self.doc, entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet);
         let background = background
             || self.visual.face_color == visual_style::FaceColorMode::Background
             || (self.visual.faces == visual_style::FaceShading::None
@@ -6721,6 +6739,7 @@ impl Compiler<'_> {
             std::array::from_fn(|index| self.active_transform.apply(local_corners[index]));
         let style = self.styles.share(resolve_style(
             self.doc,
+            &self.viewport_layers,
             entity.common(),
             frame,
             &self.visual,
@@ -8363,61 +8382,115 @@ fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
     a[2] >= b[0] - SPARE && a[0] <= b[2] + SPARE && a[3] >= b[1] - SPARE && a[1] <= b[3] + SPARE
 }
 
-/// Counter-clockwise convex pieces covering a simple polygon (ear clipping).
-/// A convex polygon comes back as it is.
+/// Counter-clockwise convex pieces covering what a polygon encloses, counted
+/// even-odd: trapezoids between its edges, cut level at its corners. An
+/// outline that goes round a hole along a bridge, there and back, leaves the
+/// hole out. A convex polygon comes back as it is.
 fn convex_pieces(polygon: &[Vector2]) -> Vec<Vec<Vector2>> {
-    let cross = |a: Vector2, b: Vector2, c: Vector2| {
-        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-    };
+    const NEAR: f64 = 1e-9;
+    let same = |a: &Vector2, b: &Vector2| (a.x - b.x).abs() < NEAR && (a.y - b.y).abs() < NEAR;
     let mut ring: Vec<_> = polygon.to_vec();
-    ring.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
-    if ring.len() > 1 && (ring[0].x - ring[ring.len() - 1].x).abs() < 1e-9 && (ring[0].y - ring[ring.len() - 1].y).abs() < 1e-9 {
+    ring.dedup_by(|a, b| same(a, b));
+    if ring.len() > 1 && same(&ring[0], &ring[ring.len() - 1]) {
         ring.pop();
     }
-    if ring.len() < 4 {
-        return vec![polygon.to_vec()];
-    }
-    let area: f64 = (0..ring.len())
-        .map(|i| {
-            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            a.x * b.y - b.x * a.y
-        })
-        .sum();
-    if area < 0.0 {
-        ring.reverse();
-    }
     let n = ring.len();
-    if (0..n).all(|i| cross(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]) >= -1e-9) {
+    if n < 4 {
         return vec![polygon.to_vec()];
     }
-    let mut pieces = Vec::new();
-    while ring.len() > 3 {
-        let n = ring.len();
-        let ear = (0..n).find(|&i| {
-            let (a, b, c) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
-            cross(a, b, c) > 1e-9
-                && !(0..n).any(|j| {
-                    let p = ring[j];
-                    j != (i + n - 1) % n
-                        && j != i
-                        && j != (i + 1) % n
-                        && cross(a, b, p) >= 0.0
-                        && cross(b, c, p) >= 0.0
-                        && cross(c, a, p) >= 0.0
-                })
-        });
-        // Collinear runs leave no ear: drop a flat vertex and carry on.
-        let i = ear.unwrap_or_else(|| {
-            (0..n)
-                .find(|&i| cross(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]).abs() <= 1e-9)
-                .unwrap_or(0)
-        });
-        if ear.is_some() {
-            pieces.push(vec![ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]]);
-        }
-        ring.remove(i);
+    let turns: Vec<f64> = (0..n)
+        .map(|i| {
+            let (a, b, c) = (ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        })
+        .collect();
+    if turns.iter().all(|&t| t >= -NEAR) || turns.iter().all(|&t| t <= NEAR) {
+        return vec![polygon.to_vec()];
     }
-    pieces.push(ring);
+
+    // The edges that are not level, lower end first. A bridge is there twice
+    // and encloses nothing between, so the pair goes.
+    let mut edges: Vec<(Vector2, Vector2)> = Vec::new();
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        if (a.y - b.y).abs() <= NEAR {
+            continue;
+        }
+        let edge = if a.y < b.y { (a, b) } else { (b, a) };
+        match edges.iter().position(|e| same(&e.0, &edge.0) && same(&e.1, &edge.1)) {
+            Some(twin) => {
+                edges.swap_remove(twin);
+            }
+            None => edges.push(edge),
+        }
+    }
+    let x_at = |edge: usize, y: f64| {
+        let (low, high) = edges[edge];
+        low.x + (high.x - low.x) * ((y - low.y) / (high.y - low.y)).clamp(0.0, 1.0)
+    };
+    // No two edges cross between one level and the next.
+    let mut levels: Vec<f64> = edges.iter().flat_map(|e| [e.0.y, e.1.y]).collect();
+    for i in 0..edges.len() {
+        for j in 0..i {
+            let low = edges[i].0.y.max(edges[j].0.y);
+            let high = edges[i].1.y.min(edges[j].1.y);
+            if high - low <= NEAR {
+                continue;
+            }
+            let (from, to) = (x_at(i, low) - x_at(j, low), x_at(i, high) - x_at(j, high));
+            if from * to < 0.0 {
+                levels.push(low + (high - low) * from / (from - to));
+            }
+        }
+    }
+    levels.sort_by(f64::total_cmp);
+    levels.dedup_by(|a, b| (*a - *b).abs() <= NEAR);
+
+    let mut pieces = Vec::new();
+    let mut push = |(left, right, low): (usize, usize, f64), high: f64| {
+        let mut piece = vec![
+            Vector2::new(x_at(left, low), low),
+            Vector2::new(x_at(right, low), low),
+            Vector2::new(x_at(right, high), high),
+            Vector2::new(x_at(left, high), high),
+        ];
+        piece.dedup_by(|a, b| same(a, b));
+        if same(&piece[0], &piece[piece.len() - 1]) {
+            piece.pop();
+        }
+        if piece.len() > 2 {
+            pieces.push(piece);
+        }
+    };
+    // Between the same two edges a piece carries on past a level.
+    let mut open: Vec<(usize, usize, f64)> = Vec::new();
+    for pair in levels.windows(2) {
+        let middle = (pair[0] + pair[1]) / 2.0;
+        let mut across: Vec<(f64, usize)> = (0..edges.len())
+            .filter(|&e| edges[e].0.y < middle && middle < edges[e].1.y)
+            .map(|e| (x_at(e, middle), e))
+            .collect();
+        across.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let now: Vec<(usize, usize, f64)> = across
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[(_, left), (_, right)]| {
+                let since = open.iter().find(|o| o.0 == left && o.1 == right).map_or(pair[0], |o| o.2);
+                (left, right, since)
+            })
+            .collect();
+        for piece in open {
+            if !now.contains(&piece) {
+                push(piece, pair[0]);
+            }
+        }
+        open = now;
+    }
+    let top = levels.last().copied().unwrap_or_default();
+    for piece in open {
+        push(piece, top);
+    }
     pieces
 }
 

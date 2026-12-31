@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::document::CadDocument;
 use crate::entities::EntityCommon;
-use crate::tables::LineType;
-use crate::types::{Color, LineWeight, Transparency};
+use crate::objects::{KnownXRecordKind, XRecordValue};
+use crate::tables::{Layer, LineType};
+use crate::types::{Color, Handle, LineWeight, Transparency};
 
 use super::scene::Style;
 use super::visual_style::ResolvedVisualStyle;
@@ -52,15 +53,82 @@ impl Frame {
     }
 }
 
+/// The layers one viewport draws in its own way (AutoCAD's VP Color, VP
+/// Lineweight, VP Linetype and VP Transparency), as they look there, by name.
+/// Empty outside a viewport.
+#[derive(Default)]
+pub(crate) struct ViewportLayers(HashMap<String, Layer>);
+
+impl ViewportLayers {
+    pub(crate) fn of(doc: &CadDocument, viewport: Handle) -> Self {
+        let mut own = HashMap::new();
+        for layer in doc.layers.iter() {
+            let value = |kind| {
+                doc.layer_viewport_overrides(layer.handle, kind)
+                    .into_iter()
+                    .find_map(|(of, value)| (of == viewport).then_some(value))
+            };
+            let mut looks = layer.clone();
+            let mut differs = false;
+            if let Some(XRecordValue::Int32(packed)) = value(KnownXRecordKind::LayerViewportColorOverride) {
+                if let Some(color) = unpacked_color(packed) {
+                    looks.color = color;
+                    differs = true;
+                }
+            }
+            if let Some(XRecordValue::Int32(weight)) = value(KnownXRecordKind::LayerViewportLineweightOverride) {
+                if let Ok(weight) = i16::try_from(weight) {
+                    looks.line_weight = LineWeight::from_value(weight);
+                    differs = true;
+                }
+            }
+            if let Some(XRecordValue::Int32(alpha)) = value(KnownXRecordKind::LayerViewportAlphaOverride) {
+                if let Some(transparency) = Transparency::from_layer_alpha_value(alpha as u32) {
+                    looks.transparency = transparency;
+                    differs = true;
+                }
+            }
+            if let Some(XRecordValue::Handle(handle)) = value(KnownXRecordKind::LayerViewportLinetypeOverride) {
+                if let Some(linetype) = doc.line_types.iter().find(|l| l.handle == handle) {
+                    looks.line_type.clone_from(&linetype.name);
+                    differs = true;
+                }
+            }
+            if differs {
+                own.insert(layer.name.clone(), looks);
+            }
+        }
+        Self(own)
+    }
+
+    /// The row of the layer called `name` as this viewport draws it.
+    pub(crate) fn row<'a>(&'a self, doc: &'a CadDocument, name: &str) -> Option<&'a Layer> {
+        let row = doc.layers.get(name)?;
+        Some(self.0.get(&row.name).unwrap_or(row))
+    }
+}
+
+/// A colour packed with its method in the top byte. `None` for a method that
+/// names no colour a layer can have.
+fn unpacked_color(packed: i32) -> Option<Color> {
+    let [method, r, g, b] = packed.to_be_bytes();
+    match method {
+        0xC2 => Some(Color::Rgb { r, g, b }),
+        0xC3 if b != 0 => Some(Color::Index(b)),
+        _ => None,
+    }
+}
+
 pub(crate) fn resolve_style(
     doc: &CadDocument,
+    layers: &ViewportLayers,
     common: &EntityCommon,
     frame: &Frame,
     visual: &ResolvedVisualStyle,
     sheet: bool,
 ) -> Style {
     let layer_name = effective_layer_ref(&common.layer, frame);
-    let layer = doc.layers.get(layer_name);
+    let layer = layers.row(doc, layer_name);
     let color = inherit_color(common.color, frame);
     let color = if matches!(color, Color::ByLayer) {
         layer.map(|layer| layer.color).unwrap_or(Color::WHITE)
@@ -192,6 +260,7 @@ pub(crate) struct PatternMark {
 
 pub(crate) fn pattern_elements(
     doc: &CadDocument,
+    layers: &ViewportLayers,
     common: &EntityCommon,
     frame: &Frame,
     visual: &ResolvedVisualStyle,
@@ -214,8 +283,8 @@ pub(crate) fn pattern_elements(
     };
     let linetype = if name.eq_ignore_ascii_case("bylayer") {
         let layer_name = effective_layer_ref(&common.layer, frame);
-        doc.layers
-            .get(layer_name)
+        layers
+            .row(doc, layer_name)
             .map(|layer| layer.line_type.as_str())
             .unwrap_or("Continuous")
     } else {
