@@ -1649,7 +1649,7 @@ impl Compiler<'_> {
                 let clip = wipeout_clip(wipeout);
                 let triangles = wipeout_triangles(wipeout, clip.as_deref());
                 self.emit_fill(&world(transform, triangles), entity, frame, source.clone(), true);
-                if self.wipeout_frame_shows() {
+                if self.frame_shows(self.doc.wipeout_frame()) {
                     // Round the clip; inside out, round the wipeout and the hole.
                     let whole = clip.is_none()
                         || wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside;
@@ -6101,7 +6101,9 @@ impl Compiler<'_> {
         source: EntityRef,
     ) {
         let corners = ole_corners(ole.upper_left_corner, ole.lower_right_corner);
-        self.draw_image_frame(&corners, entity, frame, transform, source.clone());
+        if self.frame_shows(self.doc.ole_frame()) {
+            self.draw_image_frame(&corners, entity, frame, transform, source.clone());
+        }
         let Some(presentation) = ole.presentation() else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Ole2Frame".to_string(),
@@ -6502,10 +6504,11 @@ impl Compiler<'_> {
             })
     }
 
-    /// A layout has a wipeout's frame only when WIPEOUTFRAME plots it (1);
-    /// model space leaves it out only when it is hidden (0).
-    fn wipeout_frame_shows(&self) -> bool {
-        match self.doc.wipeout_frame() {
+    /// Whether a wipeout's or OLE object's frame of this mode is drawn: a
+    /// layout has it only when it is plotted (1); model space leaves it out
+    /// only when it is hidden (0).
+    fn frame_shows(&self, mode: i16) -> bool {
+        match mode {
             0 => false,
             1 => true,
             _ => !self.sheet,
