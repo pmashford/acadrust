@@ -348,8 +348,8 @@ pub struct Scene {
     /// Empty with [`LinetypeMode::Cut`](super::LinetypeMode::Cut).
     pub patterns: Vec<Vec<f64>>,
     /// What a sheet's paper holds that is not plotted: things on a layer that
-    /// is off or set not to plot, and the rectangle of every viewport. Not
-    /// what is frozen or invisible. `None` unless
+    /// is off or set not to plot, and the rectangle of every viewport, even
+    /// a frozen or invisible one. Nothing else that is frozen or invisible. `None` unless
     /// [`CompileOptions::unplotted`](super::CompileOptions::unplotted) is set.
     pub unplotted: Option<Box<Scene>>,
 }

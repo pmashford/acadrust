@@ -94,6 +94,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         curve_samples: options.curve_samples,
         active_transform: Transform::identity(),
         budget: options.max_vertices.map(VertexBudget::new),
+        apart_budget: options.max_vertices.map(VertexBudget::new),
         max_hatch_pattern_lines: options.max_hatch_pattern_lines,
         model_bounds: Vec::new(),
         measuring: false,
@@ -116,6 +117,9 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     }
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     let mut scene = compiler.scene;
+    if let Some(apart) = &mut scene.unplotted {
+        apart.patterns.clone_from(&compiler.patterns.elements);
+    }
     scene.patterns = compiler.patterns.elements;
     scene
 }
@@ -347,6 +351,8 @@ struct Compiler<'a> {
     active_transform: Transform,
     /// From [`CompileOptions::max_vertices`](super::CompileOptions::max_vertices).
     budget: Option<VertexBudget>,
+    /// As much again for [`Scene::unplotted`].
+    apart_budget: Option<VertexBudget>,
     /// From [`CompileOptions::max_hatch_pattern_lines`](super::CompileOptions::max_hatch_pattern_lines).
     max_hatch_pattern_lines: Option<usize>,
     /// Model-space extents measured from what each top-level model entity
@@ -1404,14 +1410,14 @@ impl Compiler<'_> {
             return;
         };
         let known_fonts = self.known_fonts();
-        let budget = self.budget.clone();
+        std::mem::swap(&mut self.budget, &mut self.apart_budget);
         let plotted = std::mem::replace(&mut self.scene, *apart);
         self.apart = true;
         draw(self);
         self.apart = false;
         let apart = std::mem::replace(&mut self.scene, plotted);
         self.scene.unplotted = Some(Box::new(apart));
-        self.budget = budget;
+        std::mem::swap(&mut self.budget, &mut self.apart_budget);
         self.forget_fonts_but(&known_fonts);
     }
 
@@ -1440,9 +1446,6 @@ impl Compiler<'_> {
             handle: entity.common().handle,
             insert_path: path.into(),
         };
-        if self.budget_spent(entity, &source) {
-            return;
-        }
         let layer = effective_layer_of(entity.common(), frame);
         let on_layer = match self.layers.get(layer) {
             Some(info) => *info,
@@ -1472,6 +1475,13 @@ impl Compiler<'_> {
                 source,
             });
             self.draw_apart(|this| this.draw_inner(entity, frame, transform, path));
+            return;
+        }
+        // A viewport in a block set apart: its view is no part of the paper.
+        if self.apart && matches!(entity, EntityType::Viewport(_)) {
+            return;
+        }
+        if self.budget_spent(entity, &source) {
             return;
         }
         if on_layer.handle.is_some_and(|handle| self.viewport_frozen.contains(&handle)) {
