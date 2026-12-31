@@ -1638,8 +1638,18 @@ impl Compiler<'_> {
                 {
                     return;
                 }
-                let triangles = wipeout_triangles(wipeout);
-                self.emit_fill(&world(transform, triangles), entity, frame, source, true);
+                let clip = wipeout_clip(wipeout);
+                let triangles = wipeout_triangles(wipeout, clip.as_deref());
+                self.emit_fill(&world(transform, triangles), entity, frame, source.clone(), true);
+                if self.wipeout_frame_shows() {
+                    // Round the clip; inside out, round the wipeout and the hole.
+                    let whole = clip.is_none()
+                        || wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside;
+                    let whole = whole.then(|| wipeout.corners().to_vec());
+                    for outline in whole.into_iter().chain(clip) {
+                        self.draw_image_frame(&outline, entity, frame, transform, source.clone());
+                    }
+                }
             }
             EntityType::Hatch(hatch) if hatch.is_mpolygon => {
                 self.draw_mpolygon(hatch, entity, frame, transform, source);
@@ -6462,6 +6472,16 @@ impl Compiler<'_> {
             })
     }
 
+    /// A layout has a wipeout's frame only when WIPEOUTFRAME plots it (1);
+    /// model space leaves it out only when it is hidden (0).
+    fn wipeout_frame_shows(&self) -> bool {
+        match self.doc.wipeout_frame() {
+            0 => false,
+            1 => true,
+            _ => !self.sheet,
+        }
+    }
+
     fn draw_image_frame(
         &mut self,
         outline: &[Vector3],
@@ -8002,28 +8022,26 @@ fn infinite_reach(doc: &CadDocument) -> f64 {
     }
 }
 
-fn wipeout_triangles(wipeout: &crate::entities::Wipeout) -> Vec<Vector3> {
-    let outer = wipeout.corners().to_vec();
+/// The corners of the boundary a wipeout is clipped to, `None` when it covers
+/// the whole of its own box.
+fn wipeout_clip(wipeout: &crate::entities::Wipeout) -> Option<Vec<Vector3>> {
     if !wipeout.clipping_enabled
         || !wipeout
             .flags
             .contains(crate::entities::WipeoutDisplayFlags::USE_CLIPPING_BOUNDARY)
         || wipeout.clip_boundary_vertices.len() < 2
     {
-        return fan_triangles(&outer);
+        return None;
     }
-    let boundary = if wipeout.clip_type == crate::entities::WipeoutClipType::Rectangular
-        && wipeout.clip_boundary_vertices.len() >= 2
-    {
+    let boundary = if wipeout.clip_type == crate::entities::WipeoutClipType::Rectangular {
         let min = wipeout.clip_boundary_vertices[0];
         let max = wipeout.clip_boundary_vertices[1];
-        [
+        vec![
             Vector2::new(min.x.min(max.x), min.y.min(max.y)),
             Vector2::new(max.x.max(min.x), min.y.min(max.y)),
             Vector2::new(max.x.max(min.x), max.y.max(min.y)),
             Vector2::new(min.x.min(max.x), max.y.max(min.y)),
         ]
-        .to_vec()
     } else {
         wipeout.clip_boundary_vertices.clone()
     };
@@ -8032,41 +8050,29 @@ fn wipeout_triangles(wipeout: &crate::entities::Wipeout) -> Vec<Vector3> {
             + wipeout.u_vector * (point.x + wipeout.size.x * 0.5)
             + wipeout.v_vector * (wipeout.size.y * 0.5 - point.y)
     };
-    let hole: Vec<Vector3> = boundary.into_iter().map(to_world).collect();
-    if hole.len() < 3 {
+    (boundary.len() >= 3).then(|| boundary.into_iter().map(to_world).collect())
+}
+
+fn wipeout_triangles(wipeout: &crate::entities::Wipeout, clip: Option<&[Vector3]>) -> Vec<Vector3> {
+    let outer = wipeout.corners().to_vec();
+    let Some(clip) = clip else {
         return fan_triangles(&outer);
-    }
-    let mut rings = outer.clone();
-    let mut flat = Vec::with_capacity((outer.len() + hole.len()) * 2);
-    for point in &outer {
-        flat.extend([point.x, point.y]);
-    }
-    let hole_start = outer.len();
-    rings.extend(hole.iter().copied());
-    for point in &hole {
-        flat.extend([point.x, point.y]);
-    }
-    let indices = if wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside {
-        crate::render::earcut(&flat, &[hole_start])
-    } else {
-        let mut clipped = Vec::new();
-        let hole_flat: Vec<f64> = hole.iter().flat_map(|point| [point.x, point.y]).collect();
-        let indices = crate::render::earcut(&hole_flat, &[]);
-        for index in indices {
-            if let Some(point) = hole.get(index) {
-                clipped.push(*point);
-            }
-        }
-        return if clipped.is_empty() {
-            fan_triangles(&outer)
-        } else {
-            clipped
-        };
     };
-    indices
+    let flat = |ring: &[Vector3]| ring.iter().flat_map(|point| [point.x, point.y]).collect::<Vec<_>>();
+    if wipeout.clip_mode == crate::entities::WipeoutClipMode::Inside {
+        let rings = [&outer, clip].concat();
+        let indices = crate::render::earcut(&flat(&rings), &[outer.len()]);
+        return indices.into_iter().filter_map(|index| rings.get(index).copied()).collect();
+    }
+    let triangles: Vec<Vector3> = crate::render::earcut(&flat(clip), &[])
         .into_iter()
-        .filter_map(|index| rings.get(index).copied())
-        .collect()
+        .filter_map(|index| clip.get(index).copied())
+        .collect();
+    if triangles.is_empty() {
+        fan_triangles(&outer)
+    } else {
+        triangles
+    }
 }
 
 fn extent_is_real(min: Vector3, max: Vector3) -> bool {
