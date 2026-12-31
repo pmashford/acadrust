@@ -6414,6 +6414,25 @@ fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
 }
 
 
+/// Measured in BricsCAD V27 at heights 1, 5 and 100: up to a tenth of the text
+/// height the width is no width, and just above it each word has a line.
+#[test]
+fn bricscad_does_not_wrap_text_to_a_tenth_of_its_height() {
+    let wide = |width: f64, as_bricscad: bool| {
+        let mut doc = doc();
+        let mut mtext = MText::with_value("BRUCE HIGHWAY", Vector3::ZERO).with_height(5.0);
+        mtext.rectangle_width = width;
+        doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+        let options = CompileOptions { as_bricscad, solid_style: SolidStyle::Wireframe, ..CompileOptions::default() };
+        let scene = compile(&doc, &options);
+        let ys = || scene.strokes.iter().flat_map(|s| &s.points).map(|p| p.y);
+        ys().fold(f64::MIN, f64::max) - ys().fold(f64::MAX, f64::min) < 6.0
+    };
+    assert!(wide(0.0, true) && wide(0.06, true) && wide(0.5, true), "one line");
+    assert!(!wide(0.55, true), "wrapped");
+    assert!(!wide(0.06, false), "the library's own reading");
+}
+
 #[test]
 fn a_partial_compile_draws_the_listed_objects_and_says_which_marks_are_whose() {
     let mut doc = CadDocument::new();

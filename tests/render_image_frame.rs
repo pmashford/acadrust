@@ -39,6 +39,12 @@ fn a_display_only_frame_is_not_plotted() {
     assert_eq!(frame_strokes(2, true), 0);
 }
 
+/// Files hold a 3 that IMAGEFRAME cannot be set to. BricsCAD plots no frame.
+#[test]
+fn a_setting_that_does_not_exist_plots_no_frame() {
+    assert_eq!(frame_strokes(3, true), 0);
+}
+
 #[test]
 fn a_plotted_frame_is_plotted() {
     assert_eq!(frame_strokes(1, true), 1);
