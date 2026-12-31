@@ -89,6 +89,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         include_hidden_layers: options.include_hidden_layers,
         searchable_shape_text: options.searchable_shape_text,
         skip_non_plot_layers: options.skip_non_plot_layers,
+        apart: false,
         linetypes: options.linetypes,
         curve_samples: options.curve_samples,
         active_transform: Transform::identity(),
@@ -110,6 +111,9 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         order: 0,
         units: options.units.as_ref(),
     };
+    if sheet && options.unplotted {
+        compiler.scene.unplotted = Some(Box::new(compiler.scratch_scene()));
+    }
     compiler.walk_block(&block, &Frame::model(), &Transform::identity(), &[]);
     let mut scene = compiler.scene;
     scene.patterns = compiler.patterns.elements;
@@ -336,6 +340,8 @@ struct Compiler<'a> {
     searchable_shape_text: bool,
     /// From [`CompileOptions::skip_non_plot_layers`](super::CompileOptions::skip_non_plot_layers).
     skip_non_plot_layers: bool,
+    /// Set while what is not plotted is drawn, into [`Scene::unplotted`].
+    apart: bool,
     /// Transform of the entity currently being emitted. This lets helpers
     /// that receive already-world-space points still inherit insert scale.
     active_transform: Transform,
@@ -1076,34 +1082,11 @@ impl Compiler<'_> {
             return Some(self.model_bounds.len() - 1);
         };
         let handles = self.ordered_handles(record);
-        let scratch = Scene {
-            strokes: Vec::new(),
-            fills: Vec::new(),
-            glyphs: Vec::new(),
-            pictures: Vec::new(),
-            fallbacks: Vec::new(),
-            skipped: Vec::new(),
-            fonts: Vec::new(),
-            missing_fonts: Vec::new(),
-            dash_vertices: 0,
-            spans: Vec::new(),
-            patterns: Vec::new(),
-            unplotted: None,
-            visual_style: self.scene.visual_style.clone(),
-            model_lineweight_px_per_mm: self.scene.model_lineweight_px_per_mm,
-            sheet_units_per_mm: self.scene.sheet_units_per_mm,
-        };
+        let scratch = self.scratch_scene();
         let saved_scene = std::mem::replace(&mut self.scene, scratch);
         let saved_budget = self.budget.take();
         let measure_max = saved_budget.as_ref().map(|budget| budget.max);
-        let known_fonts: HashSet<String> = self.fonts.keys().cloned().collect();
-        // Fonts looked up inside xrefs while measuring, like the drawing's own,
-        // are looked up again when drawn, so their misses reach the scene.
-        let known_xref_fonts: HashMap<usize, HashSet<String>> = self
-            .other_docs
-            .iter()
-            .map(|(id, caches)| (*id, caches.fonts.keys().cloned().collect()))
-            .collect();
+        let known_fonts = self.known_fonts();
         // Measured with every layer thawed: an entity frozen in the viewport
         // that triggers the measure may show in the next one.
         let saved_frozen = std::mem::take(&mut self.viewport_frozen);
@@ -1161,12 +1144,7 @@ impl Compiler<'_> {
         self.decorated_sources.clear();
         self.viewport_frozen = saved_frozen;
         self.viewport_layers = saved_layers;
-        self.fonts.retain(|name, _| known_fonts.contains(name));
-        // Each cache is trimmed on its own: the order reaches nothing.
-        self.other_docs.iter_mut().for_each(|(id, caches)| match known_xref_fonts.get(id) {
-            Some(known) => caches.fonts.retain(|name, _| known.contains(name)),
-            None => caches.fonts.clear(),
-        });
+        self.forget_fonts_but(&known_fonts);
         self.scene = saved_scene;
         self.budget = saved_budget;
         self.model_bounds.push(MeasuredBounds {
@@ -1377,6 +1355,66 @@ impl Compiler<'_> {
         }
     }
 
+    /// An empty scene that looks as the one being drawn does.
+    fn scratch_scene(&self) -> Scene {
+        Scene {
+            strokes: Vec::new(),
+            fills: Vec::new(),
+            glyphs: Vec::new(),
+            pictures: Vec::new(),
+            fallbacks: Vec::new(),
+            skipped: Vec::new(),
+            fonts: Vec::new(),
+            missing_fonts: Vec::new(),
+            dash_vertices: 0,
+            spans: Vec::new(),
+            patterns: Vec::new(),
+            unplotted: None,
+            visual_style: self.scene.visual_style.clone(),
+            model_lineweight_px_per_mm: self.scene.model_lineweight_px_per_mm,
+            sheet_units_per_mm: self.scene.sheet_units_per_mm,
+        }
+    }
+
+    /// The names of the fonts looked up so far, here and in each xref.
+    fn known_fonts(&self) -> (HashSet<String>, HashMap<usize, HashSet<String>>) {
+        let names = |fonts: &HashMap<String, Option<FaceFont>>| fonts.keys().cloned().collect();
+        (names(&self.fonts), self.other_docs.iter().map(|(id, caches)| (*id, names(&caches.fonts))).collect())
+    }
+
+    /// Forgets the fonts first looked up while drawing into a scratch scene:
+    /// they are looked up again when drawn, so their misses reach the scene.
+    fn forget_fonts_but(&mut self, (known, known_in_xrefs): &(HashSet<String>, HashMap<usize, HashSet<String>>)) {
+        self.fonts.retain(|name, _| known.contains(name));
+        // Each cache is trimmed on its own: the order reaches nothing.
+        self.other_docs.iter_mut().for_each(|(id, caches)| match known_in_xrefs.get(id) {
+            Some(known) => caches.fonts.retain(|name, _| known.contains(name)),
+            None => caches.fonts.clear(),
+        });
+    }
+
+    /// Runs `draw` with [`Scene::unplotted`] in the scene's place, on a
+    /// sheet's paper and when asked for.
+    fn draw_apart(&mut self, draw: impl FnOnce(&mut Self)) {
+        if self.current_viewport.is_some() {
+            return;
+        }
+        // Taken out, so nothing in it is set apart again.
+        let Some(apart) = self.scene.unplotted.take() else {
+            return;
+        };
+        let known_fonts = self.known_fonts();
+        let budget = self.budget.clone();
+        let plotted = std::mem::replace(&mut self.scene, *apart);
+        self.apart = true;
+        draw(self);
+        self.apart = false;
+        let apart = std::mem::replace(&mut self.scene, plotted);
+        self.scene.unplotted = Some(Box::new(apart));
+        self.budget = budget;
+        self.forget_fonts_but(&known_fonts);
+    }
+
     fn draw_inner(
         &mut self,
         entity: &EntityType,
@@ -1384,6 +1422,15 @@ impl Compiler<'_> {
         transform: &Transform,
         path: &[Handle],
     ) {
+        if let EntityType::Viewport(viewport) = entity {
+            // The first is the paper's own view.
+            if viewport.id != 1 {
+                let corners: Vec<Vector3> = super::sheet::viewport_rectangle(viewport).into_iter().map(|p| Vector3::new(p.x, p.y, 0.0)).collect();
+                let corners = world(transform, corners);
+                let source = EntityRef { handle: entity.common().handle, insert_path: path.into() };
+                self.draw_apart(|this| this.emit_dedicated(&corners, entity, frame, source));
+            }
+        }
         // An invisible viewport hides its frame only: a drawing view's
         // viewport is invisible and still shows its view.
         if entity.common().invisible && !(self.sheet && matches!(entity, EntityType::Viewport(_))) {
@@ -1401,12 +1448,15 @@ impl Compiler<'_> {
             Some(info) => *info,
             None => LayerInfo::of(self.doc, layer),
         };
-        if !self.include_hidden_layers && on_layer.hidden {
+        if !self.include_hidden_layers && on_layer.hidden && (on_layer.frozen || !self.apart) {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: format!("layer {layer} is off or frozen"),
                 source,
             });
+            if !on_layer.frozen && !matches!(entity, EntityType::Viewport(_)) {
+                self.draw_apart(|this| this.draw_inner(entity, frame, transform, path));
+            }
             return;
         }
         // A viewport on a layer that does not plot still plots what it shows;
@@ -1414,12 +1464,14 @@ impl Compiler<'_> {
         if self.skip_non_plot_layers
             && !matches!(entity, EntityType::Viewport(_))
             && on_layer.not_plotted
+            && !self.apart
         {
             self.scene.skipped.push(SkippedEntity {
                 kind: kind_of(entity).to_string(),
                 reason: format!("layer {layer} is not plotted"),
                 source,
             });
+            self.draw_apart(|this| this.draw_inner(entity, frame, transform, path));
             return;
         }
         if on_layer.handle.is_some_and(|handle| self.viewport_frozen.contains(&handle)) {
@@ -9586,7 +9638,9 @@ fn spans(alignment: TextHorizontalAlignment) -> bool {
 
 #[derive(Clone, Copy)]
 struct LayerInfo {
+    /// Off or frozen.
     hidden: bool,
+    frozen: bool,
     not_plotted: bool,
     handle: Option<Handle>,
 }
@@ -9595,6 +9649,7 @@ impl LayerInfo {
     fn of(doc: &CadDocument, name: &str) -> Self {
         Self {
             hidden: layer_is_hidden(doc, name),
+            frozen: doc.layers.get(name).is_some_and(|l| l.flags.frozen),
             not_plotted: layer_is_not_plotted(doc, name),
             handle: doc.layers.get(name).map(|l| l.handle).filter(|h| !h.is_null()),
         }
