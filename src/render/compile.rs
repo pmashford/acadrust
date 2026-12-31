@@ -261,6 +261,7 @@ fn blank_scene(
         dash_vertices: 0,
         spans: Vec::new(),
         patterns: Vec::new(),
+        unplotted: None,
         visual_style: visual,
         model_lineweight_px_per_mm: options.model_lineweight_px_per_mm,
         sheet_units_per_mm: if sheet {
@@ -1087,6 +1088,7 @@ impl Compiler<'_> {
             dash_vertices: 0,
             spans: Vec::new(),
             patterns: Vec::new(),
+            unplotted: None,
             visual_style: self.scene.visual_style.clone(),
             model_lineweight_px_per_mm: self.scene.model_lineweight_px_per_mm,
             sheet_units_per_mm: self.scene.sheet_units_per_mm,
