@@ -2320,6 +2320,122 @@ fn viewport_clip_boundary_replaces_the_rectangle() {
     }));
 }
 
+/// Model space seen through a viewport whose outline goes round a
+/// hole: out along a bridge, round the hole, and back along the same bridge.
+#[test]
+fn viewport_boundary_with_a_bridged_hole_leaves_only_the_hole_out() {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Line(Line::from_coords(-20.0, 1.0, 0.0, 20.0, 1.0, 0.0))).unwrap();
+    let mut boundary = LwPolyline::new();
+    boundary.is_closed = true;
+    boundary.vertices = [
+        (10.0, 10.0),
+        (10.0, 0.0),
+        // The bridge to the hole, the hole, and the bridge back.
+        (4.0, 0.5),
+        (4.0, 3.0),
+        (-3.0, 3.0),
+        (-3.0, -3.0),
+        (4.0, -3.0),
+        (4.0, 0.5),
+        (10.0, 0.0),
+        (10.0, -10.0),
+        (-10.0, -10.0),
+        (-10.0, 10.0),
+    ]
+    .map(|(x, y)| LwVertex::new(Vector2::new(x, y)))
+    .to_vec();
+    let boundary_handle = doc.add_entity_to_layout(EntityType::LwPolyline(boundary), "Layout1").unwrap();
+    let mut viewport = model_window(Vector3::ZERO, 40.0, 40.0, 40.0);
+    viewport.clip_boundary_handle = boundary_handle;
+    viewport.status.non_rectangular_clipping = true;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1").unwrap();
+
+    let scene = compile(&doc, &layout("Layout1"));
+    let mut shown: Vec<_> = two_point_strokes(&scene)
+        .into_iter()
+        .filter(|stroke| stroke.points.iter().all(|p| (p.y - 1.0).abs() < 1e-6))
+        .map(|stroke| (stroke.points[0].x.min(stroke.points[1].x), stroke.points[0].x.max(stroke.points[1].x)))
+        .collect();
+    shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let joined = shown.iter().fold(Vec::<(f64, f64)>::new(), |mut all, s| {
+        match all.last_mut() {
+            Some(last) if (last.1 - s.0).abs() < 1e-6 => last.1 = s.1,
+            _ => all.push(*s),
+        }
+        all
+    });
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    assert!(joined.len() == 2 && near(joined[0], (-10.0, -3.0)) && near(joined[1], (4.0, 10.0)), "{joined:?}");
+}
+
+/// A layer can have a colour, lineweight, linetype and transparency of its own
+/// in one viewport (AutoCAD's VP Color and the rest): that viewport draws
+/// what is ByLayer with them, and nothing else does.
+#[test]
+fn a_layers_viewport_overrides_draw_in_that_viewport_alone() {
+    use crate::objects::{KnownXRecordKind as Kind, XRecordValue};
+    let mut doc = doc();
+    doc.header.lineweight_display = true;
+    add_dashed(&mut doc);
+    let mut layer = Layer::new("Walls");
+    layer.color = Color::RED;
+    layer.line_weight = LineWeight::Value(50);
+    layer.set_handle(doc.allocate_handle());
+    let layer_handle = layer.handle;
+    doc.layers.add(layer).unwrap();
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 8.0, 0.0, 0.0);
+    line.common.layer = "Walls".to_string();
+    doc.add_entity(EntityType::Line(line.clone())).unwrap();
+    // Its own colour and lineweight win over the viewport's.
+    line.start.y = 2.0;
+    line.end.y = 2.0;
+    line.common.color = Color::BLUE;
+    line.common.line_weight = LineWeight::Value(100);
+    line.common.linetype = "Continuous".to_string();
+    doc.add_entity(EntityType::Line(line.clone())).unwrap();
+    // On the paper, the layer is itself.
+    line.common = EntityCommon { layer: "Walls".to_string(), ..EntityCommon::default() };
+    line.start.y = -30.0;
+    line.end.y = -30.0;
+    doc.add_entity_to_layout(EntityType::Line(line), "Layout1").unwrap();
+    let mut views = Vec::new();
+    for x in [0.0, 100.0] {
+        let viewport = model_window(Vector3::new(x, 0.0, 0.0), 20.0, 20.0, 20.0);
+        views.push(doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1").unwrap());
+    }
+    let dashed = doc.allocate_handle();
+    doc.line_types.get_mut("DASHED").unwrap().set_handle(dashed);
+    // Colours are packed as in the file: 0xC3 an index, 0xC2 red, green, blue.
+    for (kind, value) in [
+        (Kind::LayerViewportColorOverride, XRecordValue::Int32(0xC300_0003_u32 as i32)),
+        (Kind::LayerViewportLineweightOverride, XRecordValue::Int32(18)),
+        (Kind::LayerViewportLinetypeOverride, XRecordValue::Handle(dashed)),
+        (Kind::LayerViewportAlphaOverride, XRecordValue::Int32(0x0200_007F)),
+    ] {
+        assert!(doc.set_layer_viewport_override(layer_handle, kind, views[1], value));
+    }
+
+    let look = |doc: &CadDocument, low: f64, y: f64| {
+        let scene = compile(doc, &layout("Layout1"));
+        let on: Vec<_> = scene
+            .strokes
+            .iter()
+            .filter(|s| s.style.layer == "Walls" && s.points.iter().all(|p| (p.y - y).abs() < 1e-6 && p.x > low - 1.0 && p.x < low + 9.0))
+            .collect();
+        let style = &on.first().expect("drawn").style;
+        (style.rgb, style.lineweight_mm, (style.opacity * 100.0).round(), on.len() > 1 || on[0].pattern.is_some())
+    };
+    assert_eq!(look(&doc, 0.0, 0.0), ([255, 0, 0], 0.5, 100.0, false), "the other viewport");
+    assert_eq!(look(&doc, 100.0, 0.0), ([0, 255, 0], 0.18, 50.0, true), "the viewport");
+    assert_eq!(look(&doc, 100.0, 2.0), ([0, 0, 255], 1.0, 50.0, false), "an object's own");
+    assert_eq!(look(&doc, 0.0, -30.0), ([255, 0, 0], 0.5, 100.0, false), "the paper");
+
+    let rgb = XRecordValue::Int32(0xC20A_141E_u32 as i32);
+    assert!(doc.set_layer_viewport_override(layer_handle, Kind::LayerViewportColorOverride, views[1], rgb));
+    assert_eq!(look(&doc, 100.0, 0.0).0, [10, 20, 30]);
+}
+
 #[test]
 fn viewport_freeze_hides_only_the_model_picture() {
     let mut doc = doc();
