@@ -2478,10 +2478,11 @@ fn what_a_sheet_holds_and_does_not_plot_is_drawn_apart() {
     block.set_handle(doc.allocate_handle());
     let owner = block.handle;
     doc.block_records.add(block).unwrap();
-    let mut mark = line("Marks", 40.0);
-    mark.common_mut().owner_handle = owner;
-    doc.add_entity(mark).unwrap();
-    doc.add_entity_to_layout(EntityType::Insert(Box::new(Insert::new("Title", Vector3::ZERO))), "Layout1").unwrap();
+    for mut one in [line("Marks", 40.0), line("0", 45.0), line("Frozen", 48.0)] {
+        one.common_mut().owner_handle = owner;
+        doc.add_entity(one).unwrap();
+    }
+    doc.add_entity_to_layout(EntityType::Insert(Box::new(Insert::new("Title", Vector3::new(200.0, 0.0, 0.0)))), "Layout1").unwrap();
     // In model space nothing is the sheet's.
     doc.add_entity(line("Marks", 0.0)).unwrap();
     let mut viewport = model_window(Vector3::new(100.0, 0.0, 0.0), 20.0, 10.0, 10.0);
@@ -2491,13 +2492,29 @@ fn what_a_sheet_holds_and_does_not_plot_is_drawn_apart() {
     let options = CompileOptions { skip_non_plot_layers: true, ..layout("Layout1") };
     let plain = compile(&doc, &options);
     assert!(plain.unplotted.is_none());
-    let scene = compile(&doc, &CompileOptions { unplotted: true, ..options });
-    assert_eq!(scene.strokes, plain.strokes, "what is plotted stays the same");
-    assert_eq!(scene.skipped, plain.skipped);
-    let apart = scene.unplotted.expect("asked for");
+    let mut scene = compile(&doc, &CompileOptions { unplotted: true, ..options });
+    let apart = scene.unplotted.take().expect("asked for");
+    assert_eq!(scene, plain, "what is plotted stays the same");
     let mut from: Vec<f64> = apart.strokes.iter().map(|s| s.points.iter().map(|p| p.x).fold(f64::MAX, f64::min)).collect();
     from.sort_by(f64::total_cmp);
-    assert_eq!(from, [10.0, 20.0, 30.0, 40.0, 90.0]);
+    assert_eq!(from, [10.0, 20.0, 30.0, 90.0, 240.0]);
+}
+
+#[test]
+fn what_a_sheet_does_not_plot_has_a_vertex_budget_of_its_own() {
+    let mut doc = doc();
+    for (layer, count) in [("0", 60), ("Defpoints", 60)] {
+        for at in 0..count {
+            let mut line = Line::from_coords(f64::from(at), 0.0, 0.0, f64::from(at), 1.0, 0.0);
+            line.common.layer = layer.to_string();
+            doc.add_entity_to_layout(EntityType::Line(line), "Layout1").unwrap();
+        }
+    }
+    let options = CompileOptions { skip_non_plot_layers: true, unplotted: true, max_vertices: Some(100), ..layout("Layout1") };
+    let scene = compile(&doc, &options);
+    let apart = scene.unplotted.expect("asked for");
+    // Both stop once they are over it: at the 51st line, not the 60th or the first.
+    assert_eq!((scene.strokes.len(), apart.strokes.len()), (51, 51));
 }
 
 #[test]
