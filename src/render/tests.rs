@@ -2434,6 +2434,21 @@ fn a_layers_viewport_overrides_draw_in_that_viewport_alone() {
     let rgb = XRecordValue::Int32(0xC20A_141E_u32 as i32);
     assert!(doc.set_layer_viewport_override(layer_handle, Kind::LayerViewportColorOverride, views[1], rgb));
     assert_eq!(look(&doc, 100.0, 0.0).0, [10, 20, 30]);
+
+    // What a layer cannot have is no override: colour "none" (257), a
+    // lineweight or linetype ByLayer.
+    let by_layer = doc.allocate_handle();
+    doc.line_types.get_mut("ByLayer").unwrap().set_handle(by_layer);
+    for (kind, value) in [
+        (Kind::LayerViewportColorOverride, XRecordValue::Int32(0xC300_0101_u32 as i32)),
+        (Kind::LayerViewportLineweightOverride, XRecordValue::Int32(-1)),
+        (Kind::LayerViewportLinetypeOverride, XRecordValue::Handle(by_layer)),
+        (Kind::LayerViewportAlphaOverride, XRecordValue::Int32(0x0200_00FF)),
+    ] {
+        assert!(doc.set_layer_viewport_override(layer_handle, kind, views[1], value));
+    }
+    doc.layers.get_mut("Walls").unwrap().line_type = "DASHED".to_string();
+    assert_eq!(look(&doc, 100.0, 0.0), ([255, 0, 0], 0.5, 100.0, true), "as the layer is");
 }
 
 #[test]
@@ -6485,6 +6500,7 @@ fn bricscad_does_not_wrap_text_to_a_tenth_of_its_height() {
         let options = CompileOptions { as_bricscad, solid_style: SolidStyle::Wireframe, ..CompileOptions::default() };
         let scene = compile(&doc, &options);
         let ys = || scene.strokes.iter().flat_map(|s| &s.points).map(|p| p.y);
+        assert!(ys().count() > 0, "nothing drawn");
         ys().fold(f64::MIN, f64::max) - ys().fold(f64::MAX, f64::min) < 6.0
     };
     assert!(wide(0.0, true) && wide(0.06, true) && wide(0.5, true), "one line");

@@ -44,6 +44,7 @@ fn a_display_only_frame_is_not_plotted() {
 #[test]
 fn a_setting_that_does_not_exist_plots_no_frame() {
     assert_eq!(frame_strokes(3, true), 0);
+    assert_eq!(frame_strokes(3, false), 1);
 }
 
 #[test]
@@ -86,6 +87,8 @@ fn an_ole_frame_is_plotted_only_when_oleframe_says_so() {
 
 #[test]
 fn model_space_hides_an_ole_frame_only_at_0() {
-    assert_eq!(ole_strokes(None, false), 1);
+    for shown in [None, Some("1"), Some("2")] {
+        assert_eq!(ole_strokes(shown, false), 1);
+    }
     assert_eq!(ole_strokes(Some("0"), false), 0);
 }
