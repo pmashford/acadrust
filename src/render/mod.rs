@@ -206,6 +206,10 @@ pub struct CompileOptions {
     /// layer-0 geometry inside an insert follows the insert's layer.
     /// Defaults to `false`: the on-screen view keeps those layers.
     pub skip_non_plot_layers: bool,
+    /// Also draw what a sheet holds and does not plot, apart, in
+    /// [`Scene::unplotted`]. BricsCAD centres a plot on that too.
+    /// Defaults to `false`.
+    pub unplotted: bool,
     /// Stop compiling once the scene holds this many vertices (stroke points
     /// plus fill and picture triangle corners). Every entity reached after
     /// that is dropped and one [`SkippedEntity`] with reason
@@ -302,6 +306,7 @@ impl Default for CompileOptions {
             include_hidden_layers: false,
             searchable_shape_text: false,
             skip_non_plot_layers: false,
+            unplotted: false,
             max_vertices: None,
             max_hatch_pattern_lines: None,
             linetypes: None,

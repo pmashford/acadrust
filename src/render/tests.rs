@@ -2451,6 +2451,72 @@ fn a_layers_viewport_overrides_draw_in_that_viewport_alone() {
     assert_eq!(look(&doc, 100.0, 0.0), ([255, 0, 0], 0.5, 100.0, true), "as the layer is");
 }
 
+/// BricsCAD V27 centres a plot on all of a sheet's paper that is neither
+/// frozen nor invisible, plotted or not, and on every viewport's rectangle.
+#[test]
+fn what_a_sheet_holds_and_does_not_plot_is_drawn_apart() {
+    let line = |layer: &str, x: f64| {
+        let mut line = Line::from_coords(x, 0.0, 0.0, x + 1.0, 0.0, 0.0);
+        line.common.layer = layer.to_string();
+        EntityType::Line(line)
+    };
+    let mut doc = doc();
+    for (name, plots, off, frozen) in [("Marks", false, false, false), ("Off", true, true, false), ("Frozen", true, false, true)] {
+        let mut layer = Layer::new(name);
+        layer.is_plottable = plots;
+        layer.flags.off = off;
+        layer.flags.frozen = frozen;
+        doc.layers.add(layer).unwrap();
+    }
+    let mut hidden = line("0", 60.0);
+    hidden.common_mut().invisible = true;
+    for one in [line("0", 0.0), line("Marks", 10.0), line("Defpoints", 20.0), line("Off", 30.0), line("Frozen", 50.0), hidden] {
+        doc.add_entity_to_layout(one, "Layout1").unwrap();
+    }
+    // One inside a block, as in a title block.
+    let mut block = BlockRecord::new("Title");
+    block.set_handle(doc.allocate_handle());
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    for mut one in [line("Marks", 40.0), line("0", 45.0), line("Frozen", 48.0)] {
+        one.common_mut().owner_handle = owner;
+        doc.add_entity(one).unwrap();
+    }
+    doc.add_entity_to_layout(EntityType::Insert(Box::new(Insert::new("Title", Vector3::new(200.0, 0.0, 0.0)))), "Layout1").unwrap();
+    // In model space nothing is the sheet's.
+    doc.add_entity(line("Marks", 0.0)).unwrap();
+    let mut viewport = model_window(Vector3::new(100.0, 0.0, 0.0), 20.0, 10.0, 10.0);
+    viewport.common.layer = "Frozen".to_string();
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1").unwrap();
+
+    let options = CompileOptions { skip_non_plot_layers: true, ..layout("Layout1") };
+    let plain = compile(&doc, &options);
+    assert!(plain.unplotted.is_none());
+    let mut scene = compile(&doc, &CompileOptions { unplotted: true, ..options });
+    let apart = scene.unplotted.take().expect("asked for");
+    assert_eq!(scene, plain, "what is plotted stays the same");
+    let mut from: Vec<f64> = apart.strokes.iter().map(|s| s.points.iter().map(|p| p.x).fold(f64::MAX, f64::min)).collect();
+    from.sort_by(f64::total_cmp);
+    assert_eq!(from, [10.0, 20.0, 30.0, 90.0, 240.0]);
+}
+
+#[test]
+fn what_a_sheet_does_not_plot_has_a_vertex_budget_of_its_own() {
+    let mut doc = doc();
+    for (layer, count) in [("0", 60), ("Defpoints", 60)] {
+        for at in 0..count {
+            let mut line = Line::from_coords(f64::from(at), 0.0, 0.0, f64::from(at), 1.0, 0.0);
+            line.common.layer = layer.to_string();
+            doc.add_entity_to_layout(EntityType::Line(line), "Layout1").unwrap();
+        }
+    }
+    let options = CompileOptions { skip_non_plot_layers: true, unplotted: true, max_vertices: Some(100), ..layout("Layout1") };
+    let scene = compile(&doc, &options);
+    let apart = scene.unplotted.expect("asked for");
+    // Both stop once they are over it: at the 51st line, not the 60th or the first.
+    assert_eq!((scene.strokes.len(), apart.strokes.len()), (51, 51));
+}
+
 #[test]
 fn viewport_freeze_hides_only_the_model_picture() {
     let mut doc = doc();
