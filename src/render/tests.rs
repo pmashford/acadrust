@@ -6414,6 +6414,20 @@ fn mtext_wraps_by_the_ink_of_a_word_not_its_advance() {
 }
 
 
+#[test]
+fn lineweights_are_scaled_when_asked() {
+    let mut doc = doc();
+    doc.header.lineweight_display = true;
+    for weight in [LineWeight::Value(50), LineWeight::Default] {
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.line_weight = weight;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let options = CompileOptions { lineweight_scale: 0.5, ..CompileOptions::default() };
+    let widths: Vec<f64> = compile(&doc, &options).strokes.iter().map(|s| s.style.lineweight_mm).collect();
+    assert_eq!(widths, [0.25, 0.125]);
+}
+
 /// Measured in BricsCAD V27 at heights 1, 5 and 100: up to a tenth of the text
 /// height the width is no width, and just above it each word has a line.
 #[test]

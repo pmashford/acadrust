@@ -251,12 +251,16 @@ pub struct CompileOptions {
     /// - a TEXT's width factor is its own, not multiplied by its style's;
     /// - TrueType underlines are measured with the text height as the height
     ///   of a capital;
-    /// - a picture's brightness and contrast move its greys as BricsCAD's do.
+    /// - a picture's brightness and contrast move its greys as BricsCAD's do;
+    /// - a MTEXT no wider than a tenth of its text height is not wrapped.
     pub as_bricscad: bool,
     /// The plot style's lineweight (1/100 mm) for text coloured by a `\\C`
     /// code inside a MTEXT, by colour index: its underline is drawn with it.
     /// Colours not listed keep the MTEXT's own lineweight.
     pub code_lineweights: std::collections::HashMap<u8, i16>,
+    /// Every lineweight times this. A page setup that says "scale lineweights"
+    /// plots them at the plot scale: 0.5 for a sheet plotted at 1:2.
+    pub lineweight_scale: f64,
     /// Where the pixels of placed picture files are held. Give every compile
     /// of one print run or live session the same store, and each file is
     /// decoded once however often it is placed.
@@ -305,6 +309,7 @@ impl Default for CompileOptions {
             linetype_mode: LinetypeMode::Cut,
             as_bricscad: false,
             code_lineweights: Default::default(),
+            lineweight_scale: 1.0,
             pictures: Default::default(),
         }
     }

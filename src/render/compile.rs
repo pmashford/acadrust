@@ -105,6 +105,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         linetype_mode: options.linetype_mode,
         as_bricscad: options.as_bricscad,
         code_lineweights: options.code_lineweights.clone(),
+        lineweight_scale: options.lineweight_scale,
         patterns: PatternTable::default(),
         order: 0,
         units: options.units.as_ref(),
@@ -376,6 +377,8 @@ struct Compiler<'a> {
     as_bricscad: bool,
     /// [`CompileOptions::code_lineweights`](super::CompileOptions::code_lineweights).
     code_lineweights: HashMap<u8, i16>,
+    /// [`CompileOptions::lineweight_scale`](super::CompileOptions::lineweight_scale).
+    lineweight_scale: f64,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
     /// end. Held here rather than in the scene, so the scratch scene of
     /// [`Self::measure_model_bounds`] cannot shift the indices.
@@ -1669,6 +1672,7 @@ impl Compiler<'_> {
                         frame,
                         &self.visual,
                         self.sheet,
+                        self.lineweight_scale,
                     ));
                     let color_of =
                         |color: Color| match color {
@@ -1746,6 +1750,7 @@ impl Compiler<'_> {
                     frame,
                     &self.visual,
                     self.sheet,
+                    self.lineweight_scale,
                 ));
                 let marks = pattern_elements(
                     self.doc,
@@ -2712,6 +2717,7 @@ impl Compiler<'_> {
                 frame,
                 &self.visual,
                 self.sheet,
+                self.lineweight_scale,
             ));
             self.emit_plain(&points, &[], style, source);
             return;
@@ -2755,7 +2761,7 @@ impl Compiler<'_> {
                 source: source.clone(),
             });
         }
-        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet, self.lineweight_scale);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
@@ -3695,6 +3701,9 @@ impl Compiler<'_> {
         }
         let wrap_width = if columned && mtext.column_data.width > 0.0 {
             mtext.column_data.width
+        } else if self.as_bricscad && mtext.rectangle_width <= 0.1 * mtext.height.abs() {
+            // BricsCAD takes a width this small for none.
+            0.0
         } else {
             mtext.rectangle_width
         };
@@ -4546,6 +4555,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
+            self.lineweight_scale,
         ));
         let marks = pattern_elements(
             self.doc,
@@ -4737,6 +4747,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
+            self.lineweight_scale,
         ));
         self.scene.strokes.push(Stroke {
             points: points.to_vec(),
@@ -4766,6 +4777,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
+            self.lineweight_scale,
         ));
         let marks = pattern_elements(
             self.doc,
@@ -4933,7 +4945,7 @@ impl Compiler<'_> {
             self.fallback(entity, frame, source);
             return;
         }
-        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet);
+        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet, self.lineweight_scale);
         let background = background
             || self.visual.face_color == visual_style::FaceColorMode::Background
             || (self.visual.faces == visual_style::FaceShading::None
@@ -6486,7 +6498,7 @@ impl Compiler<'_> {
         !self.sheet
             || !self.doc.objects.values().any(|object| {
                 matches!(object, crate::objects::ObjectType::RasterVariables(settings)
-                    if matches!(settings.display_image_frame, 0 | 2))
+                    if settings.display_image_frame != 1)
             })
     }
 
@@ -6744,6 +6756,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
+            self.lineweight_scale,
         ));
         for edge in box_edges(&corners) {
             self.scene.strokes.push(Stroke {

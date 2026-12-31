@@ -126,6 +126,7 @@ pub(crate) fn resolve_style(
     frame: &Frame,
     visual: &ResolvedVisualStyle,
     sheet: bool,
+    lineweight_scale: f64,
 ) -> Style {
     let layer_name = effective_layer_ref(&common.layer, frame);
     let layer = layers.row(doc, layer_name);
@@ -168,9 +169,9 @@ pub(crate) fn resolve_style(
         0.0
     } else {
         match weight {
-            LineWeight::Value(value) => value as f64 / 100.0,
+            LineWeight::Value(value) => value as f64 / 100.0 * lineweight_scale,
             LineWeight::Default | LineWeight::ByLayer | LineWeight::ByBlock => {
-                DEFAULT_LINEWEIGHT_MM
+                DEFAULT_LINEWEIGHT_MM * lineweight_scale
             }
         }
     };
