@@ -1842,8 +1842,8 @@ impl LegacyTableStyleOverride {
     pub const FLOW_DIRECTION: i32 = 0x0004;
     const TITLE_SUPPRESSED: i32 = 0x0001;
     const HEADER_SUPPRESSED: i32 = 0x0002;
-    const HORIZONTAL_MARGIN: i32 = 0x0008;
-    const VERTICAL_MARGIN: i32 = 0x0010;
+    pub(crate) const HORIZONTAL_MARGIN: i32 = 0x0008;
+    pub(crate) const VERTICAL_MARGIN: i32 = 0x0010;
     /// Of the title, header and data rows.
     pub(crate) const TEXT_HEIGHTS: [i32; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
 }

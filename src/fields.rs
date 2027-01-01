@@ -2966,6 +2966,7 @@ impl CadDocument {
         extra: &[(usize, usize)],
     ) -> TableBlockPlan {
         use crate::entities::table::CellStylePropertyFlags as P;
+        use crate::entities::table::LegacyTableStyleOverride as Older;
         use crate::entities::{Line, MText, Solid};
         use crate::types::{Color, LineWeight, Transparency, Vector3};
         let style = t
@@ -2975,14 +2976,26 @@ impl CadDocument {
                 _ => None,
             });
         let legacy = t.legacy_style_override.clone().unwrap_or_default();
-        // What a table older than R2010 states for the whole of itself comes
-        // before its table style.
-        let table_margin = |own: Option<f64>, of: fn(&crate::objects::TableStyle) -> f64| {
-            own.filter(|m| *m >= 0.0)
-                .unwrap_or_else(|| style.as_ref().map_or(0.06, |s| of(s)))
+        let drawable = |h: &f64| *h > 0.0 && h.is_finite();
+        let fits = |m: &f64| *m >= 0.0 && m.is_finite();
+        // What a table older than R2010 states for the whole of itself, where
+        // its flags say so, comes before its table style.
+        let table_margin = |bit: i32, own: Option<f64>, styles: Option<f64>| {
+            own.filter(|_| legacy.flags & bit != 0)
+                .filter(fits)
+                .or(styles.filter(fits))
+                .unwrap_or(0.06)
         };
-        let margin = table_margin(legacy.horizontal_cell_margin, |s| s.horizontal_margin);
-        let vmargin = table_margin(legacy.vertical_cell_margin, |s| s.vertical_margin);
+        let margin = table_margin(
+            Older::HORIZONTAL_MARGIN,
+            legacy.horizontal_cell_margin,
+            style.as_ref().map(|s| s.horizontal_margin),
+        );
+        let vmargin = table_margin(
+            Older::VERTICAL_MARGIN,
+            legacy.vertical_cell_margin,
+            style.as_ref().map(|s| s.vertical_margin),
+        );
         let title = !legacy.title_suppressed.unwrap_or(false);
         let header = !legacy.header_suppressed.unwrap_or(false);
         // The kind of a row: title, header, data.
@@ -3012,44 +3025,50 @@ impl CadDocument {
                         .eq_ignore_ascii_case(["_TITLE", "_HEADER", "_DATA"][kind])
                 });
                 match named {
-                    Some((_, n)) if n.cell_style.content_format.text_height > 0.0 => (
+                    Some((_, n)) if drawable(&n.cell_style.content_format.text_height) => (
                         n.cell_style.content_format.text_height,
                         n.cell_style.content_format.cell_alignment,
                     ),
                     _ => {
                         let rs = [&s.title_row_style, &s.header_row_style, &s.data_row_style][kind];
-                        (rs.text_height, rs.alignment as i32)
+                        let height = Some(rs.text_height).filter(|h| h.is_finite());
+                        (height.unwrap_or(0.18), rs.alignment as i32)
                     }
                 }
             })
         };
         // The older record keeps only the heights its flags name, in order.
         let stated_height = |kind: usize| {
-            use crate::entities::table::LegacyTableStyleOverride as Older;
             let stated = |bit: &&i32| legacy.flags & **bit != 0;
             let bit = Older::TEXT_HEIGHTS.get(kind).filter(stated)?;
             let before = Older::TEXT_HEIGHTS.iter().take_while(|b| *b != bit);
             let height = legacy.row_heights.get(before.filter(stated).count())?;
-            Some(*height).filter(|h| *h > 0.0)
+            Some(*height).filter(drawable)
         };
-        // A text style of a fixed height gives it to words that state none.
-        let fixed_height = |handle: Option<Handle>, name: &str| {
+        // A text style by its handle, else by its name.
+        let text_style = |handle: Option<Handle>, name: &str| {
             handle
+                .filter(|h| !h.is_null())
                 .and_then(|h| self.text_styles.iter().find(|s| s.handle == h))
-                .or_else(|| self.text_styles.get(name))
-                .map(|s| s.height)
-                .filter(|h| *h > 0.0)
+                .or_else(|| {
+                    // A style for a shape file has no name.
+                    let name = Some(name).filter(|n| !n.is_empty())?;
+                    self.text_styles.get(name)
+                })
         };
+        // Words that state no height take the fixed height of the text style
+        // their table style gives the row, where it has one. BricsCAD takes no
+        // notice here of the text style the words are in.
         let fixed_by_kind = [0, 1, 2].map(|kind: usize| {
             let s = style.as_ref()?;
             let rs = [&s.title_row_style, &s.header_row_style, &s.data_row_style][kind];
             let name = ["_TITLE", "_HEADER", "_DATA"][kind];
-            let named = s
-                .cell_styles()
+            s.cell_styles()
                 .find(|n| n.name.eq_ignore_ascii_case(name))
-                .map(|n| n.cell_style.content_format.text_style)
-                .filter(|h| !h.is_null());
-            fixed_height(named.or(rs.text_style_handle), &rs.text_style_name)
+                .and_then(|n| text_style(Some(n.cell_style.content_format.text_style), ""))
+                .or_else(|| text_style(rs.text_style_handle, &rs.text_style_name))
+                .map(|s| s.height)
+                .filter(drawable)
         });
         let by_block = |c: &mut EntityCommon| {
             c.layer = "0".into();
@@ -3120,19 +3139,16 @@ impl CadDocument {
                 let own_content = laid.as_deref().and_then(|cell| cell.contents.first());
                 let style_sets = |p: P| own.filter(|s| s.sets(p));
                 let content_sets = |p: P| own_content.filter(|c| c.sets(p));
-                // What the style of the whole table overrides.
-                let whole = |p: P| t.base_style.as_ref().filter(|s| s.sets(p));
-                // What the cell's own style, else its column's, else its row's
-                // overrides (the column's wins where the two cross). A table
-                // scaled as a whole states each row's text height this way.
+                // What the cell's own style, its column's, its row's and the
+                // whole table's override, in that order (the column's wins
+                // where it crosses a row). A table scaled as a whole states
+                // each row's text height this way.
                 let column_style = t.columns.get(c).and_then(|column| column.style.as_ref());
                 let styled = |p: P| {
-                    style_sets(p).or_else(|| {
-                        [column_style, row.style.as_ref()]
-                            .into_iter()
-                            .flatten()
-                            .find(|s| s.sets(p))
-                    })
+                    [own, column_style, row.style.as_ref(), t.base_style.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(move |s| s.sets(p))
                 };
                 if let Some(s) = style_sets(P::BACKGROUND_COLOR).filter(|s| s.fill_enabled) {
                     let (w, h) = span[r][c];
@@ -3159,35 +3175,20 @@ impl CadDocument {
                 }
                 let kind = row_kind(r);
                 let (mut height, mut align) = row_style(kind);
-                // A cell, column or row overriding its style brings its own alignment.
-                if let Some(s) = styled(P::ALIGNMENT).filter(|s| (1..=9).contains(&s.alignment)) {
-                    align = s.alignment;
+                // A cell, column, row or table overriding its style brings its
+                // own alignment.
+                if let Some(own_align) = styled(P::ALIGNMENT)
+                    .map(|s| s.alignment)
+                    .find(|a| (1..=9).contains(a))
+                {
+                    align = own_align;
                 }
                 if let Some(own_height) = content_sets(P::TEXT_HEIGHT)
                     .map(|c| c.text_height)
-                    .filter(|h| *h > 0.0)
-                    .or_else(|| {
-                        styled(P::TEXT_HEIGHT)
-                            .map(|s| s.text_height)
-                            .filter(|h| *h > 0.0)
-                    })
-                    .or_else(|| {
-                        whole(P::TEXT_HEIGHT)
-                            .map(|s| s.text_height)
-                            .filter(|h| *h > 0.0)
-                    })
+                    .filter(drawable)
+                    .or_else(|| styled(P::TEXT_HEIGHT).map(|s| s.text_height).find(drawable))
                     .or_else(|| stated_height(kind))
-                    .or_else(|| {
-                        if let Some(c) = content_sets(P::TEXT_STYLE) {
-                            fixed_height(c.text_style_handle, &c.text_style_name)
-                        } else if let Some(s) =
-                            styled(P::TEXT_STYLE).or_else(|| whole(P::TEXT_STYLE))
-                        {
-                            fixed_height(s.text_style_handle, &s.text_style_name)
-                        } else {
-                            fixed_by_kind[kind]
-                        }
-                    })
+                    .or(fixed_by_kind[kind])
                 {
                     height = own_height;
                 }
@@ -3197,11 +3198,7 @@ impl CadDocument {
                 // the cell's, column's or row's own, else the whole table's, else
                 // the table style's.
                 let side = |p: P, of: fn(&crate::entities::table::CellStyle) -> f64, table: f64| {
-                    styled(p)
-                        .or_else(|| whole(p))
-                        .map(of)
-                        .filter(|m| *m >= 0.0)
-                        .unwrap_or(table)
+                    styled(p).map(of).find(fits).unwrap_or(table)
                 };
                 let left = side(P::MARGIN_LEFT, |s| s.margin_left, margin);
                 let right = side(P::MARGIN_RIGHT, |s| s.margin_right, margin);
