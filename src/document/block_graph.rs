@@ -80,18 +80,23 @@ fn visit_references(object: &mut ObjectType, visit: &mut impl FnMut(&mut Handle)
     true
 }
 
-/// `order` as the copied members have it; a member that was not copied is
-/// left out. The source's raw codes name the source's handles, so they go.
+/// `order` as the copied members have it, a member that was not copied left
+/// out. Only the order of the sort handles counts, and they may name nothing,
+/// so the copies' own handles are dealt out in the order the members are
+/// drawn. The source's raw codes name the source's handles, so they go.
 fn moved_order(order: &SortEntitiesTable, remap: &HashMap<Handle, Handle>) -> SortEntitiesTable {
     let mut moved = SortEntitiesTable::for_block(order.block_owner_handle);
     moved.handle = order.handle;
     moved.owner_handle = order.owner_handle;
-    for entry in order.entries() {
-        if let (Some(entity), Some(sort)) =
-            (remap.get(&entry.entity_handle), remap.get(&entry.sort_handle))
-        {
-            moved.add_entry(*entity, *sort);
-        }
+    let drawn: Vec<Handle> = order
+        .sorted_entries()
+        .iter()
+        .filter_map(|entry| remap.get(&entry.entity_handle).copied())
+        .collect();
+    let mut sorts = drawn.clone();
+    sorts.sort();
+    for (entity, sort) in drawn.into_iter().zip(sorts) {
+        moved.add_entry(entity, sort);
     }
     moved
 }
@@ -103,7 +108,7 @@ impl CadDocument {
     /// `None` when there is nothing to carry, or when the graph holds an
     /// object kind that cannot be moved (the block then copies plain).
     pub fn export_block_graph(&self, record: Handle) -> Option<BlockGraph> {
-        let root = self.extension_dictionary_handle(record);
+        let mut root = self.extension_dictionary_handle(record);
         let mut objects = Vec::new();
         let mut seen = HashSet::new();
         let mut pending: Vec<Handle> = root.into_iter().collect();
@@ -117,9 +122,26 @@ impl CadDocument {
                 continue;
             };
             let mut object = object.clone();
+            if let ObjectType::SortEntitiesTable(order) = &mut object {
+                // An unlisted member is drawn by its own handle: say so, as
+                // the copies' handles may come in another order.
+                let block = order.block_owner_handle;
+                let members = self.block_records.iter().find(|r| r.handle == block);
+                for member in members.into_iter().flat_map(|r| &r.entity_handles) {
+                    if !order.contains(*member) {
+                        order.add_entry(*member, *member);
+                    }
+                }
+            }
             if let ObjectType::Dictionary(d) = &mut object {
+                let held = d.entries.len();
                 if Some(handle) == root {
-                    d.entries.retain(|(name, _)| name != BRICSCAD_BOOKKEEPING);
+                    d.entries
+                        .retain(|(name, _)| !name.eq_ignore_ascii_case(BRICSCAD_BOOKKEEPING));
+                }
+                if d.entries.is_empty() && held > 0 {
+                    root = None;
+                    break;
                 }
             }
             if !visit_references(&mut object, &mut |child| pending.push(*child)) {

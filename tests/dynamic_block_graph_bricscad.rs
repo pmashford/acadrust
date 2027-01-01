@@ -106,6 +106,43 @@ fn its_draw_order_names_the_copied_members_and_no_others() {
     assert_eq!(order.len(), 2, "what was not copied has no place in the order");
 }
 
+/// Draw order is the order of the sort handles, and a member that is not
+/// listed sorts by its own: what they name does not matter.
+#[test]
+fn its_draw_order_holds_whatever_the_handles_are() {
+    let (mut source, record) = bricscad_block();
+    let members = [FIRST, SECOND, Handle::new(0x9004)];
+    source.block_records.get_mut("Box").unwrap().entity_handles = members.to_vec();
+    for object in source.objects.values_mut() {
+        if let ObjectType::SortEntitiesTable(order) = object {
+            order.clear();
+            // SECOND to the front on a handle nothing has; the others unlisted.
+            order.add_entry(SECOND, Handle::new(0xFFFF));
+            order.raw_dxf_codes = Some(vec![(331, "9002".into())]);
+        }
+    }
+    let graph = source.export_block_graph(record).unwrap();
+    let mut doc = CadDocument::new();
+    let here = block(&mut doc);
+    let [low, middle, high] = [(); 3].map(|()| doc.allocate_handle());
+    // The copies were made in another order than the members.
+    doc.import_block_graph(&graph, here, &HashMap::from([(members[0], high), (members[1], middle), (members[2], low)]));
+    let handle = entry(&doc, here, "ACAD_SORTENTS").unwrap();
+    let Some(ObjectType::SortEntitiesTable(order)) = doc.objects.get(&handle) else { panic!("no draw order") };
+    let drawn: Vec<Handle> = order.sorted_entries().iter().map(|e| e.entity_handle).collect();
+    assert_eq!(drawn, [high, low, middle], "FIRST, the third, then SECOND");
+    assert!(order.raw_dxf_codes.is_none(), "the raw codes name the source's handles");
+}
+
+#[test]
+fn a_plain_block_with_only_bricscads_bookkeeping_has_nothing_to_carry() {
+    let (mut source, record) = bricscad_block();
+    let root = source.extension_dictionary_handle(record).unwrap();
+    let Some(ObjectType::Dictionary(d)) = source.objects.get_mut(&root) else { panic!("no dictionary") };
+    d.entries.retain(|(name, _)| name == "BDM_DATABASE");
+    assert!(source.export_block_graph(record).is_none());
+}
+
 #[test]
 fn bricscads_own_bookkeeping_stays_behind() {
     let (doc, here, _) = moved();
