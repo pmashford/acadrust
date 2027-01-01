@@ -1009,18 +1009,10 @@ impl Compiler<'_> {
                     if attribute.flags.invisible {
                         continue;
                     }
-                    let use_align = attribute.horizontal_alignment as u8 != 0
-                        || attribute.vertical_alignment as u8 != 0;
-                    let ab = ctx.text_like_bounds(
-                        &attribute.value,
-                        attribute.insertion_point,
-                        use_align.then_some(attribute.alignment_point),
-                        attribute.height,
-                        attribute.width_factor,
-                        &attribute.text_style,
-                        attribute.normal,
-                        attribute.thickness,
-                    );
+                    let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
+                    let Some((ab, _)) = ctx.entity_bounds(&attribute, "0", 0.0, &mut block_cache, &mut visiting) else {
+                        continue;
+                    };
                     if is_unbounded(ab) {
                         top_box = Some(UNBOUNDED);
                         break;
@@ -1969,14 +1961,16 @@ impl Compiler<'_> {
                 if attribute.flags.invisible {
                     return;
                 }
+                if let Some(mtext) = attribute.embedded_mtext.as_ref().filter(|_| attribute.is_multiline) {
+                    // Its lines are laid out as the MTEXT it holds; the look is the attribute's.
+                    let mut mtext = mtext.clone();
+                    mtext.common = attribute.common.clone();
+                    self.draw_exploded(&EntityType::MText(mtext), frame, transform, path, source);
+                    return;
+                }
                 let decoded;
                 let (text, lines) = if attribute.is_multiline {
-                    let text = attribute
-                        .embedded_mtext
-                        .as_ref()
-                        .map(|mtext| mtext.value.as_str())
-                        .unwrap_or(attribute.value.as_str());
-                    (text, &[][..])
+                    (attribute.value.as_str(), &[][..])
                 } else {
                     decoded = crate::entities::mtext_format::decode_single_line(&attribute.value);
                     (decoded.text.as_str(), decoded.lines.as_slice())
@@ -2589,10 +2583,12 @@ impl Compiler<'_> {
             });
             return;
         };
+        // Found here, in the insert's own drawing: its layer is not one of an xref's.
+        let child = Frame::from_insert(insert_doc, &self.viewport_layers, frame, &insert.common);
         if is_unresolved_xref(record) {
             let reason = match self.xrefs.link(self.doc_id, &insert.block_name) {
                 Some(super::xref::XrefLink::Loaded(id)) => {
-                    self.draw_xref(insert, *id, frame, transform, path);
+                    self.draw_xref(insert, *id, &child, transform, path);
                     return;
                 }
                 Some(super::xref::XrefLink::Failed(reason)) => reason.clone(),
@@ -2609,7 +2605,7 @@ impl Compiler<'_> {
             return;
         }
         let base = Transform::from_translation(record.base_point * -1.0);
-        if !self.draw_block_cells(insert_doc, insert, record, &base, frame, transform, path) {
+        if !self.draw_block_cells(insert_doc, insert, record, &base, &child, transform, path) {
             return;
         }
         // Attributes are held in place for the first cell of an array; the
@@ -2623,7 +2619,7 @@ impl Compiler<'_> {
                     continue;
                 }
                 let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
-                self.draw(&attribute, frame, &moved, path);
+                self.draw(&attribute, &child, &moved, path);
             }
         }
     }
@@ -2634,7 +2630,7 @@ impl Compiler<'_> {
         &mut self,
         insert: &Insert,
         id: usize,
-        frame: &Frame,
+        child: &Frame,
         transform: &Transform,
         path: &[Handle],
     ) {
@@ -2643,7 +2639,7 @@ impl Compiler<'_> {
         let doc = self.doc;
         if let Some(record) = doc.block_records.get("*Model_Space") {
             let base = Transform::from_translation(doc.header.model_space_insertion_base * -1.0);
-            self.draw_block_cells(insert_doc, insert, record, &base, frame, transform, path);
+            self.draw_block_cells(insert_doc, insert, record, &base, child, transform, path);
         } else {
             self.scene.skipped.push(SkippedEntity {
                 kind: "Insert".to_string(),
@@ -2659,7 +2655,8 @@ impl Compiler<'_> {
 
     /// The block of `insert`, `record`, drawn at each cell of the insert's
     /// array and clipped by the insert's clip boundary. The insert is in
-    /// `insert_doc`, the block in [`Self::doc`]: they differ for an xref.
+    /// `insert_doc`, the block in [`Self::doc`]: they differ for an xref. `child` is
+    /// the look the insert hands down.
     /// `false` when the block is not drawn (a cycle, or too many cells).
     #[expect(clippy::too_many_arguments, reason = "the insert, its block and the walk state it is drawn in")]
     fn draw_block_cells(
@@ -2668,7 +2665,7 @@ impl Compiler<'_> {
         insert: &Insert,
         record: &crate::tables::BlockRecord,
         base: &Transform,
-        frame: &Frame,
+        child: &Frame,
         transform: &Transform,
         path: &[Handle],
     ) -> bool {
@@ -2696,7 +2693,6 @@ impl Compiler<'_> {
             });
             return false;
         }
-        let child = Frame::from_insert(frame, &insert.common);
         let mut child_path = path.to_vec();
         child_path.push(insert.common.handle);
         self.stack.insert(key.clone());
@@ -2721,9 +2717,9 @@ impl Compiler<'_> {
                     continue;
                 };
                 if unit_block {
-                    self.draw_unit(culled, entity, &child, &to_world, &child_path);
+                    self.draw_unit(culled, entity, child, &to_world, &child_path);
                 } else {
-                    self.draw(entity, &child, &to_world, &child_path);
+                    self.draw(entity, child, &to_world, &child_path);
                 }
             }
             if let Some(polygon) = clip_polygon_world(insert_doc, insert, &to_world) {
@@ -3317,11 +3313,11 @@ impl Compiler<'_> {
 
     /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
     /// with an insert for its block content and for each arrowhead that is a block.
-    fn multileader_parts(&mut self, leader: &crate::entities::MultiLeader, frame: &Frame) -> Vec<EntityType> {
+    fn multileader_parts(&mut self, leader: &crate::entities::MultiLeader) -> Vec<EntityType> {
         let mut parts = self.doc.flatten_multileader_with_context(leader);
         for part in &mut parts {
             if let EntityType::Insert(insert) = part {
-                self.resolve_block_attributes(insert, frame);
+                self.style_block_attributes(insert);
             }
         }
         if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
@@ -3334,12 +3330,9 @@ impl Compiler<'_> {
         parts
     }
 
-    /// The attributes of a multileader's block are drawn outside its insert, so
-    /// their layer 0 and ByBlock are resolved here: ByLayer that comes of it is
-    /// the multileader's layer, not theirs.
-    fn resolve_block_attributes(&self, insert: &mut Insert, frame: &Frame) {
-        let within = Frame::from_insert(frame, &insert.common);
-        let layer = self.viewport_layers.row(self.doc, &within.layer);
+    /// The attributes of a multileader's block have the lineweight and the
+    /// linetype of their definitions.
+    fn style_block_attributes(&self, insert: &mut Insert) {
         let Some(record) = self.doc.block_records.get(&insert.block_name) else {
             return;
         };
@@ -3354,28 +3347,6 @@ impl Compiler<'_> {
             if let Some(definition) = definitions.next() {
                 attribute.common.line_weight = definition.common.line_weight;
                 attribute.common.linetype.clone_from(&definition.common.linetype);
-            }
-            // Layer 0 and ByBlock are the insert's, as for the rest of the block.
-            if attribute.common.layer == "0" {
-                attribute.common.layer.clone_from(&insert.common.layer);
-            }
-            if attribute.common.color == Color::ByBlock {
-                attribute.common.color = match (within.color, layer) {
-                    (Color::ByLayer, Some(layer)) => layer.color,
-                    (color, _) => color,
-                };
-            }
-            if attribute.common.line_weight == crate::types::LineWeight::ByBlock {
-                attribute.common.line_weight = match (within.lineweight, layer) {
-                    (crate::types::LineWeight::ByLayer, Some(layer)) => layer.line_weight,
-                    (weight, _) => weight,
-                };
-            }
-            if attribute.common.linetype.eq_ignore_ascii_case("byblock") {
-                attribute.common.linetype = match layer {
-                    Some(layer) if within.linetype == "ByLayer" => layer.line_type.clone(),
-                    _ => within.linetype.clone(),
-                };
             }
         }
     }
@@ -3503,7 +3474,7 @@ impl Compiler<'_> {
                 doc.name_linetypes(&mut parts);
                 parts
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(leader, frame),
+            EntityType::MultiLeader(leader) => self.multileader_parts(leader),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
             EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
@@ -3617,7 +3588,7 @@ impl Compiler<'_> {
             ],
         })
         .then(transform);
-        let child = Frame::from_insert(frame, &table.common);
+        let child = Frame::from_insert(self.doc, &self.viewport_layers, frame, &table.common);
         let mut child_path = path.to_vec();
         child_path.push(table.common.handle);
         let handles = self.ordered_handles(record);
@@ -3662,7 +3633,7 @@ impl Compiler<'_> {
         if self.stack.contains(&key) {
             return false;
         }
-        let child = Frame::from_insert(frame, &base.common);
+        let child = Frame::from_insert(self.doc, &self.viewport_layers, frame, &base.common);
         // Group 12 places the block (in the dimension's OCS); it is zero for a dimension
         // drawn in place, not for one inside a block definition (#1074).
         let offset = Matrix3::arbitrary_axis(base.normal) * base.insertion_point;
@@ -5862,7 +5833,7 @@ impl Compiler<'_> {
         let final_transform = local.then(transform);
         let mut path = source.insert_path.to_vec();
         path.push(entity.common().handle);
-        let child_frame = Frame::from_insert(frame, entity.common());
+        let child_frame = Frame::from_insert(self.doc, &self.viewport_layers, frame, entity.common());
         let saved_block_scale = self.block_scale;
         self.block_scale *= plane_block_scale(scale.x, scale.y);
         self.walk_block(name, &child_frame, &final_transform, &path);
@@ -10266,6 +10237,12 @@ impl<'a> BoundsCtx<'a> {
             EntityType::AttributeEntity(attr) => {
                 if attr.flags.invisible {
                     return None;
+                }
+                if let Some(mtext) = attr.embedded_mtext.as_ref().filter(|_| attr.is_multiline) {
+                    let mut mtext = mtext.clone();
+                    mtext.common = attr.common.clone();
+                    let mtext = EntityType::MText(mtext);
+                    return self.entity_bounds(&mtext, parent_layer, parent_lt_reach, cache, visiting);
                 }
                 let use_align = attr.horizontal_alignment as u8 != 0
                     || attr.vertical_alignment as u8 != 0;
