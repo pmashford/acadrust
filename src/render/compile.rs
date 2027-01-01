@@ -106,7 +106,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         styles: StyleCache::default(),
         linetype_mode: options.linetype_mode,
         as_bricscad: options.as_bricscad,
-        ink: Ink { pens: options.pens.clone(), pen_weights: true, lineweight_scale: options.lineweight_scale },
+        ink: Ink { pens: options.pens.clone(), lineweight_scale: options.lineweight_scale },
         patterns: PatternTable::default(),
         order: 0,
         units: options.units.as_ref(),
@@ -3542,14 +3542,9 @@ impl Compiler<'_> {
         }
         // One entity, one rank: the parts go through `draw_inner`, which does
         // not take a new one. `active_transform` already is `transform`.
-        // An underline keeps the note's own weight. (A run coloured by a code has been given its pen's.)
-        let underlined = matches!(entity, EntityType::MText(mtext) if mtext.value.contains("\\L"));
-        let pen_weights = self.ink.pen_weights;
-        self.ink.pen_weights = pen_weights && !underlined;
         for part in &parts {
             self.draw_inner(part, frame, transform, path);
         }
-        self.ink.pen_weights = pen_weights;
     }
 
     /// A table's anonymous `*T` block holds the picture as AutoCAD shows it:
@@ -3682,7 +3677,6 @@ impl Compiler<'_> {
             thickness: 0.0,
             generation_flags: 0,
         };
-        let pens = self.ink.pens.clone();
         let run_of = |props: &SpanProperties, value: String| {
             let mut text = template.clone();
             text.value = value;
@@ -3708,11 +3702,6 @@ impl Compiler<'_> {
                     MTextColor::ByBlock => Color::ByBlock,
                     MTextColor::None => text.common.color,
                 };
-            }
-            if let Some(MTextColor::Index(i)) = props.color.or(props.overridden_color) {
-                if let Some(weight) = u8::try_from(i).ok().and_then(|i| pens.get(&i)?.lineweight) {
-                    text.common.line_weight = crate::types::LineWeight::Value(weight);
-                }
             }
             if let Some((r, g, b)) = props.color_rgb {
                 text.common.color = Color::Rgb { r, g, b };

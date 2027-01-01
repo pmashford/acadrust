@@ -310,13 +310,14 @@ pub(super) fn leader_line_breaks(
 
 /// What a leader's lines and arrowheads are drawn with: the leader line
 /// colour and weight (a line's own where it overrides them), not the
-/// entity's. ByBlock leaves the entity's.
+/// entity's. ByBlock leaves the entity's, and so does a ByLayer colour
+/// (measured in BricsCAD V27: it is not the layer's).
 pub(crate) fn leader_common(ml: &MultiLeader, line: Option<&LeaderLine>) -> EntityCommon {
     let mut common = ml.common.clone();
     let color = line
         .filter(|line| line.override_flags.contains(LeaderLinePropertyOverrideFlags::LINE_COLOR))
         .map_or(ml.line_color, |line| line.line_color);
-    if color != Color::ByBlock {
+    if !matches!(color, Color::ByBlock | Color::ByLayer) {
         common.color = color;
         common.color_name = None;
         common.color_book_handle = None;
@@ -383,9 +384,16 @@ pub(crate) fn explode_multileader(ml: &MultiLeader, block_name: BlockName<'_>) -
 
     // Add text content if available.
     if ml.context.has_text_contents && !ml.context.text_string.is_empty() {
-        // The text has its own colour; ByBlock leaves the entity's.
+        // The text has its own colour; ByBlock leaves the entity's. So does
+        // ByLayer, but for an entity that is ByBlock: then it is the layer's
+        // (both as measured in BricsCAD V27).
         let mut common = inherit_common(&ml.common);
-        if ml.context.text_color != Color::ByBlock {
+        let entitys = match ml.context.text_color {
+            Color::ByBlock => true,
+            Color::ByLayer => ml.common.color != Color::ByBlock,
+            _ => false,
+        };
+        if !entitys {
             common.color = ml.context.text_color;
             common.color_name = None;
             common.color_book_handle = None;

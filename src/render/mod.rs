@@ -266,8 +266,7 @@ pub struct CompileOptions {
     /// An object is printed by the colour it ends up with, whether its own, its
     /// layer's (as each viewport has it) or that of the insert it is in. A pen
     /// that sets no lineweight leaves the object's: for `ByLayer`, that of the
-    /// layer it ends up on. The underlines of a MTEXT keep the MTEXT's own
-    /// lineweight, but for text coloured by a `\\C` code, which takes its pen's.
+    /// layer it ends up on.
     pub pens: std::collections::HashMap<u8, Pen>,
     /// Every lineweight times this. A page setup that says "scale lineweights"
     /// plots them at the plot scale: 0.5 for a sheet plotted at 1:2.

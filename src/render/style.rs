@@ -27,8 +27,6 @@ pub struct Pen {
 /// What a style is settled with beside the drawing.
 pub(crate) struct Ink {
     pub pens: HashMap<u8, Pen>,
-    /// Off while a note with underlines is drawn: see [`CompileOptions::pens`](super::CompileOptions::pens).
-    pub pen_weights: bool,
     /// [`CompileOptions::lineweight_scale`](super::CompileOptions::lineweight_scale).
     pub lineweight_scale: f64,
 }
@@ -218,7 +216,7 @@ pub(crate) fn resolve_style(
     } else {
         weight
     };
-    let weight = pen.lineweight.filter(|_| ink.pen_weights).map_or(weight, LineWeight::Value);
+    let weight = pen.lineweight.map_or(weight, LineWeight::Value);
     let cosmetic = !visual.lineweights || !doc.header.lineweight_display;
     let lineweight_mm = if cosmetic {
         0.0
@@ -462,15 +460,13 @@ fn effective_layer_ref<'a>(layer: &'a str, frame: &'a Frame) -> &'a str {
     }
 }
 
+/// A `ByBlock` colour outside a block has nothing to go by, and is colour 7
+/// whatever the layer. So is no colour at all.
 fn inherit_color(color: Color, frame: &Frame) -> Color {
-    if color == Color::ByBlock {
-        if frame.in_insert {
-            frame.color
-        } else {
-            Color::ByLayer
-        }
-    } else {
-        color
+    match color {
+        Color::ByBlock if frame.in_insert => frame.color,
+        Color::ByBlock | Color::None => Color::Index(7),
+        color => color,
     }
 }
 
