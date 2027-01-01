@@ -267,26 +267,34 @@ fn fixed_text_style(doc: &mut CadDocument, name: &str, height: f64) -> Handle {
     handle
 }
 
-/// Where no height is stated, a text style of a fixed height gives its own,
-/// not the table style's height (measured in BricsCAD).
-#[test]
-fn a_fixed_text_style_height_comes_before_the_table_styles() {
-    use acadrust::objects::ObjectType;
-    let mut doc = CadDocument::new();
-    let notes = fixed_text_style(&mut doc, "NOTES", 2.0);
-    let marks = fixed_text_style(&mut doc, "MARKS", 3.0);
+/// The table style with its rows in the text style `name`, and its named cell
+/// styles in `named`.
+fn table_style(doc: &mut CadDocument, name: &str, rows: Handle, named: Handle) -> Handle {
     let style = doc.objects.iter_mut().find_map(|(handle, object)| {
-        let ObjectType::TableStyle(style) = object else {
+        let acadrust::objects::ObjectType::TableStyle(style) = object else {
             return None;
         };
-        style.set_all_text_styles("NOTES", Some(notes));
-        for (_, named) in &mut style.modern_overrides {
-            named.cell_style.content_format.text_style = notes;
+        style.set_all_text_styles(name, Some(rows));
+        style.ensure_cell_styles(|_| named);
+        for (_, cell) in &mut style.modern_overrides {
+            cell.cell_style.content_format.text_style = named;
         }
         Some(*handle)
     });
+    style.unwrap()
+}
+
+/// Where no height is stated, the table style's text style gives its own if that
+/// is fixed, before the table style's height. The cell's own text style gives
+/// none (both measured in BricsCAD).
+#[test]
+fn a_fixed_text_style_height_comes_before_the_table_styles() {
+    let mut doc = CadDocument::new();
+    let notes = fixed_text_style(&mut doc, "NOTES", 2.0);
+    let marks = fixed_text_style(&mut doc, "MARKS", 3.0);
+    let style = table_style(&mut doc, "NOTES", notes, notes);
     let mut table = table();
-    table.table_style_handle = Some(style.unwrap());
+    table.table_style_handle = Some(style);
     // Row 2 states a height, cell B1 a text style, and cell B2 both.
     let mut row = overriding(P::TEXT_HEIGHT);
     row.text_height = 1.5;
@@ -302,7 +310,7 @@ fn a_fixed_text_style_height_comes_before_the_table_styles() {
     assert!(doc.refresh_table_block(handle));
     let texts = texts(&doc, handle);
     let drawn = ["A1", "B1", "A2", "B2"].map(|name| height(&texts, name));
-    assert_eq!(drawn, [2.0, 3.0, 1.5, 1.25]);
+    assert_eq!(drawn, [2.0, 2.0, 1.5, 1.25]);
 }
 
 /// The heights of A1, B1, A2 and B2 where the whole table states `base`, row 2
@@ -316,10 +324,11 @@ fn heights_under(mut doc: CadDocument, base: CellStyle) -> [f64; 4] {
     let own = &mut table.rows[1].cells[1].contents[0];
     own.format_override_flags |= P::TEXT_HEIGHT.bits() as i32;
     own.text_height = 1.25;
-    // The text style of column B has a fixed height.
-    let mut column = overriding(P::TEXT_STYLE);
-    column.text_style_handle = Some(fixed_text_style(&mut doc, "MARKS", 3.0));
-    table.columns[1].style = Some(column);
+    // The text style of column B and of row 1 has a fixed height.
+    let mut marks = overriding(P::TEXT_STYLE);
+    marks.text_style_handle = Some(fixed_text_style(&mut doc, "MARKS", 3.0));
+    table.columns[1].style = Some(marks.clone());
+    table.rows[0].style = Some(marks);
     let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
     assert!(doc.refresh_table_block(handle));
     let texts = texts(&doc, handle);
@@ -330,7 +339,6 @@ fn heights_under(mut doc: CadDocument, base: CellStyle) -> [f64; 4] {
 fn text_height_of_the_whole_table_reaches_the_picture() {
     let mut base = overriding(P::TEXT_HEIGHT);
     base.text_height = 2.0;
-    // It comes before any text style's fixed height.
     assert_eq!(
         heights_under(CadDocument::new(), base),
         [2.0, 2.0, 1.5, 1.25]
@@ -338,10 +346,116 @@ fn text_height_of_the_whole_table_reaches_the_picture() {
 }
 
 #[test]
-fn fixed_height_of_the_whole_tables_text_style_reaches_the_picture() {
+fn only_the_table_styles_text_style_gives_a_height() {
     let mut doc = CadDocument::new();
     let mut base = overriding(P::TEXT_STYLE);
     base.text_style_handle = Some(fixed_text_style(&mut doc, "NOTES", 2.0));
-    // The column's own text style comes before the whole table's.
-    assert_eq!(heights_under(doc, base), [2.0, 3.0, 1.5, 1.25]);
+    assert_eq!(heights_under(doc, base), [0.18, 0.18, 1.5, 1.25]);
+}
+
+/// The words of `table()` after `change`.
+fn drawn(change: impl FnOnce(&mut CadDocument, &mut Table)) -> Vec<MText> {
+    let mut doc = CadDocument::new();
+    let mut table = table();
+    change(&mut doc, &mut table);
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    assert!(doc.refresh_table_block(handle));
+    texts(&doc, handle)
+}
+
+#[test]
+fn a_margin_of_the_older_record_counts_only_with_its_flag() {
+    let texts = drawn(|_, table| {
+        table.legacy_style_override = Some(LegacyTableStyleOverride {
+            flags: 0x10,
+            horizontal_cell_margin: Some(1.0),
+            vertical_cell_margin: Some(2.0),
+            ..Default::default()
+        });
+    });
+    assert_eq!(texts[0].rectangle_width, 20.0 - 0.06 - 0.06);
+}
+
+#[test]
+fn a_named_cell_styles_missing_text_style_leaves_it_to_the_rows() {
+    let texts = drawn(|doc, table| {
+        let notes = fixed_text_style(doc, "NOTES", 2.0);
+        let style = table_style(doc, "", notes, Handle::new(0xFFFF_FF00));
+        table.table_style_handle = Some(style);
+    });
+    assert_eq!(height(&texts, "A1"), 2.0);
+}
+
+#[test]
+fn a_null_handle_names_no_text_style() {
+    let texts = drawn(|doc, table| {
+        fixed_text_style(doc, "NOTES", 2.0);
+        fixed_text_style(doc, "UNPLACED", 5.0);
+        doc.text_styles.get_mut("UNPLACED").unwrap().handle = Handle::NULL;
+        let style = table_style(doc, "NOTES", Handle::NULL, Handle::NULL);
+        table.table_style_handle = Some(style);
+    });
+    assert_eq!(height(&texts, "A1"), 2.0);
+}
+
+#[test]
+fn a_margin_that_cannot_be_leaves_it_to_the_next() {
+    let texts = drawn(|_, table| {
+        let stating = |margin: f64| {
+            let mut style = overriding(P::MARGIN_LEFT);
+            style.margin_left = margin;
+            Some(style)
+        };
+        table.base_style = stating(2.0);
+        table.columns[0].style = stating(-1.0);
+        table.rows[0].style = stating(3.0);
+    });
+    let width = |name: &str| {
+        let text = texts.iter().find(|t| t.value == name).unwrap();
+        text.rectangle_width
+    };
+    assert_eq!(
+        (width("A1"), width("A2")),
+        (20.0 - 3.0 - 0.06, 20.0 - 2.0 - 0.06)
+    );
+}
+
+#[test]
+fn heights_and_margins_are_finite() {
+    let texts = drawn(|doc, table| {
+        let endless = fixed_text_style(doc, "ENDLESS", f64::INFINITY);
+        table.table_style_handle = Some(table_style(doc, "", endless, endless));
+        let mut base = overriding(P::TEXT_HEIGHT | P::MARGIN_LEFT);
+        (base.text_height, base.margin_left) = (f64::INFINITY, f64::INFINITY);
+        table.base_style = Some(base);
+        table.legacy_style_override = Some(LegacyTableStyleOverride {
+            flags: 0x70_0008,
+            horizontal_cell_margin: Some(f64::INFINITY),
+            row_heights: vec![f64::INFINITY; 3],
+            ..Default::default()
+        });
+    });
+    // The table style's height of a title.
+    assert_eq!(texts[0].height, 0.25);
+    assert_eq!(texts[0].rectangle_width, 20.0 - 0.06 - 0.06);
+}
+
+#[test]
+fn alignment_of_the_whole_table_reaches_the_picture() {
+    use acadrust::entities::AttachmentPoint;
+    let texts = drawn(|_, table| {
+        let aligned = |alignment: i32| {
+            let mut style = overriding(P::ALIGNMENT);
+            style.alignment = alignment;
+            Some(style)
+        };
+        table.base_style = aligned(1);
+        table.rows[1].style = aligned(9);
+    });
+    let placed = |name: &str| {
+        let text = texts.iter().find(|t| t.value == name).unwrap();
+        text.attachment_point
+    };
+    assert_eq!(placed("A1"), AttachmentPoint::TopLeft);
+    assert_eq!(placed("A2"), AttachmentPoint::BottomRight);
 }
