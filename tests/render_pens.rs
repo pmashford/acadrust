@@ -24,11 +24,11 @@ fn pens() -> CompileOptions {
     }
 }
 
-/// Layers GREEN (0.50) and CHILD (white, 0.35), and layer 0 at 0.25.
+/// Layers GREEN (0.40, not what its pen has) and CHILD (white, 0.35), and layer 0 at 0.25.
 fn drawing() -> CadDocument {
     let mut doc = CadDocument::new();
     doc.header.lineweight_display = true;
-    for (name, colour, weight) in [("GREEN", GREEN, 50), ("CHILD", WHITE, 35)] {
+    for (name, colour, weight) in [("GREEN", GREEN, 40), ("CHILD", WHITE, 35)] {
         let mut layer = Layer::new(name);
         (layer.color, layer.line_weight) = (Color::Index(colour), LineWeight::Value(weight));
         doc.layers.add(layer).unwrap();
@@ -77,7 +77,7 @@ fn a_line_prints_with_the_pen_of_its_colour() {
     };
     assert_eq!(on(line("GREEN", Color::ByLayer)), (BLACK, 0.50));
     assert_eq!(on(line("GREEN", Color::Index(RED))), ([255, 0, 0], 0.25), "a pen that forces no colour");
-    assert_eq!(on(line("GREEN", Color::Index(GREY))), (GREYED, 0.50), "its layer's own weight");
+    assert_eq!(on(line("GREEN", Color::Index(GREY))), (GREYED, 0.40), "its layer's own weight");
     assert_eq!(on(line("CHILD", Color::Index(GREY))), (GREYED, 0.35), "not the weight of its layer's pen");
     assert_eq!(on(line("CHILD", Color::Rgb { r: 255, g: 0, b: 0 })), ([255, 0, 0], 0.35), "no pen");
 }
@@ -85,7 +85,7 @@ fn a_line_prints_with_the_pen_of_its_colour() {
 #[test]
 fn a_line_on_layer_0_in_a_block_goes_by_the_inserts_layer() {
     assert_eq!(in_block(line("0", Color::ByLayer), "GREEN", Color::ByLayer), (BLACK, 0.50));
-    assert_eq!(in_block(line("0", Color::Index(GREY)), "GREEN", Color::ByLayer), (GREYED, 0.50));
+    assert_eq!(in_block(line("0", Color::Index(GREY)), "GREEN", Color::ByLayer), (GREYED, 0.40));
     assert_eq!(in_block(line("0", Color::ByBlock), "0", Color::Index(GREY)), (GREYED, 0.25));
 }
 
@@ -94,6 +94,15 @@ fn a_byblock_line_goes_by_the_inserts_pen_and_then_its_own_layer() {
     assert_eq!(in_block(line("CHILD", Color::ByBlock), "GREEN", Color::ByLayer), (BLACK, 0.50));
     assert_eq!(in_block(line("CHILD", Color::ByBlock), "GREEN", Color::Index(GREY)), (GREYED, 0.35));
     assert_eq!(in_block(line("CHILD", Color::ByBlock), "0", Color::Index(GREY)), (GREYED, 0.35));
+}
+
+#[test]
+fn a_pen_with_a_negative_lineweight_sets_none() {
+    let mut doc = drawing();
+    doc.add_entity(EntityType::Line(line("GREEN", Color::ByLayer))).unwrap();
+    let mut options = pens();
+    options.pens.insert(GREEN, Pen { color: None, lineweight: Some(-1) });
+    assert_eq!(compile(&doc, &options).strokes[0].style.lineweight_mm, 0.40);
 }
 
 /// Outside a block there is no insert to take a colour from: it is colour 7, whatever the layer and the line's own
