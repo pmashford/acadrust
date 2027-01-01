@@ -20,7 +20,7 @@ const DEFAULT_LINEWEIGHT_MM: f64 = 0.25;
 pub struct Pen {
     /// The red, green and blue it prints with. `None` prints the object's own.
     pub color: Option<[u8; 3]>,
-    /// The lineweight, in 1/100 mm. `None` keeps the one the object has.
+    /// The lineweight, in 1/100 mm. `None`, or less than 0, keeps the one the object has.
     pub lineweight: Option<i16>,
 }
 
@@ -216,7 +216,7 @@ pub(crate) fn resolve_style(
     } else {
         weight
     };
-    let weight = pen.lineweight.map_or(weight, LineWeight::Value);
+    let weight = pen.lineweight.filter(|own| *own >= 0).map_or(weight, LineWeight::Value);
     let cosmetic = !visual.lineweights || !doc.header.lineweight_display;
     let lineweight_mm = if cosmetic {
         0.0
