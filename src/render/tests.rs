@@ -156,8 +156,11 @@ fn byblock_linetype_is_continuous_where_the_layer_of_the_insert_is_missing() {
     add_block_line(&mut doc, "WIDGET", line);
     let mut insert = Insert::new("WIDGET", Vector3::ZERO);
     insert.common.layer = "Missing".to_string();
-    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    let insert = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     assert_eq!(compile(&doc, &CompileOptions::default()).strokes.len(), 1);
+    // On a layer that is there, with that linetype, the same line is dashed.
+    doc.get_entity_mut(insert).unwrap().common_mut().layer = "Inner".to_string();
+    assert!(compile(&doc, &CompileOptions::default()).strokes.len() > 1);
 }
 
 #[test]
@@ -1820,6 +1823,28 @@ fn a_multiline_attribute_takes_its_own_look_not_its_mtexts() {
         assert_eq!(stroke.style.rgb, [255, 0, 0]);
         assert_eq!(stroke.source.handle, Handle::new(0xABC));
     }
+}
+
+#[test]
+fn a_viewport_shows_a_multiline_attribute_where_its_mtext_is() {
+    let mut mtext = MText::with_value("AB\\PC", Vector3::new(1000.0, 0.0, 0.0));
+    mtext.height = CODE_TEXT_HEIGHT;
+    let mut attribute = crate::entities::AttributeEntity::new("TAG".to_string(), "AB\\PC".to_string());
+    attribute.height = CODE_TEXT_HEIGHT;
+    attribute.is_multiline = true;
+    attribute.embedded_mtext = Some(Box::new(mtext));
+    let mut doc = doc();
+    let mut record = BlockRecord::new("TAGGED");
+    record.set_handle(doc.allocate_handle());
+    doc.block_records.add(record).unwrap();
+    let mut insert = Insert::new("TAGGED", Vector3::ZERO);
+    insert.attributes.push(attribute);
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    let mut window = model_window(Vector3::new(50.0, 50.0, 0.0), 100.0, 100.0, 100.0);
+    window.view_target = Vector3::new(1000.0, 0.0, 0.0);
+    window.common.invisible = true;
+    doc.add_paper_space_entity(EntityType::Viewport(Box::new(window))).unwrap();
+    assert!(!compile(&doc, &layout("Layout1")).strokes.is_empty());
 }
 
 #[test]
