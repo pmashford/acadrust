@@ -259,21 +259,22 @@ fn margins_of_the_whole_table_reach_the_picture() {
     assert_eq!(placed("A2"), (0.5, -16.0, 16.5));
 }
 
+fn fixed_text_style(doc: &mut CadDocument, name: &str, height: f64) -> Handle {
+    let mut style = acadrust::tables::TextStyle::new(name);
+    (style.handle, style.height) = (doc.allocate_handle(), height);
+    let handle = style.handle;
+    doc.text_styles.add(style).unwrap();
+    handle
+}
+
 /// Where no height is stated, a text style of a fixed height gives its own,
 /// not the table style's height (measured in BricsCAD).
 #[test]
 fn a_fixed_text_style_height_comes_before_the_table_styles() {
     use acadrust::objects::ObjectType;
-    use acadrust::tables::TextStyle;
     let mut doc = CadDocument::new();
-    let mut fixed = |name: &str, height: f64| {
-        let mut style = TextStyle::new(name);
-        (style.handle, style.height) = (doc.allocate_handle(), height);
-        let handle = style.handle;
-        doc.text_styles.add(style).unwrap();
-        handle
-    };
-    let (notes, marks) = (fixed("NOTES", 2.0), fixed("MARKS", 3.0));
+    let notes = fixed_text_style(&mut doc, "NOTES", 2.0);
+    let marks = fixed_text_style(&mut doc, "MARKS", 3.0);
     let style = doc.objects.iter_mut().find_map(|(handle, object)| {
         let ObjectType::TableStyle(style) = object else {
             return None;
@@ -302,4 +303,45 @@ fn a_fixed_text_style_height_comes_before_the_table_styles() {
     let texts = texts(&doc, handle);
     let drawn = ["A1", "B1", "A2", "B2"].map(|name| height(&texts, name));
     assert_eq!(drawn, [2.0, 3.0, 1.5, 1.25]);
+}
+
+/// The heights of A1, B1, A2 and B2 where the whole table states `base`, row 2
+/// a height and cell B2 another.
+fn heights_under(mut doc: CadDocument, base: CellStyle) -> [f64; 4] {
+    let mut table = table();
+    table.base_style = Some(base);
+    let mut row = overriding(P::TEXT_HEIGHT);
+    row.text_height = 1.5;
+    table.rows[1].style = Some(row);
+    let own = &mut table.rows[1].cells[1].contents[0];
+    own.format_override_flags |= P::TEXT_HEIGHT.bits() as i32;
+    own.text_height = 1.25;
+    // The text style of column B has a fixed height.
+    let mut column = overriding(P::TEXT_STYLE);
+    column.text_style_handle = Some(fixed_text_style(&mut doc, "MARKS", 3.0));
+    table.columns[1].style = Some(column);
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    assert!(doc.refresh_table_block(handle));
+    let texts = texts(&doc, handle);
+    ["A1", "B1", "A2", "B2"].map(|name| height(&texts, name))
+}
+
+#[test]
+fn text_height_of_the_whole_table_reaches_the_picture() {
+    let mut base = overriding(P::TEXT_HEIGHT);
+    base.text_height = 2.0;
+    // It comes before any text style's fixed height.
+    assert_eq!(
+        heights_under(CadDocument::new(), base),
+        [2.0, 2.0, 1.5, 1.25]
+    );
+}
+
+#[test]
+fn fixed_height_of_the_whole_tables_text_style_reaches_the_picture() {
+    let mut doc = CadDocument::new();
+    let mut base = overriding(P::TEXT_STYLE);
+    base.text_style_handle = Some(fixed_text_style(&mut doc, "NOTES", 2.0));
+    // The column's own text style comes before the whole table's.
+    assert_eq!(heights_under(doc, base), [2.0, 3.0, 1.5, 1.25]);
 }
