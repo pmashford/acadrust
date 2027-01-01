@@ -62,11 +62,11 @@ impl Frame {
             Transparency::ByLayer => row.map_or(Transparency::OPAQUE, |row| row.transparency),
             transparency => transparency,
         };
-        let linetype = inherit_linetype(&common.linetype, parent);
-        let linetype = match row {
-            Some(row) if linetype == "ByLayer" => row.line_type.clone(),
-            _ => linetype,
-        };
+        let linetype = match inherit_linetype(&common.linetype, parent) {
+            "ByLayer" => row.map_or("Continuous", |row| row.line_type.as_str()),
+            linetype => linetype,
+        }
+        .to_string();
         Self {
             in_insert: true,
             layer,
@@ -300,17 +300,7 @@ pub(crate) fn pattern_elements(
     if !visual.linetypes {
         return Vec::new();
     }
-    let name = if common.linetype.is_empty() || common.linetype.eq_ignore_ascii_case("bylayer") {
-        "ByLayer"
-    } else if common.linetype.eq_ignore_ascii_case("byblock") {
-        if frame.in_insert {
-            frame.linetype.as_str()
-        } else {
-            "ByLayer"
-        }
-    } else {
-        common.linetype.as_str()
-    };
+    let name = inherit_linetype(&common.linetype, frame);
     let linetype = if name.eq_ignore_ascii_case("bylayer") {
         let layer_name = effective_layer_ref(&common.layer, frame);
         layers
@@ -482,17 +472,17 @@ fn inherit_transparency(transparency: Transparency, frame: &Frame) -> Transparen
     }
 }
 
-fn inherit_linetype(name: &str, frame: &Frame) -> String {
+fn inherit_linetype<'a>(name: &'a str, frame: &'a Frame) -> &'a str {
     if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
-        "ByLayer".to_string()
+        "ByLayer"
     } else if name.eq_ignore_ascii_case("byblock") {
         if frame.in_insert {
-            frame.linetype.clone()
+            frame.linetype.as_str()
         } else {
-            "ByLayer".to_string()
+            "ByLayer"
         }
     } else {
-        name.to_string()
+        name
     }
 }
 

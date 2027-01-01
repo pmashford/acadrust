@@ -145,6 +145,22 @@ fn byblock_on_another_layer_takes_the_layer_of_the_insert() {
 }
 
 #[test]
+fn byblock_linetype_is_continuous_where_the_layer_of_the_insert_is_missing() {
+    let mut doc = doc();
+    add_dashed(&mut doc);
+    add_layer(&mut doc, "Inner", Color::BLUE);
+    doc.layers.get_mut("Inner").unwrap().line_type = "DASHED".to_string();
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    line.common.layer = "Inner".to_string();
+    line.common.linetype = "ByBlock".to_string();
+    add_block_line(&mut doc, "WIDGET", line);
+    let mut insert = Insert::new("WIDGET", Vector3::ZERO);
+    insert.common.layer = "Missing".to_string();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    assert_eq!(compile(&doc, &CompileOptions::default()).strokes.len(), 1);
+}
+
+#[test]
 fn linetype_scale_fits_alignment_a() {
     let mut doc = doc();
     add_dashed(&mut doc);
