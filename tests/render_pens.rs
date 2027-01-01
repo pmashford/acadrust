@@ -164,7 +164,8 @@ fn multileader(layer: &str, value: &str, own: Color, line: Color, words: Color, 
     // Without words there is only the line, which is drawn first.
     let mut line = weights("");
     let mut words = weights(value).split_off(line.len());
-    (line.dedup(), words.dedup());
+    line.dedup();
+    words.dedup();
     (line, words)
 }
 

@@ -466,7 +466,7 @@ fn inherit_color(color: Color, frame: &Frame) -> Color {
     match color {
         Color::ByBlock if frame.in_insert => frame.color,
         Color::ByBlock | Color::None => Color::Index(7),
-        color => color,
+        own => own,
     }
 }
 
