@@ -459,3 +459,65 @@ fn alignment_of_the_whole_table_reaches_the_picture() {
     assert_eq!(placed("A1"), AttachmentPoint::TopLeft);
     assert_eq!(placed("A2"), AttachmentPoint::BottomRight);
 }
+
+/// From R2010 on a table style keeps its margins on the cell style of each kind
+/// of row, and may have none for the whole table.
+#[test]
+fn margins_of_the_rows_cell_style_reach_the_picture() {
+    let mut doc = CadDocument::new();
+    let notes = fixed_text_style(&mut doc, "NOTES", 2.0);
+    let style = table_style(&mut doc, "NOTES", notes, notes);
+    let Some(acadrust::objects::ObjectType::TableStyle(s)) = doc.objects.get_mut(&style) else {
+        panic!("expected table style");
+    };
+    s.set_margins(0.0);
+    for (_, named) in &mut s.modern_overrides {
+        named.cell_style.set_margins(1.5, 0.5);
+        named.cell_style.right_margin = 2.5;
+    }
+    let mut table = table();
+    table.table_style_handle = Some(style);
+    // Column B states its own, which comes first.
+    let mut column = overriding(P::MARGIN_LEFT);
+    column.margin_left = 4.0;
+    table.columns[1].style = Some(column);
+    for row in &mut table.rows {
+        row.cells[1].style = Some(CellStyle {
+            alignment: 1,
+            ..overriding(P::ALIGNMENT)
+        });
+    }
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+
+    assert!(doc.refresh_table_block(handle));
+    let texts = texts(&doc, handle);
+    let of = |name: &str| texts.iter().find(|t| t.value == name).unwrap();
+    assert_eq!(of("A1").rectangle_width, 16.0);
+    assert_eq!(of("B1").rectangle_width, 13.5);
+    assert_eq!(of("B1").insertion_point, Vector3::new(24.0, -0.5, 0.0));
+}
+
+/// Words are drawn in the text style the cell names, its column, its row or the
+/// whole table, and else in the one their table style gives the row.
+#[test]
+fn words_are_drawn_in_the_text_style_of_the_table_style() {
+    let mut doc = CadDocument::new();
+    let notes = fixed_text_style(&mut doc, "NOTES", 0.0);
+    let marks = fixed_text_style(&mut doc, "MARKS", 0.0);
+    let style = table_style(&mut doc, "NOTES", notes, notes);
+    let mut table = table();
+    table.table_style_handle = Some(style);
+    let own = &mut table.rows[0].cells[1].contents[0];
+    own.format_override_flags |= P::TEXT_STYLE.bits() as i32;
+    own.text_style_handle = Some(marks);
+    let mut row = overriding(P::TEXT_STYLE);
+    row.text_style_handle = Some(marks);
+    table.rows[1].style = Some(row);
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+
+    assert!(doc.refresh_table_block(handle));
+    let texts = texts(&doc, handle);
+    let drawn = ["A1", "B1", "A2", "B2"]
+        .map(|name| texts.iter().find(|t| t.value == name).unwrap().style.clone());
+    assert_eq!(drawn, ["NOTES", "MARKS", "MARKS", "MARKS"]);
+}
