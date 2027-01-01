@@ -1009,18 +1009,10 @@ impl Compiler<'_> {
                     if attribute.flags.invisible {
                         continue;
                     }
-                    let use_align = attribute.horizontal_alignment as u8 != 0
-                        || attribute.vertical_alignment as u8 != 0;
-                    let ab = ctx.text_like_bounds(
-                        &attribute.value,
-                        attribute.insertion_point,
-                        use_align.then_some(attribute.alignment_point),
-                        attribute.height,
-                        attribute.width_factor,
-                        &attribute.text_style,
-                        attribute.normal,
-                        attribute.thickness,
-                    );
+                    let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
+                    let Some((ab, _)) = ctx.entity_bounds(&attribute, "0", 0.0, &mut block_cache, &mut visiting) else {
+                        continue;
+                    };
                     if is_unbounded(ab) {
                         top_box = Some(UNBOUNDED);
                         break;
