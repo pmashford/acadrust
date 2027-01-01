@@ -2974,19 +2974,26 @@ impl CadDocument {
                 Some(ObjectType::TableStyle(s)) => Some(s.clone()),
                 _ => None,
             });
-        let margin = style.as_ref().map_or(0.06, |s| s.horizontal_margin);
         let legacy = t.legacy_style_override.clone().unwrap_or_default();
+        // What a table older than R2010 states for the whole of itself comes
+        // before its table style.
+        let table_margin = |own: Option<f64>, of: fn(&crate::objects::TableStyle) -> f64| {
+            own.filter(|m| *m >= 0.0)
+                .unwrap_or_else(|| style.as_ref().map_or(0.06, |s| of(s)))
+        };
+        let margin = table_margin(legacy.horizontal_cell_margin, |s| s.horizontal_margin);
+        let vmargin = table_margin(legacy.vertical_cell_margin, |s| s.vertical_margin);
         let title = !legacy.title_suppressed.unwrap_or(false);
         let header = !legacy.header_suppressed.unwrap_or(false);
-        // (text height, alignment) of a row by its kind: title, header, data.
-        let row_style = |r: usize| {
+        // The kind of a row: title, header, data.
+        let row_kind = |r: usize| {
             // Newer tables name each row's cell style (1 title, 2 header, 3 data).
             let named_kind = t
                 .rows
                 .get(r)
                 .map(|row| row.style_id)
                 .filter(|id| (1..=3).contains(id));
-            let kind = if let Some(id) = named_kind {
+            if let Some(id) = named_kind {
                 (id - 1) as usize
             } else if title && r == 0 {
                 0
@@ -2994,7 +3001,10 @@ impl CadDocument {
                 1
             } else {
                 2
-            };
+            }
+        };
+        // (text height, alignment) of a row by its kind.
+        let row_style = |kind: usize| {
             style.as_ref().map_or((0.18, 5), |s| {
                 // Newer styles keep their rows as the named cell styles.
                 let named = s.modern_overrides.iter().find(|(_, n)| {
@@ -3013,6 +3023,34 @@ impl CadDocument {
                 }
             })
         };
+        // The older record keeps only the heights its flags name, in order.
+        let stated_height = |kind: usize| {
+            use crate::entities::table::LegacyTableStyleOverride as Older;
+            let stated = |bit: &&i32| legacy.flags & **bit != 0;
+            let bit = Older::TEXT_HEIGHTS.get(kind).filter(stated)?;
+            let before = Older::TEXT_HEIGHTS.iter().take_while(|b| *b != bit);
+            let height = legacy.row_heights.get(before.filter(stated).count())?;
+            Some(*height).filter(|h| *h > 0.0)
+        };
+        // A text style of a fixed height gives it to words that state none.
+        let fixed_height = |handle: Option<Handle>, name: &str| {
+            handle
+                .and_then(|h| self.text_styles.iter().find(|s| s.handle == h))
+                .or_else(|| self.text_styles.get(name))
+                .map(|s| s.height)
+                .filter(|h| *h > 0.0)
+        };
+        let fixed_by_kind = [0, 1, 2].map(|kind: usize| {
+            let s = style.as_ref()?;
+            let rs = [&s.title_row_style, &s.header_row_style, &s.data_row_style][kind];
+            let name = ["_TITLE", "_HEADER", "_DATA"][kind];
+            let named = s
+                .cell_styles()
+                .find(|n| n.name.eq_ignore_ascii_case(name))
+                .map(|n| n.cell_style.content_format.text_style)
+                .filter(|h| !h.is_null());
+            fixed_height(named.or(rs.text_style_handle), &rs.text_style_name)
+        });
         let by_block = |c: &mut EntityCommon| {
             c.layer = "0".into();
             c.color = Color::ByBlock;
@@ -3065,7 +3103,6 @@ impl CadDocument {
                 row[c..(c + w).min(nc)].fill((r, c));
             }
         }
-        let vmargin = style.as_ref().map_or(0.06, |s| s.vertical_margin);
         let mut texts = Vec::new();
         let mut fills = Vec::new();
         for (r, row) in t.rows.iter().enumerate() {
@@ -3118,7 +3155,8 @@ impl CadDocument {
                 if text.is_empty() && !has_field && !extra.contains(&(r, c)) {
                     continue;
                 }
-                let (mut height, mut align) = row_style(r);
+                let kind = row_kind(r);
+                let (mut height, mut align) = row_style(kind);
                 // A cell, column or row overriding its style brings its own alignment.
                 if let Some(s) = styled(P::ALIGNMENT).filter(|s| (1..=9).contains(&s.alignment)) {
                     align = s.alignment;
@@ -3131,15 +3169,30 @@ impl CadDocument {
                             .map(|s| s.text_height)
                             .filter(|h| *h > 0.0)
                     })
+                    .or_else(|| stated_height(kind))
+                    .or_else(|| {
+                        if let Some(c) = content_sets(P::TEXT_STYLE) {
+                            fixed_height(c.text_style_handle, &c.text_style_name)
+                        } else if let Some(s) = styled(P::TEXT_STYLE) {
+                            fixed_height(s.text_style_handle, &s.text_style_name)
+                        } else {
+                            fixed_by_kind[kind]
+                        }
+                    })
                 {
                     height = own_height;
                 }
                 let (w, h) = span[r][c];
                 let (x0, x1, y0, y1) = (xs[c], xs[c + w], ys[r], ys[r + h]);
                 // The text sits where its alignment puts it inside the margins:
-                // the cell's, column's or row's own, else the table style's.
+                // the cell's, column's or row's own, else the whole table's, else
+                // the table style's.
                 let side = |p: P, of: fn(&crate::entities::table::CellStyle) -> f64, table: f64| {
-                    styled(p).map(of).filter(|m| *m >= 0.0).unwrap_or(table)
+                    styled(p)
+                        .or_else(|| t.base_style.as_ref().filter(|s| s.sets(p)))
+                        .map(of)
+                        .filter(|m| *m >= 0.0)
+                        .unwrap_or(table)
                 };
                 let left = side(P::MARGIN_LEFT, |s| s.margin_left, margin);
                 let right = side(P::MARGIN_RIGHT, |s| s.margin_right, margin);

@@ -1845,7 +1845,7 @@ impl LegacyTableStyleOverride {
     const HORIZONTAL_MARGIN: i32 = 0x0008;
     const VERTICAL_MARGIN: i32 = 0x0010;
     /// Of the title, header and data rows.
-    const TEXT_HEIGHTS: [i32; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
+    pub(crate) const TEXT_HEIGHTS: [i32; 3] = [0x10_0000, 0x20_0000, 0x40_0000];
 }
 
 /// Pre-R2010 border overrides. Values follow set-bit order from bit 0 through 17.
