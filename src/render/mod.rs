@@ -67,6 +67,7 @@ pub use scene::{
     Stroke, StrokePattern, Style,
 };
 pub use stroke_font::{acadrust_shp, acadrust_shx};
+pub use style::Pen;
 pub use visual_style::{
     EdgeMode, FaceColorMode, FaceShading, LightingModel, ResolvedVisualStyle, StandardVisualStyle,
     VisualStyleRequest,
@@ -258,10 +259,16 @@ pub struct CompileOptions {
     /// - a picture's brightness and contrast move its greys as BricsCAD's do;
     /// - a MTEXT no wider than a tenth of its text height is not wrapped.
     pub as_bricscad: bool,
-    /// The plot style's lineweight (1/100 mm) for text coloured by a `\\C`
-    /// code inside a MTEXT, by colour index: its underline is drawn with it.
-    /// Colours not listed keep the MTEXT's own lineweight.
-    pub code_lineweights: std::collections::HashMap<u8, i16>,
+    /// The plot style (CTB) to draw with: how each colour, by its index,
+    /// prints. A colour not listed prints as it is. Empty, the default, for
+    /// none.
+    ///
+    /// An object is printed by the colour it ends up with, whether its own, its
+    /// layer's (as each viewport has it) or that of the insert it is in. A pen
+    /// that sets no lineweight leaves the object's: for `ByLayer`, that of the
+    /// layer it ends up on. The underlines of a MTEXT keep the MTEXT's own
+    /// lineweight, but for text coloured by a `\\C` code, which takes its pen's.
+    pub pens: std::collections::HashMap<u8, Pen>,
     /// Every lineweight times this. A page setup that says "scale lineweights"
     /// plots them at the plot scale: 0.5 for a sheet plotted at 1:2.
     pub lineweight_scale: f64,
@@ -313,7 +320,7 @@ impl Default for CompileOptions {
             curve_samples: true,
             linetype_mode: LinetypeMode::Cut,
             as_bricscad: false,
-            code_lineweights: Default::default(),
+            pens: Default::default(),
             lineweight_scale: 1.0,
             pictures: Default::default(),
         }

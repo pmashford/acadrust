@@ -15,7 +15,7 @@ use super::dash::{fit_stretch, polyline_length, runs_for, runs_on_segments, Run,
 use super::scene::{
     Curve, DrawPath, EntityRef, FallbackEntry, Scene, SkippedEntity, Stroke, StrokePattern,
 };
-use super::style::{layer_is_hidden, layer_is_not_plotted, pattern_elements, resolve_style, Frame, StyleCache, ViewportLayers};
+use super::style::{layer_is_hidden, layer_is_not_plotted, pattern_elements, resolve_style, Frame, Ink, StyleCache, ViewportLayers};
 use super::visual_style;
 use super::CompileOptions;
 
@@ -106,8 +106,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         styles: StyleCache::default(),
         linetype_mode: options.linetype_mode,
         as_bricscad: options.as_bricscad,
-        code_lineweights: options.code_lineweights.clone(),
-        lineweight_scale: options.lineweight_scale,
+        ink: Ink { pens: options.pens.clone(), pen_weights: true, lineweight_scale: options.lineweight_scale },
         patterns: PatternTable::default(),
         order: 0,
         units: options.units.as_ref(),
@@ -388,10 +387,8 @@ struct Compiler<'a> {
     linetype_mode: super::LinetypeMode,
     /// [`CompileOptions::as_bricscad`](super::CompileOptions::as_bricscad).
     as_bricscad: bool,
-    /// [`CompileOptions::code_lineweights`](super::CompileOptions::code_lineweights).
-    code_lineweights: HashMap<u8, i16>,
-    /// [`CompileOptions::lineweight_scale`](super::CompileOptions::lineweight_scale).
-    lineweight_scale: f64,
+    /// The plot style and what goes with it.
+    ink: Ink,
     /// Patterns of the strokes kept whole, moved to [`Scene::patterns`] at the
     /// end. Held here rather than in the scene, so the scratch scene of
     /// [`Self::measure_model_bounds`] cannot shift the indices.
@@ -1728,7 +1725,7 @@ impl Compiler<'_> {
                         frame,
                         &self.visual,
                         self.sheet,
-                        self.lineweight_scale,
+                        &self.ink,
                     ));
                     let color_of =
                         |color: Color| match color {
@@ -1806,7 +1803,7 @@ impl Compiler<'_> {
                     frame,
                     &self.visual,
                     self.sheet,
-                    self.lineweight_scale,
+                    &self.ink,
                 ));
                 let marks = pattern_elements(
                     self.doc,
@@ -2777,7 +2774,7 @@ impl Compiler<'_> {
                 frame,
                 &self.visual,
                 self.sheet,
-                self.lineweight_scale,
+                &self.ink,
             ));
             self.emit_plain(&points, &[], style, source);
             return;
@@ -2821,7 +2818,7 @@ impl Compiler<'_> {
                 source: source.clone(),
             });
         }
-        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet, self.lineweight_scale);
+        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet, &self.ink);
         apply_face_color(&mut style.rgb, self.visual.face_color);
         let style = self.styles.share(style);
         match produced {
@@ -3545,9 +3542,14 @@ impl Compiler<'_> {
         }
         // One entity, one rank: the parts go through `draw_inner`, which does
         // not take a new one. `active_transform` already is `transform`.
+        // An underline keeps the note's own weight. (A run coloured by a code has been given its pen's.)
+        let underlined = matches!(entity, EntityType::MText(mtext) if mtext.value.contains("\\L"));
+        let pen_weights = self.ink.pen_weights;
+        self.ink.pen_weights = pen_weights && !underlined;
         for part in &parts {
             self.draw_inner(part, frame, transform, path);
         }
+        self.ink.pen_weights = pen_weights;
     }
 
     /// A table's anonymous `*T` block holds the picture as AutoCAD shows it:
@@ -3680,7 +3682,7 @@ impl Compiler<'_> {
             thickness: 0.0,
             generation_flags: 0,
         };
-        let code_lineweights = self.code_lineweights.clone();
+        let pens = self.ink.pens.clone();
         let run_of = |props: &SpanProperties, value: String| {
             let mut text = template.clone();
             text.value = value;
@@ -3708,7 +3710,7 @@ impl Compiler<'_> {
                 };
             }
             if let Some(MTextColor::Index(i)) = props.color.or(props.overridden_color) {
-                if let Some(&weight) = u8::try_from(i).ok().and_then(|i| code_lineweights.get(&i)) {
+                if let Some(weight) = u8::try_from(i).ok().and_then(|i| pens.get(&i)?.lineweight) {
                     text.common.line_weight = crate::types::LineWeight::Value(weight);
                 }
             }
@@ -4590,7 +4592,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
-            self.lineweight_scale,
+            &self.ink,
         ));
         let marks = pattern_elements(
             self.doc,
@@ -4782,7 +4784,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
-            self.lineweight_scale,
+            &self.ink,
         ));
         self.scene.strokes.push(Stroke {
             points: points.to_vec(),
@@ -4812,7 +4814,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
-            self.lineweight_scale,
+            &self.ink,
         ));
         let marks = pattern_elements(
             self.doc,
@@ -4980,7 +4982,7 @@ impl Compiler<'_> {
             self.fallback(entity, frame, source);
             return;
         }
-        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet, self.lineweight_scale);
+        let mut style = resolve_style(self.doc, &self.viewport_layers, entity.common(), frame, &self.visual, self.sheet, &self.ink);
         let background = background
             || self.visual.face_color == visual_style::FaceColorMode::Background
             || (self.visual.faces == visual_style::FaceShading::None
@@ -6794,7 +6796,7 @@ impl Compiler<'_> {
             frame,
             &self.visual,
             self.sheet,
-            self.lineweight_scale,
+            &self.ink,
         ));
         for edge in box_edges(&corners) {
             self.scene.strokes.push(Stroke {

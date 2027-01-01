@@ -3,7 +3,7 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{EntityType, MText};
-use acadrust::render::{compile, CompileOptions};
+use acadrust::render::{compile, CompileOptions, Pen};
 use acadrust::types::{LineWeight, Vector3};
 use acadrust::CadDocument;
 
@@ -22,7 +22,7 @@ fn each_underline_takes_the_weight_of_its_colour() {
     doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
     let options = CompileOptions {
         font_files: vec![("arial.ttf".to_string(), FONT.to_vec())],
-        code_lineweights: [(1, 25)].into_iter().collect(),
+        pens: [(1, 25), (7, 50)].map(|(colour, weight)| (colour, Pen { lineweight: Some(weight), ..Pen::default() })).into_iter().collect(),
         ..CompileOptions::default()
     };
     let weights: Vec<f64> = compile(&doc, &options)
