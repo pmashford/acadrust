@@ -14,6 +14,23 @@ use super::visual_style::ResolvedVisualStyle;
 
 const DEFAULT_LINEWEIGHT_MM: f64 = 0.25;
 
+/// How a plot style prints one colour of the drawing. See
+/// [`CompileOptions::pens`](super::CompileOptions::pens).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Pen {
+    /// The red, green and blue it prints with. `None` prints the object's own.
+    pub color: Option<[u8; 3]>,
+    /// The lineweight, in 1/100 mm. `None`, or less than 0, keeps the one the object has.
+    pub lineweight: Option<i16>,
+}
+
+/// What a style is settled with beside the drawing.
+pub(crate) struct Ink {
+    pub pens: HashMap<u8, Pen>,
+    /// [`CompileOptions::lineweight_scale`](super::CompileOptions::lineweight_scale).
+    pub lineweight_scale: f64,
+}
+
 #[derive(Clone)]
 pub(crate) struct Frame {
     /// `true` while walking the contents of an insert.
@@ -155,7 +172,7 @@ pub(crate) fn resolve_style(
     frame: &Frame,
     visual: &ResolvedVisualStyle,
     sheet: bool,
-    lineweight_scale: f64,
+    ink: &Ink,
 ) -> Style {
     let layer_name = effective_layer_ref(&common.layer, frame);
     let layer = layers.row(doc, layer_name);
@@ -165,6 +182,12 @@ pub(crate) fn resolve_style(
     } else {
         color
     };
+    // Only now is the colour known that the plot style goes by.
+    let pen = match color {
+        Color::Index(index) => ink.pens.get(&index).copied().unwrap_or_default(),
+        _ => Pen::default(),
+    };
+    let color = pen.color.map_or(color, |[r, g, b]| Color::Rgb { r, g, b });
     let (aci7, rgb) = match color {
         Color::Index(7) => (true, [255, 255, 255]),
         Color::Rgb { r, g, b } => (false, [r, g, b]),
@@ -193,14 +216,15 @@ pub(crate) fn resolve_style(
     } else {
         weight
     };
+    let weight = pen.lineweight.filter(|own| *own >= 0).map_or(weight, LineWeight::Value);
     let cosmetic = !visual.lineweights || !doc.header.lineweight_display;
     let lineweight_mm = if cosmetic {
         0.0
     } else {
         match weight {
-            LineWeight::Value(value) => value as f64 / 100.0 * lineweight_scale,
+            LineWeight::Value(value) => value as f64 / 100.0 * ink.lineweight_scale,
             LineWeight::Default | LineWeight::ByLayer | LineWeight::ByBlock => {
-                DEFAULT_LINEWEIGHT_MM * lineweight_scale
+                DEFAULT_LINEWEIGHT_MM * ink.lineweight_scale
             }
         }
     };
@@ -436,15 +460,13 @@ fn effective_layer_ref<'a>(layer: &'a str, frame: &'a Frame) -> &'a str {
     }
 }
 
+/// A `ByBlock` colour outside a block has nothing to go by, and is colour 7
+/// whatever the layer. So is no colour at all.
 fn inherit_color(color: Color, frame: &Frame) -> Color {
-    if color == Color::ByBlock {
-        if frame.in_insert {
-            frame.color
-        } else {
-            Color::ByLayer
-        }
-    } else {
-        color
+    match color {
+        Color::ByBlock if frame.in_insert => frame.color,
+        Color::ByBlock | Color::None => Color::Index(7),
+        own => own,
     }
 }
 
