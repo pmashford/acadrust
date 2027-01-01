@@ -2980,22 +2980,11 @@ impl CadDocument {
         let fits = |m: &f64| *m >= 0.0 && m.is_finite();
         // What a table older than R2010 states for the whole of itself, where
         // its flags say so, comes before its table style.
-        let table_margin = |bit: i32, own: Option<f64>, styles: Option<f64>| {
-            own.filter(|_| legacy.flags & bit != 0)
-                .filter(fits)
-                .or(styles.filter(fits))
-                .unwrap_or(0.06)
+        let stated_margin = |bit: i32, own: Option<f64>| {
+            own.filter(|_| legacy.flags & bit != 0).filter(fits)
         };
-        let margin = table_margin(
-            Older::HORIZONTAL_MARGIN,
-            legacy.horizontal_cell_margin,
-            style.as_ref().map(|s| s.horizontal_margin),
-        );
-        let vmargin = table_margin(
-            Older::VERTICAL_MARGIN,
-            legacy.vertical_cell_margin,
-            style.as_ref().map(|s| s.vertical_margin),
-        );
+        let across = stated_margin(Older::HORIZONTAL_MARGIN, legacy.horizontal_cell_margin);
+        let down = stated_margin(Older::VERTICAL_MARGIN, legacy.vertical_cell_margin);
         let title = !legacy.title_suppressed.unwrap_or(false);
         let header = !legacy.header_suppressed.unwrap_or(false);
         // The kind of a row: title, header, data.
@@ -3059,7 +3048,7 @@ impl CadDocument {
         // Words that state no height take the fixed height of the text style
         // their table style gives the row, where it has one. BricsCAD takes no
         // notice here of the text style the words are in.
-        let fixed_by_kind = [0, 1, 2].map(|kind: usize| {
+        let style_by_kind = [0, 1, 2].map(|kind: usize| {
             let s = style.as_ref()?;
             let rs = [&s.title_row_style, &s.header_row_style, &s.data_row_style][kind];
             let name = ["_TITLE", "_HEADER", "_DATA"][kind];
@@ -3067,8 +3056,24 @@ impl CadDocument {
                 .find(|n| n.name.eq_ignore_ascii_case(name))
                 .and_then(|n| text_style(Some(n.cell_style.content_format.text_style), ""))
                 .or_else(|| text_style(rs.text_style_handle, &rs.text_style_name))
-                .map(|s| s.height)
-                .filter(drawable)
+        });
+        // The margins of a row by its kind: left, top, right, bottom. From R2010
+        // on they are on the cell style of each kind of row.
+        let margins_by_kind = [0, 1, 2].map(|kind: usize| {
+            let Some(s) = style.as_ref() else {
+                return [0.06; 4];
+            };
+            let name = ["_TITLE", "_HEADER", "_DATA"][kind];
+            let whole = [s.horizontal_margin, s.vertical_margin];
+            s.cell_styles()
+                .find(|n| n.name.eq_ignore_ascii_case(name))
+                .and_then(|n| {
+                    let (across, down) = n.cell_style.margins()?;
+                    Some([across, down, n.cell_style.right_margin, n.cell_style.bottom_margin])
+                })
+                .filter(|all| all.iter().all(fits))
+                .unwrap_or([whole[0], whole[1], whole[0], whole[1]])
+                .map(|m| Some(m).filter(fits).unwrap_or(0.06))
         });
         let by_block = |c: &mut EntityCommon| {
             c.layer = "0".into();
@@ -3188,7 +3193,7 @@ impl CadDocument {
                     .filter(drawable)
                     .or_else(|| styled(P::TEXT_HEIGHT).map(|s| s.text_height).find(drawable))
                     .or_else(|| stated_height(kind))
-                    .or(fixed_by_kind[kind])
+                    .or(style_by_kind[kind].map(|s| s.height).filter(drawable))
                 {
                     height = own_height;
                 }
@@ -3200,10 +3205,11 @@ impl CadDocument {
                 let side = |p: P, of: fn(&crate::entities::table::CellStyle) -> f64, table: f64| {
                     styled(p).map(of).find(fits).unwrap_or(table)
                 };
-                let left = side(P::MARGIN_LEFT, |s| s.margin_left, margin);
-                let right = side(P::MARGIN_RIGHT, |s| s.margin_right, margin);
-                let top = side(P::MARGIN_TOP, |s| s.margin_top, vmargin);
-                let bottom = side(P::MARGIN_BOTTOM, |s| s.margin_bottom, vmargin);
+                let of_style = margins_by_kind[kind];
+                let left = side(P::MARGIN_LEFT, |s| s.margin_left, across.unwrap_or(of_style[0]));
+                let top = side(P::MARGIN_TOP, |s| s.margin_top, down.unwrap_or(of_style[1]));
+                let right = side(P::MARGIN_RIGHT, |s| s.margin_right, across.unwrap_or(of_style[2]));
+                let bottom = side(P::MARGIN_BOTTOM, |s| s.margin_bottom, down.unwrap_or(of_style[3]));
                 let a = (align.clamp(1, 9) - 1) as usize;
                 let x = [x0 + left, (x0 + x1) / 2.0, x1 - right][a % 3];
                 let y = [-(y0 + top), -(y0 + y1) / 2.0, -(y1 - bottom)][a / 3];
@@ -3218,18 +3224,15 @@ impl CadDocument {
                 if let Some(c) = content_sets(P::CONTENT_COLOR) {
                     m.common.color = c.color;
                 }
-                if let Some(s) = content_sets(P::TEXT_STYLE) {
-                    let name = if s.text_style_name.is_empty() {
-                        s.text_style_handle
-                            .and_then(|h| self.text_styles.iter().find(|st| st.handle == h))
-                            .map(|st| st.name.clone())
-                            .unwrap_or_default()
-                    } else {
-                        s.text_style_name.clone()
-                    };
-                    if !name.is_empty() {
-                        m.style = name;
-                    }
+                let named = content_sets(P::TEXT_STYLE)
+                    .and_then(|s| text_style(s.text_style_handle, &s.text_style_name))
+                    .or_else(|| {
+                        styled(P::TEXT_STYLE)
+                            .find_map(|s| text_style(s.text_style_handle, &s.text_style_name))
+                    })
+                    .or(style_by_kind[kind]);
+                if let Some(s) = named.filter(|s| !s.name.is_empty()) {
+                    m.style = s.name.clone();
                 }
                 texts.push(((r, c), m));
             }

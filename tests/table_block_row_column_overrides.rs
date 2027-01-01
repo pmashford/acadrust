@@ -495,6 +495,20 @@ fn margins_of_the_rows_cell_style_reach_the_picture() {
     assert_eq!(of("A1").rectangle_width, 16.0);
     assert_eq!(of("B1").rectangle_width, 13.5);
     assert_eq!(of("B1").insertion_point, Vector3::new(24.0, -0.5, 0.0));
+
+    // What a table older than R2010 states for itself still comes before them.
+    let Some(EntityType::Table(table)) = doc.get_entity_mut(handle) else {
+        panic!("expected table");
+    };
+    table.legacy_style_override = Some(LegacyTableStyleOverride {
+        flags: 0x0008,
+        horizontal_cell_margin: Some(3.0),
+        ..Default::default()
+    });
+    assert!(doc.refresh_table_block(handle));
+    let texts = self::texts(&doc, handle);
+    let a1 = texts.iter().find(|t| t.value == "A1").unwrap();
+    assert_eq!(a1.rectangle_width, 14.0);
 }
 
 /// Words are drawn in the text style the cell names, its column, its row or the
