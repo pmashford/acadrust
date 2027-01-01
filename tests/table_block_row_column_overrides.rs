@@ -1,8 +1,10 @@
 //! The picture block of a table takes a cell's text height, alignment and
 //! margins from the row and column overrides too, not only from the cell and the table
 //! style. A table scaled as a whole states the text height on each row.
+//! What is stated for the whole table, in its base style or in the record of a
+//! table older than R2010, comes before the table style too.
 
-use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P};
+use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, LegacyTableStyleOverride};
 use acadrust::entities::{MText, Table};
 use acadrust::types::{Handle, Vector3};
 use acadrust::{CadDocument, EntityType};
@@ -163,4 +165,141 @@ fn row_and_column_alignment_overrides_reach_the_picture() {
     assert_eq!(attachment("B2"), AttachmentPoint::MiddleRight);
     assert_ne!(attachment("A1"), AttachmentPoint::BottomLeft);
     assert_ne!(attachment("A1"), AttachmentPoint::MiddleRight);
+}
+
+/// A title, a header and two data rows, with what the older record states.
+fn older_texts(record: LegacyTableStyleOverride) -> Vec<MText> {
+    let mut doc = CadDocument::new();
+    let mut table = Table::new(Vector3::ZERO, 4, 1);
+    table.columns[0].width = 20.0;
+    for (row, text) in ["TITLE", "HEADER", "A", "B"].into_iter().enumerate() {
+        table.rows[row].height = 10.0;
+        table.set_cell_text(row, 0, text);
+    }
+    table.legacy_style_override = Some(record);
+    let mut top = overriding(P::ALIGNMENT);
+    top.alignment = 1;
+    table.rows[2].style = Some(top);
+    // A cell's own height still wins.
+    let own = &mut table.rows[3].cells[0].contents[0];
+    own.format_override_flags |= P::TEXT_HEIGHT.bits() as i32;
+    own.text_height = 1.25;
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    assert!(doc.refresh_table_block(handle));
+    texts(&doc, handle)
+}
+
+fn height(texts: &[MText], name: &str) -> f64 {
+    texts.iter().find(|t| t.value == name).unwrap().height
+}
+
+#[test]
+fn text_heights_of_the_older_record_reach_the_picture() {
+    let plain = older_texts(LegacyTableStyleOverride::default());
+    let all = older_texts(LegacyTableStyleOverride {
+        flags: 0x70_0000,
+        row_heights: vec![3.0, 2.5, 2.0],
+        ..Default::default()
+    });
+    let stated = ["TITLE", "HEADER", "A", "B"].map(|name| height(&all, name));
+    assert_eq!(stated, [3.0, 2.5, 2.0, 1.25]);
+    // The record holds only the heights its flags name: here the data rows'.
+    let data = older_texts(LegacyTableStyleOverride {
+        flags: 0x40_0000,
+        row_heights: vec![2.0],
+        ..Default::default()
+    });
+    assert_eq!(height(&data, "A"), 2.0);
+    assert_eq!(height(&data, "HEADER"), height(&plain, "HEADER"));
+    assert_eq!(height(&data, "TITLE"), height(&plain, "TITLE"));
+}
+
+#[test]
+fn margins_of_the_older_record_reach_the_picture() {
+    let texts = older_texts(LegacyTableStyleOverride {
+        flags: 0x18,
+        horizontal_cell_margin: Some(1.0),
+        vertical_cell_margin: Some(2.0),
+        ..Default::default()
+    });
+    let a = texts.iter().find(|t| t.value == "A").unwrap();
+    let placed = (a.insertion_point.x, a.insertion_point.y, a.rectangle_width);
+    assert_eq!(placed, (1.0, -22.0, 18.0));
+}
+
+#[test]
+fn margins_of_the_whole_table_reach_the_picture() {
+    let mut doc = CadDocument::new();
+    let mut table = table();
+    let margins = P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM;
+    let mut base = overriding(margins);
+    (
+        base.margin_left,
+        base.margin_top,
+        base.margin_right,
+        base.margin_bottom,
+    ) = (1.0, 2.0, 3.0, 4.0);
+    table.base_style = Some(base);
+    let mut top_left = overriding(P::ALIGNMENT);
+    top_left.alignment = 1;
+    table.rows[0].style = Some(top_left);
+    // A row's own margin still wins over the whole table's.
+    let mut row = overriding(P::MARGIN_LEFT | P::ALIGNMENT);
+    (row.margin_left, row.alignment) = (0.5, 7);
+    table.rows[1].style = Some(row);
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+
+    assert!(doc.refresh_table_block(handle));
+    let texts = texts(&doc, handle);
+    let placed = |name: &str| {
+        let t = texts.iter().find(|t| t.value == name).unwrap();
+        (t.insertion_point.x, t.insertion_point.y, t.rectangle_width)
+    };
+    assert_eq!(placed("A1"), (1.0, -2.0, 16.0));
+    assert_eq!(placed("A2"), (0.5, -16.0, 16.5));
+}
+
+/// Where no height is stated, a text style of a fixed height gives its own,
+/// not the table style's height (measured in BricsCAD).
+#[test]
+fn a_fixed_text_style_height_comes_before_the_table_styles() {
+    use acadrust::objects::ObjectType;
+    use acadrust::tables::TextStyle;
+    let mut doc = CadDocument::new();
+    let mut fixed = |name: &str, height: f64| {
+        let mut style = TextStyle::new(name);
+        (style.handle, style.height) = (doc.allocate_handle(), height);
+        let handle = style.handle;
+        doc.text_styles.add(style).unwrap();
+        handle
+    };
+    let (notes, marks) = (fixed("NOTES", 2.0), fixed("MARKS", 3.0));
+    let style = doc.objects.iter_mut().find_map(|(handle, object)| {
+        let ObjectType::TableStyle(style) = object else {
+            return None;
+        };
+        style.set_all_text_styles("NOTES", Some(notes));
+        for (_, named) in &mut style.modern_overrides {
+            named.cell_style.content_format.text_style = notes;
+        }
+        Some(*handle)
+    });
+    let mut table = table();
+    table.table_style_handle = Some(style.unwrap());
+    // Row 2 states a height, cell B1 a text style, and cell B2 both.
+    let mut row = overriding(P::TEXT_HEIGHT);
+    row.text_height = 1.5;
+    table.rows[1].style = Some(row);
+    for (row, flags) in [(0, P::TEXT_STYLE), (1, P::TEXT_STYLE | P::TEXT_HEIGHT)] {
+        let own = &mut table.rows[row].cells[1].contents[0];
+        own.format_override_flags |= flags.bits() as i32;
+        own.text_style_handle = Some(marks);
+        own.text_height = 1.25;
+    }
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+
+    assert!(doc.refresh_table_block(handle));
+    let texts = texts(&doc, handle);
+    let drawn = ["A1", "B1", "A2", "B2"].map(|name| height(&texts, name));
+    assert_eq!(drawn, [2.0, 3.0, 1.5, 1.25]);
 }
