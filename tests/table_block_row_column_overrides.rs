@@ -535,3 +535,51 @@ fn words_are_drawn_in_the_text_style_of_the_table_style() {
         .map(|name| texts.iter().find(|t| t.value == name).unwrap().style.clone());
     assert_eq!(drawn, ["NOTES", "MARKS", "MARKS", "MARKS"]);
 }
+
+/// Words are drawn in the colour stated for the cell, its column, its row or the
+/// whole table, then in the one the record of a table older than R2010 has for
+/// the kind of row, and else in the one their table style gives it.
+#[test]
+fn words_are_drawn_in_the_colour_of_the_table_style() {
+    use acadrust::types::Color;
+    let mut doc = CadDocument::new();
+    let notes = fixed_text_style(&mut doc, "NOTES", 0.0);
+    let style = table_style(&mut doc, "NOTES", notes, notes);
+    let Some(acadrust::objects::ObjectType::TableStyle(s)) = doc.objects.get_mut(&style) else {
+        panic!("expected table style");
+    };
+    s.title_row_style.text_color = Color::Index(5);
+    s.header_row_style.text_color = Color::Index(6);
+    for (_, named) in &mut s.modern_overrides {
+        let title = named.name.eq_ignore_ascii_case("_TITLE");
+        named.cell_style.content_format.content_color = Color::Index(if title { 1 } else { 2 });
+    }
+    let mut table = table();
+    table.table_style_handle = Some(style);
+    let own = &mut table.rows[0].cells[1].contents[0];
+    own.format_override_flags |= P::CONTENT_COLOR.bits() as i32;
+    own.color = Color::Index(3);
+    let mut column = overriding(P::CONTENT_COLOR);
+    column.content_color = Color::Index(4);
+    table.columns[1].style = Some(column);
+    let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    let colours = |doc: &CadDocument| {
+        let texts = texts(doc, handle);
+        ["A1", "B1", "A2", "B2"].map(|name| texts.iter().find(|t| t.value == name).unwrap().common.color)
+    };
+
+    assert!(doc.refresh_table_block(handle));
+    assert_eq!(colours(&doc), [1, 3, 2, 4].map(Color::Index));
+
+    // The older record: the title's flag is off, so its only colour is the header's.
+    let Some(EntityType::Table(table)) = doc.get_entity_mut(handle) else {
+        panic!("expected table");
+    };
+    table.legacy_style_override = Some(LegacyTableStyleOverride {
+        flags: 0x0040,
+        row_colors: vec![Color::Index(7)],
+        ..Default::default()
+    });
+    assert!(doc.refresh_table_block(handle));
+    assert_eq!(colours(&doc), [1, 3, 7, 4].map(Color::Index));
+}
