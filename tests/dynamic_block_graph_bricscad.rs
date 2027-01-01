@@ -113,14 +113,12 @@ fn its_draw_order_holds_whatever_the_handles_are() {
     let (mut source, record) = bricscad_block();
     let members = [FIRST, SECOND, Handle::new(0x9004)];
     source.block_records.get_mut("Box").unwrap().entity_handles = members.to_vec();
-    for object in source.objects.values_mut() {
-        if let ObjectType::SortEntitiesTable(order) = object {
-            order.clear();
-            // SECOND to the front on a handle nothing has; the others unlisted.
-            order.add_entry(SECOND, Handle::new(0xFFFF));
-            order.raw_dxf_codes = Some(vec![(331, "9002".into())]);
-        }
-    }
+    let order = entry(&source, record, "ACAD_SORTENTS").unwrap();
+    let Some(ObjectType::SortEntitiesTable(order)) = source.objects.get_mut(&order) else { panic!("no draw order") };
+    order.clear();
+    // SECOND to the front on a handle nothing has; the others unlisted.
+    order.add_entry(SECOND, Handle::new(0xFFFF));
+    order.raw_dxf_codes = Some(vec![(331, "9002".into())]);
     let graph = source.export_block_graph(record).unwrap();
     let mut doc = CadDocument::new();
     let here = block(&mut doc);
