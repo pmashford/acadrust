@@ -2,7 +2,7 @@
 //! own. The looks of a block's lines are as BricsCAD V27 plots them.
 #![cfg(feature = "render")]
 
-use acadrust::entities::{EntityType, Insert, Line};
+use acadrust::entities::{EntityType, Insert, Line, MText, MultiLeader};
 use acadrust::render::{compile, CompileOptions, Pen};
 use acadrust::tables::{BlockRecord, Layer};
 use acadrust::types::{Color, LineWeight, Vector3};
@@ -94,4 +94,101 @@ fn a_byblock_line_goes_by_the_inserts_pen_and_then_its_own_layer() {
     assert_eq!(in_block(line("CHILD", Color::ByBlock), "GREEN", Color::ByLayer), (BLACK, 0.50));
     assert_eq!(in_block(line("CHILD", Color::ByBlock), "GREEN", Color::Index(GREY)), (GREYED, 0.35));
     assert_eq!(in_block(line("CHILD", Color::ByBlock), "0", Color::Index(GREY)), (GREYED, 0.35));
+}
+
+/// Outside a block there is no insert to take a colour from: it is colour 7, whatever the layer and the line's own
+/// lineweight, as BricsCAD V27 plots it.
+#[test]
+fn a_byblock_colour_outside_a_block_is_colour_7() {
+    let mut doc = drawing();
+    let mut line = line("GREEN", Color::ByBlock);
+    line.common.line_weight = LineWeight::Value(100);
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    assert_eq!(look(&doc), (BLACK, 0.13));
+    let plain = compile(&doc, &CompileOptions::default());
+    assert!(plain.strokes[0].style.aci7, "without a plot style too");
+}
+
+#[test]
+fn a_byblock_line_in_an_insert_with_no_colour_to_give_is_colour_7() {
+    for colour in [Color::ByBlock, Color::None] {
+        assert_eq!(in_block(line("CHILD", Color::ByBlock), "GREEN", colour), (BLACK, 0.13), "{colour:?}");
+        assert_eq!(in_block(line("0", Color::ByLayer), "GREEN", colour), (BLACK, 0.50), "ByLayer goes by the layer: {colour:?}");
+    }
+}
+
+/// The lineweights of the strokes of a drawing with one more entity, in the order they are drawn, each once in a row.
+/// With `font` its words are filled, and only the underlines are strokes.
+fn weights(entity: EntityType, font: bool) -> Vec<f64> {
+    let mut doc = drawing();
+    let mut options = pens();
+    if font {
+        doc.text_styles.get_mut("Standard").unwrap().font_file = "arial.ttf".to_string();
+        options.font_files = vec![("arial.ttf".to_string(), include_bytes!("data/acadrust-test.ttf").to_vec())];
+    }
+    doc.add_entity(entity).unwrap();
+    let mut weights: Vec<f64> = compile(&doc, &options).strokes.iter().map(|s| s.style.lineweight_mm).collect();
+    weights.dedup();
+    weights
+}
+
+/// As measured in BricsCAD V27: an underline is no different from the words above it.
+#[test]
+fn an_underlined_note_prints_with_the_pens_of_its_words() {
+    let note = |value: &str, colour: Color, own: LineWeight| {
+        let mut note = MText::with_value(value, Vector3::ZERO).with_height(3.0);
+        note.rectangle_width = 0.0;
+        (note.common.layer, note.common.color, note.common.line_weight) = ("CHILD".to_string(), colour, own);
+        EntityType::MText(Box::new(note))
+    };
+    for font in [false, true] {
+        let red = Color::Index(RED);
+        assert_eq!(weights(note("\\LAB", red, LineWeight::ByLayer), font), [0.25], "its own colour, font {font}");
+        assert_eq!(weights(note("\\LAB", Color::ByLayer, LineWeight::ByLayer), font), [0.13], "its layer's, font {font}");
+        assert_eq!(weights(note("\\LAB", red, LineWeight::Value(100)), font), [0.25], "over its own weight, font {font}");
+        assert_eq!(weights(note("\\LAB", Color::Index(GREY), LineWeight::ByLayer), font), [0.35], "a pen with no weight, font {font}");
+        assert_eq!(weights(note("{\\LAB}\\P{\\C3;\\LAB}", red, LineWeight::ByLayer), font), [0.25, 0.50], "a colour code, font {font}");
+    }
+}
+
+/// The lineweights of the line (with its landing) and of the words of a multileader on `layer`.
+fn multileader(layer: &str, value: &str, own: Color, line: Color, words: Color, weight: LineWeight) -> (Vec<f64>, Vec<f64>) {
+    let weights = |value: &str| -> Vec<f64> {
+        let mut doc = drawing();
+        let mut leader = MultiLeader::with_text(value, Vector3::new(20.0, 10.0, 0.0), vec![Vector3::ZERO, Vector3::new(15.0, 10.0, 0.0)]);
+        (leader.common.layer, leader.common.color, leader.common.line_weight) = (layer.to_string(), own, weight);
+        (leader.line_color, leader.context.text_color) = (line, words);
+        doc.add_entity(EntityType::MultiLeader(Box::new(leader))).unwrap();
+        compile(&doc, &pens()).strokes.iter().map(|s| s.style.lineweight_mm).collect()
+    };
+    // Without words there is only the line, which is drawn first.
+    let mut line = weights("");
+    let mut words = weights(value).split_off(line.len());
+    (line.dedup(), words.dedup());
+    (line, words)
+}
+
+/// As measured in BricsCAD V27.
+#[test]
+fn a_multileaders_words_print_with_the_pen_of_their_colour() {
+    let (layer, block, green, red, grey) = (Color::ByLayer, Color::ByBlock, Color::Index(GREEN), Color::Index(RED), Color::Index(GREY));
+    for value in ["NOTE", "\\LNOTE"] {
+        let look = |on: &str, own: Color, words: Color, weight: LineWeight| multileader(on, value, own, red, words, weight).1;
+        assert_eq!(look("CHILD", green, red, LineWeight::ByLayer), [0.25], "{value}");
+        assert_eq!(look("CHILD", green, red, LineWeight::Value(100)), [0.25], "{value}: over its own weight");
+        assert_eq!(look("CHILD", green, grey, LineWeight::ByLayer), [0.35], "{value}: a pen with no weight");
+        // ByLayer is its own colour, but for one that is ByBlock: then, odd as it is, the layer's.
+        for (words, own, weight) in [(layer, red, 0.25), (block, red, 0.25), (layer, layer, 0.50), (block, layer, 0.50), (layer, block, 0.50), (block, block, 0.13)] {
+            assert_eq!(look("GREEN", own, words, LineWeight::ByLayer), [weight], "{value}: words {words:?} of a {own:?} one");
+        }
+    }
+}
+
+/// As measured in BricsCAD V27: a line that is ByLayer has the multileader's own colour, as one that is ByBlock has.
+#[test]
+fn a_multileaders_line_prints_with_the_pen_of_its_colour() {
+    let (layer, block, red) = (Color::ByLayer, Color::ByBlock, Color::Index(RED));
+    for (line, own, weight) in [(red, layer, 0.25), (layer, red, 0.25), (block, red, 0.25), (layer, layer, 0.50), (layer, block, 0.13)] {
+        assert_eq!(multileader("GREEN", "NOTE", own, line, Color::Index(WHITE), LineWeight::ByLayer).0, [weight], "a {line:?} line of a {own:?} one");
+    }
 }
