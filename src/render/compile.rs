@@ -1969,14 +1969,16 @@ impl Compiler<'_> {
                 if attribute.flags.invisible {
                     return;
                 }
+                if let Some(mtext) = attribute.embedded_mtext.as_ref().filter(|_| attribute.is_multiline) {
+                    // Its lines are laid out as the MTEXT it holds; the look is the attribute's.
+                    let mut mtext = mtext.clone();
+                    mtext.common = attribute.common.clone();
+                    self.draw_exploded(&EntityType::MText(mtext), frame, transform, path, source);
+                    return;
+                }
                 let decoded;
                 let (text, lines) = if attribute.is_multiline {
-                    let text = attribute
-                        .embedded_mtext
-                        .as_ref()
-                        .map(|mtext| mtext.value.as_str())
-                        .unwrap_or(attribute.value.as_str());
-                    (text, &[][..])
+                    (attribute.value.as_str(), &[][..])
                 } else {
                     decoded = crate::entities::mtext_format::decode_single_line(&attribute.value);
                     (decoded.text.as_str(), decoded.lines.as_slice())
@@ -2616,6 +2618,8 @@ impl Compiler<'_> {
         // other cells show them moved along with the block.
         let cells = cell_transforms(insert);
         let first = cells.first().map_or(Vector3::ZERO, |c| c.apply(Vector3::ZERO));
+        // Their look follows the insert's as the rest of the block's does.
+        let child = Frame::from_insert(self.doc, &self.viewport_layers, frame, &insert.common);
         for cell in &cells {
             let moved = Transform::from_translation(cell.apply(Vector3::ZERO) - first).then(transform);
             for attribute in &insert.attributes {
@@ -2623,7 +2627,7 @@ impl Compiler<'_> {
                     continue;
                 }
                 let attribute = EntityType::AttributeEntity(Box::new(attribute.clone()));
-                self.draw(&attribute, frame, &moved, path);
+                self.draw(&attribute, &child, &moved, path);
             }
         }
     }
@@ -2696,7 +2700,7 @@ impl Compiler<'_> {
             });
             return false;
         }
-        let child = Frame::from_insert(frame, &insert.common);
+        let child = Frame::from_insert(self.doc, &self.viewport_layers, frame, &insert.common);
         let mut child_path = path.to_vec();
         child_path.push(insert.common.handle);
         self.stack.insert(key.clone());
@@ -3317,11 +3321,11 @@ impl Compiler<'_> {
 
     /// A multileader as it is shown rather than as EXPLODE leaves it: filled arrowheads and the landing,
     /// with an insert for its block content and for each arrowhead that is a block.
-    fn multileader_parts(&mut self, leader: &crate::entities::MultiLeader, frame: &Frame) -> Vec<EntityType> {
+    fn multileader_parts(&mut self, leader: &crate::entities::MultiLeader) -> Vec<EntityType> {
         let mut parts = self.doc.flatten_multileader_with_context(leader);
         for part in &mut parts {
             if let EntityType::Insert(insert) = part {
-                self.resolve_block_attributes(insert, frame);
+                self.style_block_attributes(insert);
             }
         }
         if leader.path_type == crate::entities::MultiLeaderPathType::Invisible {
@@ -3334,12 +3338,9 @@ impl Compiler<'_> {
         parts
     }
 
-    /// The attributes of a multileader's block are drawn outside its insert, so
-    /// their layer 0 and ByBlock are resolved here: ByLayer that comes of it is
-    /// the multileader's layer, not theirs.
-    fn resolve_block_attributes(&self, insert: &mut Insert, frame: &Frame) {
-        let within = Frame::from_insert(frame, &insert.common);
-        let layer = self.viewport_layers.row(self.doc, &within.layer);
+    /// The attributes of a multileader's block have the lineweight and the
+    /// linetype of their definitions.
+    fn style_block_attributes(&self, insert: &mut Insert) {
         let Some(record) = self.doc.block_records.get(&insert.block_name) else {
             return;
         };
@@ -3354,28 +3355,6 @@ impl Compiler<'_> {
             if let Some(definition) = definitions.next() {
                 attribute.common.line_weight = definition.common.line_weight;
                 attribute.common.linetype.clone_from(&definition.common.linetype);
-            }
-            // Layer 0 and ByBlock are the insert's, as for the rest of the block.
-            if attribute.common.layer == "0" {
-                attribute.common.layer.clone_from(&insert.common.layer);
-            }
-            if attribute.common.color == Color::ByBlock {
-                attribute.common.color = match (within.color, layer) {
-                    (Color::ByLayer, Some(layer)) => layer.color,
-                    (color, _) => color,
-                };
-            }
-            if attribute.common.line_weight == crate::types::LineWeight::ByBlock {
-                attribute.common.line_weight = match (within.lineweight, layer) {
-                    (crate::types::LineWeight::ByLayer, Some(layer)) => layer.line_weight,
-                    (weight, _) => weight,
-                };
-            }
-            if attribute.common.linetype.eq_ignore_ascii_case("byblock") {
-                attribute.common.linetype = match layer {
-                    Some(layer) if within.linetype == "ByLayer" => layer.line_type.clone(),
-                    _ => within.linetype.clone(),
-                };
             }
         }
     }
@@ -3503,7 +3482,7 @@ impl Compiler<'_> {
                 doc.name_linetypes(&mut parts);
                 parts
             }
-            EntityType::MultiLeader(leader) => self.multileader_parts(leader, frame),
+            EntityType::MultiLeader(leader) => self.multileader_parts(leader),
             EntityType::Tolerance(tolerance) => self.tolerance_parts(tolerance),
             EntityType::Leader(leader) => self.leader_parts(leader),
             _ => entity.explode(),
@@ -3617,7 +3596,7 @@ impl Compiler<'_> {
             ],
         })
         .then(transform);
-        let child = Frame::from_insert(frame, &table.common);
+        let child = Frame::from_insert(self.doc, &self.viewport_layers, frame, &table.common);
         let mut child_path = path.to_vec();
         child_path.push(table.common.handle);
         let handles = self.ordered_handles(record);
@@ -3662,7 +3641,7 @@ impl Compiler<'_> {
         if self.stack.contains(&key) {
             return false;
         }
-        let child = Frame::from_insert(frame, &base.common);
+        let child = Frame::from_insert(self.doc, &self.viewport_layers, frame, &base.common);
         // Group 12 places the block (in the dimension's OCS); it is zero for a dimension
         // drawn in place, not for one inside a block definition (#1074).
         let offset = Matrix3::arbitrary_axis(base.normal) * base.insertion_point;
@@ -5862,7 +5841,7 @@ impl Compiler<'_> {
         let final_transform = local.then(transform);
         let mut path = source.insert_path.to_vec();
         path.push(entity.common().handle);
-        let child_frame = Frame::from_insert(frame, entity.common());
+        let child_frame = Frame::from_insert(self.doc, &self.viewport_layers, frame, entity.common());
         let saved_block_scale = self.block_scale;
         self.block_scale *= plane_block_scale(scale.x, scale.y);
         self.walk_block(name, &child_frame, &final_transform, &path);
@@ -10266,6 +10245,10 @@ impl<'a> BoundsCtx<'a> {
             EntityType::AttributeEntity(attr) => {
                 if attr.flags.invisible {
                     return None;
+                }
+                if let Some(mtext) = attr.embedded_mtext.as_ref().filter(|_| attr.is_multiline) {
+                    let mtext = EntityType::MText(mtext.clone());
+                    return self.entity_bounds(&mtext, parent_layer, parent_lt_reach, cache, visiting);
                 }
                 let use_align = attr.horizontal_alignment as u8 != 0
                     || attr.vertical_alignment as u8 != 0;

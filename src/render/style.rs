@@ -39,16 +39,41 @@ impl Frame {
 
     /// The paint a nested ByBlock or layer-0 entity inherits from this insert.
     ///
-    /// `ByLayer` on the insert stays `ByLayer`. The child resolves it against
-    /// the insert's effective layer, which is this frame's `layer`.
-    pub(crate) fn from_insert(parent: &Self, common: &EntityCommon) -> Self {
+    /// What is `ByLayer` on the insert is looked up here, on the insert's own
+    /// effective layer: a ByBlock child may be on another layer, and a ByBlock
+    /// insert inside this one on a third.
+    pub(crate) fn from_insert(
+        doc: &CadDocument,
+        layers: &ViewportLayers,
+        parent: &Self,
+        common: &EntityCommon,
+    ) -> Self {
+        let layer = effective_layer(&common.layer, parent);
+        let row = layers.row(doc, &layer);
+        let color = match inherit_color(common.color, parent) {
+            Color::ByLayer => row.map_or(Color::WHITE, |row| row.color),
+            color => color,
+        };
+        let lineweight = match inherit_weight(common.line_weight, parent) {
+            LineWeight::ByLayer => row.map_or(LineWeight::Default, |row| row.line_weight),
+            weight => weight,
+        };
+        let transparency = match inherit_transparency(common.transparency, parent) {
+            Transparency::ByLayer => row.map_or(Transparency::OPAQUE, |row| row.transparency),
+            transparency => transparency,
+        };
+        let linetype = inherit_linetype(&common.linetype, parent);
+        let linetype = match row {
+            Some(row) if linetype == "ByLayer" => row.line_type.clone(),
+            _ => linetype,
+        };
         Self {
             in_insert: true,
-            layer: effective_layer(&common.layer, parent),
-            color: inherit_color(common.color, parent),
-            lineweight: inherit_weight(common.line_weight, parent),
-            linetype: inherit_linetype(&common.linetype, parent),
-            transparency: inherit_transparency(common.transparency, parent),
+            layer,
+            color,
+            lineweight,
+            linetype,
+            transparency,
         }
     }
 }
