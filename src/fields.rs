@@ -3120,6 +3120,8 @@ impl CadDocument {
                 let own_content = laid.as_deref().and_then(|cell| cell.contents.first());
                 let style_sets = |p: P| own.filter(|s| s.sets(p));
                 let content_sets = |p: P| own_content.filter(|c| c.sets(p));
+                // What the style of the whole table overrides.
+                let whole = |p: P| t.base_style.as_ref().filter(|s| s.sets(p));
                 // What the cell's own style, else its column's, else its row's
                 // overrides (the column's wins where the two cross). A table
                 // scaled as a whole states each row's text height this way.
@@ -3169,11 +3171,18 @@ impl CadDocument {
                             .map(|s| s.text_height)
                             .filter(|h| *h > 0.0)
                     })
+                    .or_else(|| {
+                        whole(P::TEXT_HEIGHT)
+                            .map(|s| s.text_height)
+                            .filter(|h| *h > 0.0)
+                    })
                     .or_else(|| stated_height(kind))
                     .or_else(|| {
                         if let Some(c) = content_sets(P::TEXT_STYLE) {
                             fixed_height(c.text_style_handle, &c.text_style_name)
-                        } else if let Some(s) = styled(P::TEXT_STYLE) {
+                        } else if let Some(s) =
+                            styled(P::TEXT_STYLE).or_else(|| whole(P::TEXT_STYLE))
+                        {
                             fixed_height(s.text_style_handle, &s.text_style_name)
                         } else {
                             fixed_by_kind[kind]
@@ -3189,7 +3198,7 @@ impl CadDocument {
                 // the table style's.
                 let side = |p: P, of: fn(&crate::entities::table::CellStyle) -> f64, table: f64| {
                     styled(p)
-                        .or_else(|| t.base_style.as_ref().filter(|s| s.sets(p)))
+                        .or_else(|| whole(p))
                         .map(of)
                         .filter(|m| *m >= 0.0)
                         .unwrap_or(table)
