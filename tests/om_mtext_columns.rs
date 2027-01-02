@@ -74,3 +74,35 @@ fn what_a_static_note_has_left_runs_down_one_more_column() {
     mtext.rectangle_height = Some(30.0);
     assert_eq!(filled(mtext), [2, 2, 5]);
 }
+
+/// A program often stores a note as one column with a height.
+#[test]
+fn a_note_of_one_column_runs_on_in_a_second() {
+    assert_eq!(filled(manual(&[30.0], 9)), [2, 7]);
+    assert_eq!(filled(manual(&[-2.9], 9)), [9]);
+    for column_type in [1, 2] {
+        // without a height of its own the column has the note's
+        let mut mtext = note(9);
+        mtext.column_data.column_type = column_type;
+        mtext.column_data.column_count = 1;
+        mtext.rectangle_height = Some(30.0);
+        assert_eq!(filled(mtext), [2, 7], "type {column_type}");
+    }
+}
+
+#[test]
+fn a_height_of_0_stands_over_the_notes_own() {
+    let mut mtext = manual(&[0.0], 9);
+    mtext.rectangle_height = Some(30.0);
+    assert_eq!(filled(mtext), [9]);
+}
+
+#[test]
+fn automatic_height_means_nothing_in_a_static_note() {
+    let mut mtext = note(9);
+    mtext.column_data.column_type = 1;
+    mtext.column_data.column_count = 2;
+    mtext.column_data.auto_height = true;
+    mtext.rectangle_height = Some(30.0);
+    assert_eq!(filled(mtext), [2, 2, 5]);
+}
