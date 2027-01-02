@@ -3716,8 +3716,8 @@ impl Compiler<'_> {
             runs: Vec<(f64, f64, Text, u8)>,
             /// Fraction bars: from and to, relative to the line's start.
             bars: Vec<([f64; 2], [f64; 2], crate::entities::EntityCommon)>,
-            /// How far a stacked fraction reaches above an ordinary line.
-            rise: f64,
+            /// How high the ink of its stacked text stands.
+            stacked: f64,
             height: f64,
             width: f64,
             align: Option<MTextParagraphAlignment>,
@@ -3764,7 +3764,7 @@ impl Compiler<'_> {
             // Spacing is in text heights and falls between paragraphs only.
             before = props.spacing_before.map_or(before, |v| v * base);
             after = props.spacing_after.map_or(after, |v| v * base);
-            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align, column_break, gap: 0.0 };
+            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), stacked: 0.0, height: 0.0, width: 0.0, align, column_break, gap: 0.0 };
             let mut line = new_line(paragraph.starts_column);
             line.gap = below + before;
             below = after;
@@ -3778,8 +3778,9 @@ impl Compiler<'_> {
                     | u8::from(span.properties.overline()) << 1
                     | u8::from(span.properties.strikethrough()) << 2;
                 let height = height_of(&span.properties);
-                // Stacked text keeps its height; measured off BricsCAD's plot,
-                // the upper part sits 1.34 heights up (1.0 for a diagonal).
+                // Stacked text keeps its height; measured in BricsCAD, the upper
+                // part stands a third of it over the ink of the lower one, or
+                // over the line where there is none (right on it in a diagonal).
                 if let Some(stack) = span.stacking.as_ref() {
                     use crate::entities::mtext_format::StackingType;
                     let upper = run_of(&span.properties, stack.numerator.clone());
@@ -3794,7 +3795,9 @@ impl Compiler<'_> {
                         lines.push(std::mem::replace(&mut line, new_line(false)));
                         x = left;
                     }
-                    let rise = if diagonal { height } else { 1.34 * height };
+                    let mut top = |text: &Text| if text.value.is_empty() { 0.0 } else { self.ink_top(text) * text.height.abs() };
+                    let (top_upper, top_lower) = (top(&upper), top(&lower));
+                    let rise = if diagonal { top_lower } else { top_lower + height / 3.0 };
                     let common = upper.common.clone();
                     let (xu, xl) = match stack.stacking_type {
                         StackingType::Diagonal => (x, x + wu + gap),
@@ -3806,9 +3809,9 @@ impl Compiler<'_> {
                     if diagonal {
                         line.bars.push(([x + wu * 0.5, 0.2 * height], [x + wu + gap * 2.0, 1.85 * height], common));
                     } else if !matches!(stack.stacking_type, StackingType::Limit) {
-                        line.bars.push(([x, 1.17 * height], [x + wide, 1.17 * height], common));
+                        line.bars.push(([x, top_lower + height / 6.0], [x + wide, top_lower + height / 6.0], common));
                     }
-                    line.rise = line.rise.max(rise);
+                    line.stacked = line.stacked.max(rise + top_upper);
                     line.height = line.height.max(height);
                     x += wide;
                     line.width = x;
@@ -3980,7 +3983,7 @@ impl Compiler<'_> {
                     .iter()
                     .filter(|(_, up, ..)| *up == 0.0)
                     .map(|(_, _, text, _)| self.ink_top(text) * text.height.abs() - line.height)
-                    .fold(0.0, f64::max)
+                    .fold((line.stacked - line.height).max(0.0), f64::max)
             })
             .collect();
         let mut placed = Vec::with_capacity(lines.len());
@@ -3992,12 +3995,12 @@ impl Compiler<'_> {
             } else {
                 line.height + over + HALF_LEADING * (above + mtext.height)
             };
-            above = line.height;
-            let extra = line.gap + line.rise;
-            let mut next = if top { -line.height - over - extra } else { y - advance * factor - extra };
+            // Under a line with room for stacked text there is none for its descent.
+            above = if !exactly && line.stacked > line.height { 0.0 } else { line.height };
+            let mut next = if top { -line.height - over - line.gap } else { y - advance * factor - line.gap };
             if !top && (line.column_break || limit_of(column).is_some_and(|h| -next > h + 1e-6)) {
                 column += 1;
-                next = -line.height - over - line.rise;
+                next = -line.height - over;
             }
             y = next;
             top = false;
