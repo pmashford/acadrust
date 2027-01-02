@@ -2814,6 +2814,15 @@ enum TextHostKind {
     Attribute,
 }
 
+/// How an edge of a table's grid is drawn.
+#[derive(Clone, PartialEq)]
+struct TableEdge {
+    color: crate::types::Color,
+    line_weight: crate::types::LineWeight,
+    linetype: String,
+    hidden: bool,
+}
+
 type TableBlockPlan = (
     Vec<((usize, usize), crate::entities::MText)>,
     Vec<crate::entities::Line>,
@@ -2965,9 +2974,13 @@ impl CadDocument {
         t: &Table,
         extra: &[(usize, usize)],
     ) -> TableBlockPlan {
+        use crate::entities::table::BorderPropertyFlags as B;
+        use crate::entities::table::CellEdgeFlags as E;
         use crate::entities::table::CellStylePropertyFlags as P;
         use crate::entities::table::LegacyTableStyleOverride as Older;
+        use crate::entities::table::{CellBorder, CellStyle, TableCell};
         use crate::entities::{Line, MText, Solid};
+        use crate::objects::RowCellStyle;
         use crate::types::{Color, LineWeight, Transparency, Vector3};
         let style = t
             .table_style_handle
@@ -3026,13 +3039,19 @@ impl CadDocument {
                 }
             })
         };
-        // The older record keeps only the heights its flags name, in order.
-        let stated_height = |kind: usize| {
+        // The older record keeps only the values its flags name, in order: the
+        // place of a kind of row's, for the three bits of a property.
+        let stated_at = |bits: [i32; 3], kind: usize| {
             let stated = |bit: &&i32| legacy.flags & **bit != 0;
-            let bit = Older::TEXT_HEIGHTS.get(kind).filter(stated)?;
-            let before = Older::TEXT_HEIGHTS.iter().take_while(|b| *b != bit);
-            let height = legacy.row_heights.get(before.filter(stated).count())?;
+            let bit = bits.get(kind).filter(stated)?;
+            Some(bits.iter().take_while(|b| *b != bit).filter(stated).count())
+        };
+        let stated_height = |kind: usize| {
+            let height = legacy.row_heights.get(stated_at(Older::TEXT_HEIGHTS, kind)?)?;
             Some(*height).filter(drawable)
+        };
+        let stated_color = |kind: usize| {
+            legacy.row_colors.get(stated_at(Older::TEXT_COLORS, kind)?).copied()
         };
         // A text style by its handle, else by its name.
         let text_style = |handle: Option<Handle>, name: &str| {
@@ -3057,6 +3076,24 @@ impl CadDocument {
                 .and_then(|n| text_style(Some(n.cell_style.content_format.text_style), ""))
                 .or_else(|| text_style(rs.text_style_handle, &rs.text_style_name))
         });
+        // The colours, the fill and the edges of a row by its kind.
+        let drawn_by_kind = [0, 1, 2].map(|kind: usize| {
+            let Some(s) = style.as_ref() else {
+                return RowCellStyle::new();
+            };
+            let rs = [&s.title_row_style, &s.header_row_style, &s.data_row_style][kind];
+            s.cell_style(["_TITLE", "_HEADER", "_DATA"][kind])
+                .map_or_else(|| rs.clone(), |n| n.cell_style.to_row_style())
+        });
+        // The fill of a row by its kind, as the older record has it, else the
+        // table style.
+        let fill_of_kind = |kind: usize| {
+            let of = &drawn_by_kind[kind];
+            let none = stated_at(Older::FILL_NONE, kind).and_then(|i| legacy.row_fill_none.get(i));
+            let color = stated_at(Older::FILL_COLORS, kind).and_then(|i| legacy.row_fill_colors.get(i));
+            let filled = none.map_or(of.fill_enabled, |none| !none);
+            filled.then(|| color.copied().unwrap_or(of.fill_color))
+        };
         // The margins of a row by its kind: left, top, right, bottom. From R2010
         // on they are on the cell style of each kind of row.
         let margins_by_kind = [0, 1, 2].map(|kind: usize| {
@@ -3076,7 +3113,7 @@ impl CadDocument {
                 .map(|m| Some(m).filter(fits).unwrap_or(0.06))
         });
         let by_block = |c: &mut EntityCommon| {
-            c.layer = "0".into();
+            c.layer.clone_from(&t.common.layer);
             c.color = Color::ByBlock;
             c.transparency = Transparency::ByBlock;
         };
@@ -3142,7 +3179,6 @@ impl CadDocument {
                 let laid = cell.map(|cell| cell.binary_layout());
                 let own = laid.as_deref().and_then(|cell| cell.style.as_ref());
                 let own_content = laid.as_deref().and_then(|cell| cell.contents.first());
-                let style_sets = |p: P| own.filter(|s| s.sets(p));
                 let content_sets = |p: P| own_content.filter(|c| c.sets(p));
                 // What the cell's own style, its column's, its row's and the
                 // whole table's override, in that order (the column's wins
@@ -3155,7 +3191,11 @@ impl CadDocument {
                         .flatten()
                         .filter(move |s| s.sets(p))
                 };
-                if let Some(s) = style_sets(P::BACKGROUND_COLOR).filter(|s| s.fill_enabled) {
+                let fill = match styled(P::BACKGROUND_COLOR).next() {
+                    Some(s) => s.fill_enabled.then_some(s.background_color),
+                    None => fill_of_kind(row_kind(r)),
+                };
+                if let Some(color) = fill {
                     let (w, h) = span[r][c];
                     let (x0, x1, y0, y1) = (xs[c], xs[c + w], -ys[r], -ys[r + h]);
                     let mut solid = Solid::new(
@@ -3165,7 +3205,7 @@ impl CadDocument {
                         Vector3::new(x1, y1, 0.0),
                     );
                     by_block(&mut solid.common);
-                    solid.common.color = s.background_color;
+                    solid.common.color = color;
                     fills.push(solid);
                 }
                 let text = cell
@@ -3202,7 +3242,7 @@ impl CadDocument {
                 // The text sits where its alignment puts it inside the margins:
                 // the cell's, column's or row's own, else the whole table's, else
                 // the table style's.
-                let side = |p: P, of: fn(&crate::entities::table::CellStyle) -> f64, table: f64| {
+                let side = |p: P, of: fn(&CellStyle) -> f64, table: f64| {
                     styled(p).map(of).find(fits).unwrap_or(table)
                 };
                 let of_style = margins_by_kind[kind];
@@ -3221,8 +3261,13 @@ impl CadDocument {
                 m.insertion_point = Vector3::new(x, y, 0.0);
                 m.attachment_point = attachment(align);
                 m.drawing_direction = crate::entities::DrawingDirection::ByStyle;
-                if let Some(c) = content_sets(P::CONTENT_COLOR) {
-                    m.common.color = c.color;
+                m.common.color = drawn_by_kind[kind].text_color;
+                if let Some(color) = content_sets(P::CONTENT_COLOR)
+                    .map(|c| c.color)
+                    .or_else(|| styled(P::CONTENT_COLOR).map(|s| s.content_color).next())
+                    .or_else(|| stated_color(kind))
+                {
+                    m.common.color = color;
                 }
                 let named = content_sets(P::TEXT_STYLE)
                     .and_then(|s| text_style(s.text_style_handle, &s.text_style_name))
@@ -3237,16 +3282,116 @@ impl CadDocument {
                 texts.push(((r, c), m));
             }
         }
-        let line = |a: Vector3, b: Vector3| {
+        let line = |a: Vector3, b: Vector3, edge: &TableEdge| {
             let mut l = Line::from_points(a, b);
             by_block(&mut l.common);
-            l.common.linetype = "ByBlock".into();
-            l.common.line_weight = LineWeight::ByBlock;
+            if edge.hidden {
+                l.common.layer = "Defpoints".into();
+            }
+            l.common.color = edge.color;
+            l.common.linetype.clone_from(&edge.linetype);
+            l.common.line_weight = edge.line_weight;
             l
+        };
+        let linetype = |h: Option<Handle>| {
+            h.filter(|h| !h.is_null())
+                .and_then(|h| self.line_types.iter().find(|l| l.handle == h))
+                .map_or_else(|| "ByBlock".to_string(), |l| l.name.clone())
+        };
+        // How an edge looks: each property from the first that states it of the
+        // cells on it (`own`), the column, the row and the whole table, the
+        // older record, and else from the table style. `side` counts the edges
+        // of a kind of row: top, inside horizontal, bottom, left, inside
+        // vertical, right.
+        let look = |own: [Option<&CellBorder>; 2], all: [Option<&CellBorder>; 3], kind: usize, side: usize| {
+            let from = |p: B| {
+                let mut stated = own.into_iter().chain(all).flatten();
+                stated.find(|b| b.override_flags.contains(p))
+            };
+            let of = &drawn_by_kind[kind];
+            let of = [
+                &of.top_border,
+                &of.horizontal_inside_border,
+                &of.bottom_border,
+                &of.left_border,
+                &of.vertical_inside_border,
+                &of.right_border,
+            ][side];
+            let bit = kind * 6 + side;
+            let hidden = from(B::INVISIBILITY)
+                .map(|b| b.invisible)
+                .or_else(|| t.legacy_border_visibility.as_ref()?.of(bit))
+                .unwrap_or(of.is_invisible);
+            if hidden {
+                return TableEdge {
+                    color: Color::from_index(8),
+                    line_weight: LineWeight::from_value(0),
+                    linetype: "ByBlock".into(),
+                    hidden,
+                };
+            }
+            TableEdge {
+                color: from(B::COLOR)
+                    .map(|b| b.color)
+                    .or_else(|| t.legacy_border_colors.as_ref()?.of(bit))
+                    .unwrap_or(of.color),
+                line_weight: from(B::LINE_WEIGHT)
+                    .map(|b| b.line_weight)
+                    .or_else(|| t.legacy_border_line_weights.as_ref()?.of(bit))
+                    .unwrap_or(of.line_weight),
+                linetype: linetype(from(B::LINE_TYPE).map_or(Some(of.line_type), |b| b.line_type_handle)),
+                hidden,
+            }
+        };
+        let cells: Vec<Vec<_>> = t
+            .rows
+            .iter()
+            .map(|row| row.cells.iter().map(TableCell::binary_layout).collect())
+            .collect();
+        // The border a cell has of its own on one of its edges.
+        let own = |(r, c): (usize, usize), edge: E| {
+            cells.get(r)?.get(c)?.style.as_ref()?.applied_border(edge)
+        };
+        fn applied(style: Option<&CellStyle>, edge: E) -> Option<&CellBorder> {
+            style?.applied_border(edge)
+        }
+        let base = t.base_style.as_ref();
+        // The row below decides the edge between two rows, and the right cell
+        // the one between two columns, unless only the other states it.
+        let row_edge = |k: usize, c: usize| {
+            let last = k == nr;
+            let r = if last { nr - 1 } else { k };
+            let kind = row_kind(r);
+            let (edge, along, side) = match k {
+                _ if last => (E::BOTTOM, E::BOTTOM, 2),
+                0 => (E::TOP, E::TOP, 0),
+                _ if row_kind(k - 1) == kind => (E::TOP, E::INSIDE_HORIZONTAL, 1),
+                _ => (E::TOP, E::INSIDE_HORIZONTAL, 0),
+            };
+            let below = (!last).then(|| own(owner[k][c], E::TOP)).flatten();
+            let above = (k > 0).then(|| own(owner[k - 1][c], E::BOTTOM)).flatten();
+            let column = applied(t.columns[c].style.as_ref(), along);
+            let row = applied(t.rows[r].style.as_ref(), edge);
+            look([below, above], [column, row, applied(base, along)], kind, side)
+        };
+        let column_edge = |r: usize, k: usize| {
+            let last = k == nc;
+            let c = if last { nc - 1 } else { k };
+            let (edge, along, side) = match k {
+                _ if last => (E::RIGHT, E::RIGHT, 5),
+                0 => (E::LEFT, E::LEFT, 3),
+                _ => (E::LEFT, E::INSIDE_VERTICAL, 4),
+            };
+            let after = (!last).then(|| own(owner[r][k], E::LEFT)).flatten();
+            let before = (k > 0).then(|| own(owner[r][k - 1], E::RIGHT)).flatten();
+            let column = applied(t.columns[c].style.as_ref(), edge);
+            let row = applied(t.rows[r].style.as_ref(), along);
+            look([after, before], [column, row, applied(base, along)], row_kind(r), side)
         };
         // Grid lines, skipping the inside of merged regions: each row
         // boundary top to bottom as runs left to right, then each column
-        // boundary left to right as runs top to bottom.
+        // boundary left to right as runs top to bottom. A run ends where the
+        // look changes.
         let mut lines = Vec::new();
         for k in 0..=nr {
             let open = |c: usize| k == 0 || k == nr || owner[k - 1][c] != owner[k][c];
@@ -3256,31 +3401,41 @@ impl CadDocument {
                     c += 1;
                     continue;
                 }
-                let start = c;
-                while c < nc && open(c) {
+                let (start, edge) = (c, row_edge(k, c));
+                while c < nc && open(c) && (c == start || row_edge(k, c) == edge) {
                     c += 1;
                 }
                 lines.push(line(
                     Vector3::new(xs[start], -ys[k], 0.0),
                     Vector3::new(xs[c], -ys[k], 0.0),
+                    &edge,
                 ));
             }
         }
         for k in 0..=nc {
             let open = |r: usize| k == 0 || k == nc || owner[r][k - 1] != owner[r][k];
+            // The left edge of a cell merged down ends at its bottom.
+            let ends = |r: usize| {
+                let above = owner[r - 1].get(k);
+                above.is_some_and(|cell| span[cell.0][cell.1].1 > 1 && Some(cell) != owner[r].get(k))
+            };
             let mut r = 0;
             while r < nr {
                 if !open(r) {
                     r += 1;
                     continue;
                 }
-                let start = r;
-                while r < nr && open(r) {
+                let (start, edge) = (r, column_edge(r, k));
+                while r < nr
+                    && open(r)
+                    && (r == start || (!ends(r) && column_edge(r, k) == edge))
+                {
                     r += 1;
                 }
                 lines.push(line(
                     Vector3::new(xs[k], -ys[start], 0.0),
                     Vector3::new(xs[k], -ys[r], 0.0),
+                    &edge,
                 ));
             }
         }
@@ -3368,7 +3523,7 @@ impl CadDocument {
             let r = |v: f64| format!("{:.9}", v + 0.0);
             match e {
                 EntityType::MText(m) => Some(format!(
-                    "T {} {} {} {} {} {} {:?} {:?} {:?}",
+                    "T {} {} {} {} {} {} {:?} {:?} {:?} {:?}",
                     r(m.insertion_point.x),
                     r(m.insertion_point.y),
                     r(m.rotation),
@@ -3376,6 +3531,7 @@ impl CadDocument {
                     r(m.rectangle_width),
                     m.attachment_point as i32,
                     m.common.color,
+                    m.common.layer,
                     m.style,
                     if m.common.xdictionary_handle.is_some() {
                         ""
@@ -3384,20 +3540,24 @@ impl CadDocument {
                     }
                 )),
                 EntityType::Line(l) => Some(format!(
-                    "L {} {} {} {} {}",
+                    "L {} {} {} {} {:?} {:?} {:?} {:?}",
                     r(l.start.x),
                     r(l.start.y),
                     r(l.end.x),
                     r(l.end.y),
+                    l.common.color,
+                    l.common.line_weight,
+                    l.common.linetype.to_ascii_lowercase(),
                     l.common.layer
                 )),
                 EntityType::Solid(f) => Some(format!(
-                    "S {} {} {} {} {:?}",
+                    "S {} {} {} {} {:?} {:?}",
                     r(f.first_corner.x),
                     r(f.first_corner.y),
                     r(f.fourth_corner.x),
                     r(f.fourth_corner.y),
-                    f.common.color
+                    f.common.color,
+                    f.common.layer
                 )),
                 _ => None,
             }
