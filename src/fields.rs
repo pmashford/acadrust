@@ -2981,7 +2981,7 @@ impl CadDocument {
         use crate::entities::table::{CellBorder, CellStyle, TableCell};
         use crate::entities::{Line, MText, Solid};
         use crate::objects::RowCellStyle;
-        use crate::types::{Color, LineWeight, Transparency, Vector3};
+        use crate::types::{Color, DxfVersion, LineWeight, Transparency, Vector3};
         let style = t
             .table_style_handle
             .and_then(|h| match self.objects.get(&h) {
@@ -3095,7 +3095,9 @@ impl CadDocument {
             filled.then(|| color.copied().unwrap_or(of.fill_color))
         };
         // The margins of a row by its kind: left, top, right, bottom. From R2010
-        // on they are on the cell style of each kind of row.
+        // on they are on the cell style of each kind of row; an older drawing may
+        // have those too, and its programs go by the style's own.
+        let older = self.version < DxfVersion::AC1024;
         let margins_by_kind = [0, 1, 2].map(|kind: usize| {
             let Some(s) = style.as_ref() else {
                 return [0.06; 4];
@@ -3103,7 +3105,7 @@ impl CadDocument {
             let name = ["_TITLE", "_HEADER", "_DATA"][kind];
             let whole = [s.horizontal_margin, s.vertical_margin];
             s.cell_styles()
-                .find(|n| n.name.eq_ignore_ascii_case(name))
+                .find(|n| n.name.eq_ignore_ascii_case(name) && !older)
                 .and_then(|n| {
                     let (across, down) = n.cell_style.margins()?;
                     Some([across, down, n.cell_style.right_margin, n.cell_style.bottom_margin])
@@ -3302,6 +3304,17 @@ impl CadDocument {
         };
         let named_by_kind = ["_TITLE", "_HEADER", "_DATA"]
             .map(|name| style.as_ref().is_some_and(|s| s.cell_style(name).is_some()));
+        // In a table older than R2010 BricsCAD writes edges on every cell that it
+        // does not draw: it goes by the second copy of the cells, where there is one.
+        let second = Some(t.common.handle)
+            .filter(|_| older)
+            .and_then(|h| crate::objects::roundtrip_content(self, h))
+            .and_then(|h| match self.objects.get(&h) {
+                Some(ObjectType::TableContent(second)) => Some(&**second),
+                _ => None,
+            })
+            .filter(|s| s.rows.len() == nr && s.columns.len() == nc);
+        let (edged, older_record) = second.map_or((t, true), |second| (second, false));
         // How an edge looks: each property from the first that states it of the
         // cells on it (`own`), the column, the row and the whole table, the
         // older record, and else from the table style. `side` counts the edges
@@ -3324,7 +3337,7 @@ impl CadDocument {
             let bit = kind * 6 + side;
             let hidden = from(B::INVISIBILITY)
                 .map(|b| b.invisible)
-                .or_else(|| t.legacy_border_visibility.as_ref()?.of(bit))
+                .or_else(|| t.legacy_border_visibility.as_ref().filter(|_| older_record)?.of(bit))
                 .unwrap_or(of.is_invisible);
             let linetype = match from(B::LINE_TYPE) {
                 Some(b) => linetype(b.line_type_handle, "ByLayer"),
@@ -3342,17 +3355,17 @@ impl CadDocument {
             TableEdge {
                 color: from(B::COLOR)
                     .map(|b| b.color)
-                    .or_else(|| t.legacy_border_colors.as_ref()?.of(bit))
+                    .or_else(|| t.legacy_border_colors.as_ref().filter(|_| older_record)?.of(bit))
                     .unwrap_or(of.color),
                 line_weight: from(B::LINE_WEIGHT)
                     .map(|b| b.line_weight)
-                    .or_else(|| t.legacy_border_line_weights.as_ref()?.of(bit))
+                    .or_else(|| t.legacy_border_line_weights.as_ref().filter(|_| older_record)?.of(bit))
                     .unwrap_or(of.line_weight),
                 linetype,
                 hidden,
             }
         };
-        let cells: Vec<Vec<_>> = t
+        let cells: Vec<Vec<_>> = edged
             .rows
             .iter()
             .map(|row| row.cells.iter().map(TableCell::binary_layout).collect())
@@ -3365,7 +3378,7 @@ impl CadDocument {
         fn applied(style: Option<&CellStyle>, edge: E) -> Option<&CellBorder> {
             style?.applied_border(edge)
         }
-        let base = t.base_style.as_ref();
+        let base = edged.base_style.as_ref();
         // The row below decides the edge between two rows, and the right cell
         // the one between two columns, unless only the other states it.
         let row_edge = |k: usize, c: usize| {
@@ -3375,13 +3388,13 @@ impl CadDocument {
             let (edge, along, side) = match k {
                 _ if last => (E::BOTTOM, E::BOTTOM, 2),
                 0 => (E::TOP, E::TOP, 0),
-                _ if row_kind(k - 1) == kind => (E::TOP, E::INSIDE_HORIZONTAL, 1),
+                _ if row_kind(k - 1) == kind => (E::INSIDE_HORIZONTAL, E::INSIDE_HORIZONTAL, 1),
                 _ => (E::TOP, E::INSIDE_HORIZONTAL, 0),
             };
             let below = (!last).then(|| own((k, c), E::TOP)).flatten();
             let above = (k > 0).then(|| own((k - 1, c), E::BOTTOM)).flatten();
-            let column = applied(t.columns[c].style.as_ref(), along);
-            let row = applied(t.rows[r].style.as_ref(), edge);
+            let column = applied(edged.columns[c].style.as_ref(), along);
+            let row = applied(edged.rows[r].style.as_ref(), edge);
             look([below, above], [column, row, applied(base, along)], kind, side)
         };
         let column_edge = |r: usize, k: usize| {
@@ -3394,8 +3407,8 @@ impl CadDocument {
             };
             let after = (!last).then(|| own((r, k), E::LEFT)).flatten();
             let before = (k > 0).then(|| own((r, k - 1), E::RIGHT)).flatten();
-            let column = applied(t.columns[c].style.as_ref(), edge);
-            let row = applied(t.rows[r].style.as_ref(), along);
+            let column = applied(edged.columns[c].style.as_ref(), edge);
+            let row = applied(edged.rows[r].style.as_ref(), along);
             look([after, before], [column, row, applied(base, along)], row_kind(r), side)
         };
         // Grid lines, skipping the inside of merged regions: each row
