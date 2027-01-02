@@ -832,4 +832,37 @@ mod borders {
         assert!(doc.refresh_table_block(table));
         assert_eq!(across(&lines(&doc, table)).last(), Some(&whole(60.0, 99)));
     }
+
+    /// A border that names no linetype is drawn ByLayer, as BricsCAD draws it,
+    /// and lines that differ in that alone are not joined.
+    #[test]
+    fn a_border_is_drawn_in_its_linetype() {
+        let (doc, table) = coloured(|doc, style, _| {
+            let by_block = doc.line_types.iter().find(|l| l.name.eq_ignore_ascii_case("ByBlock")).unwrap().handle;
+            for (_, named) in &mut style_of(doc, style).modern_overrides {
+                let data = named.name.eq_ignore_ascii_case("_DATA");
+                for grid in &mut named.cell_style.borders {
+                    grid.border.color = Color::Index(1);
+                    grid.line_type = if data { by_block } else { Handle::NULL };
+                }
+            }
+        });
+        let lines = lines(&doc, table);
+        let left: Vec<_> = lines
+            .iter()
+            .filter(|l| l.start.x == 0.0 && l.end.x == 0.0)
+            .map(|l| (-l.start.y, -l.end.y, l.common.linetype.to_ascii_lowercase()))
+            .collect();
+        assert_eq!(left, [(0.0, 24.0, "bylayer".to_string()), (24.0, 60.0, "byblock".to_string())]);
+    }
+
+    /// Merged cells keep an edge each: one set on the first colours its own width.
+    #[test]
+    fn an_edge_of_a_merged_cell_is_as_wide_as_the_cell_that_states_it() {
+        let (doc, table) = coloured(|_, _, table| {
+            table.rows[0].cells[0].style = Some(own(E::BOTTOM, 200));
+        });
+        let at_12: Vec<_> = across(&lines(&doc, table)).into_iter().filter(|l| l.0 == 12.0).collect();
+        assert_eq!(at_12, [(12.0, 0.0, 40.0, Color::Index(200)), (12.0, 40.0, 120.0, Color::Index(21))]);
+    }
 }
