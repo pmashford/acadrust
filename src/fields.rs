@@ -3293,11 +3293,15 @@ impl CadDocument {
             l.common.line_weight = edge.line_weight;
             l
         };
-        let linetype = |h: Option<Handle>| {
+        // BricsCAD draws a border that names no linetype ByLayer. The rows of a
+        // style without cell styles cannot name one: theirs is ByBlock.
+        let linetype = |h: Option<Handle>, none: &str| {
             h.filter(|h| !h.is_null())
                 .and_then(|h| self.line_types.iter().find(|l| l.handle == h))
-                .map_or_else(|| "ByBlock".to_string(), |l| l.name.clone())
+                .map_or_else(|| none.to_string(), |l| l.name.clone())
         };
+        let named_by_kind = ["_TITLE", "_HEADER", "_DATA"]
+            .map(|name| style.as_ref().is_some_and(|s| s.cell_style(name).is_some()));
         // How an edge looks: each property from the first that states it of the
         // cells on it (`own`), the column, the row and the whole table, the
         // older record, and else from the table style. `side` counts the edges
@@ -3322,11 +3326,16 @@ impl CadDocument {
                 .map(|b| b.invisible)
                 .or_else(|| t.legacy_border_visibility.as_ref()?.of(bit))
                 .unwrap_or(of.is_invisible);
+            let linetype = match from(B::LINE_TYPE) {
+                Some(b) => linetype(b.line_type_handle, "ByLayer"),
+                None if named_by_kind[kind] => linetype(Some(of.line_type), "ByLayer"),
+                None => linetype(Some(of.line_type), "ByBlock"),
+            };
             if hidden {
                 return TableEdge {
                     color: Color::from_index(8),
                     line_weight: LineWeight::from_value(0),
-                    linetype: "ByBlock".into(),
+                    linetype,
                     hidden,
                 };
             }
@@ -3339,7 +3348,7 @@ impl CadDocument {
                     .map(|b| b.line_weight)
                     .or_else(|| t.legacy_border_line_weights.as_ref()?.of(bit))
                     .unwrap_or(of.line_weight),
-                linetype: linetype(from(B::LINE_TYPE).map_or(Some(of.line_type), |b| b.line_type_handle)),
+                linetype,
                 hidden,
             }
         };
@@ -3348,7 +3357,8 @@ impl CadDocument {
             .iter()
             .map(|row| row.cells.iter().map(TableCell::binary_layout).collect())
             .collect();
-        // The border a cell has of its own on one of its edges.
+        // The border a cell has of its own on one of its edges: each of merged
+        // cells has those of its own place.
         let own = |(r, c): (usize, usize), edge: E| {
             cells.get(r)?.get(c)?.style.as_ref()?.applied_border(edge)
         };
@@ -3368,8 +3378,8 @@ impl CadDocument {
                 _ if row_kind(k - 1) == kind => (E::TOP, E::INSIDE_HORIZONTAL, 1),
                 _ => (E::TOP, E::INSIDE_HORIZONTAL, 0),
             };
-            let below = (!last).then(|| own(owner[k][c], E::TOP)).flatten();
-            let above = (k > 0).then(|| own(owner[k - 1][c], E::BOTTOM)).flatten();
+            let below = (!last).then(|| own((k, c), E::TOP)).flatten();
+            let above = (k > 0).then(|| own((k - 1, c), E::BOTTOM)).flatten();
             let column = applied(t.columns[c].style.as_ref(), along);
             let row = applied(t.rows[r].style.as_ref(), edge);
             look([below, above], [column, row, applied(base, along)], kind, side)
@@ -3382,8 +3392,8 @@ impl CadDocument {
                 0 => (E::LEFT, E::LEFT, 3),
                 _ => (E::LEFT, E::INSIDE_VERTICAL, 4),
             };
-            let after = (!last).then(|| own(owner[r][k], E::LEFT)).flatten();
-            let before = (k > 0).then(|| own(owner[r][k - 1], E::RIGHT)).flatten();
+            let after = (!last).then(|| own((r, k), E::LEFT)).flatten();
+            let before = (k > 0).then(|| own((r, k - 1), E::RIGHT)).flatten();
             let column = applied(t.columns[c].style.as_ref(), edge);
             let row = applied(t.rows[r].style.as_ref(), along);
             look([after, before], [column, row, applied(base, along)], row_kind(r), side)
@@ -3547,7 +3557,9 @@ impl CadDocument {
                     r(l.end.y),
                     l.common.color,
                     l.common.line_weight,
-                    l.common.linetype.to_ascii_lowercase(),
+                    Some(l.common.linetype.to_ascii_lowercase())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| "bylayer".into()),
                     l.common.layer
                 )),
                 EntityType::Solid(f) => Some(format!(
