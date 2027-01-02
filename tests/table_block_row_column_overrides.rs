@@ -865,4 +865,86 @@ mod borders {
         let at_12: Vec<_> = across(&lines(&doc, table)).into_iter().filter(|l| l.0 == 12.0).collect();
         assert_eq!(at_12, [(12.0, 0.0, 40.0, Color::Index(200)), (12.0, 40.0, 120.0, Color::Index(21))]);
     }
+
+    /// What is set on the data rows of a table is on each row: the lines between
+    /// them take its inside horizontal edge, and not its top.
+    #[test]
+    fn lines_between_rows_of_a_kind_take_the_inside_edge_of_the_row() {
+        let (doc, table) = coloured(|_, _, table| {
+            for row in &mut table.rows[2..] {
+                row.style = Some(own(E::TOP, 211));
+            }
+        });
+        let between = |lines: &[(f64, f64, f64, Color)]| {
+            lines.iter().filter(|l| l.0 == 36.0 || l.0 == 48.0).copied().collect::<Vec<_>>()
+        };
+        assert_eq!(between(&across(&lines(&doc, table))), [whole(36.0, 32), whole(48.0, 32)]);
+        let (doc, table) = coloured(|_, _, table| {
+            for row in &mut table.rows[2..] {
+                let border = acadrust::entities::table::CellBorder {
+                    invisible: true,
+                    override_flags: B::INVISIBILITY,
+                    ..Default::default()
+                };
+                row.style = Some(CellStyle {
+                    additional_borders: vec![(E::INSIDE_HORIZONTAL.grid_line_type(), border)],
+                    ..CellStyle::new()
+                });
+            }
+        });
+        assert_eq!(between(&across(&lines(&doc, table))), [whole(36.0, 8), whole(48.0, 8)]);
+    }
+
+    /// Older than R2010, BricsCAD writes edge colours on every cell that it does
+    /// not draw; what it draws is in the second copy of the cells, for newer
+    /// programs. The margins are the table style's own there.
+    #[test]
+    fn an_older_table_takes_its_edges_from_its_second_copy() {
+        use acadrust::objects::{ObjectType, XRecordEntry};
+        use acadrust::types::DxfVersion;
+        let (mut doc, table) = coloured(|doc, style, table| {
+            doc.version = DxfVersion::AC1021;
+            let style = style_of(doc, style);
+            style.set_margins(2.0);
+            for (_, named) in &mut style.modern_overrides {
+                named.cell_style.set_margins(1.0, 3.0);
+            }
+            table.set_cell_text(3, 1, "P");
+            for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                let mut wrong = own(E::TOP, 250);
+                wrong.legacy_override_bits = true;
+                wrong.override_flags = 0x40;
+                cell.style = Some(wrong);
+            }
+        });
+        let text = entities(&doc, table).into_iter().find_map(|e| match e {
+            EntityType::MText(m) => Some(m.rectangle_width),
+            _ => None,
+        });
+        assert_eq!(text, Some(36.0));
+        // Without a second copy the cells are all there is.
+        assert!(across(&lines(&doc, table)).contains(&whole(36.0, 250)));
+
+        let Some(EntityType::Table(t)) = doc.get_entity(table) else {
+            panic!("expected table");
+        };
+        let mut second = (**t).clone();
+        for cell in second.rows.iter_mut().flat_map(|row| &mut row.cells) {
+            cell.style = None;
+        }
+        second.rows[4].cells[1].style = Some(own(E::TOP, 201));
+        second.common.handle = doc.allocate_handle();
+        let content = second.common.handle;
+        doc.objects.insert(content, ObjectType::TableContent(Box::new(second)));
+        let record = doc.ensure_xrecord(table, "ACAD_XREC_ROUNDTRIP");
+        let Some(ObjectType::XRecord(record)) = doc.objects.get_mut(&record) else {
+            panic!("expected record");
+        };
+        record.add_entry(XRecordEntry::string(102, "ACAD_ROUNDTRIP_2008_TABLE_ENTITY"));
+        record.add_entry(XRecordEntry::handle(360, content));
+        assert!(doc.refresh_table_block(table));
+        let across = across(&lines(&doc, table));
+        assert!(across.contains(&whole(36.0, 32)), "{across:?}");
+        assert!(across.contains(&(48.0, 40.0, 80.0, Color::Index(201))), "{across:?}");
+    }
 }
