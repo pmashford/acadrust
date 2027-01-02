@@ -3306,8 +3306,8 @@ impl CadDocument {
             .map(|name| style.as_ref().is_some_and(|s| s.cell_style(name).is_some()));
         // In a table older than R2010 BricsCAD writes edges on every cell that it
         // does not draw: it goes by the second copy of the cells, where there is one.
-        let second = Some(t.common.handle)
-            .filter(|_| older)
+        let second = older
+            .then_some(t.common.handle)
             .and_then(|h| crate::objects::roundtrip_content(self, h))
             .and_then(|h| match self.objects.get(&h) {
                 Some(ObjectType::TableContent(second)) => Some(&**second),
