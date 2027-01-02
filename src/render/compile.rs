@@ -2867,7 +2867,7 @@ impl Compiler<'_> {
                         .ttf_font(&font)
                         .map(|face| {
                             let cap = if as_bricscad {
-                                face.metrics('H', 1000.0).height as f64 / 1000.0
+                                capital_height(face) / 1000.0
                             } else {
                                 1.0
                             };
@@ -4161,14 +4161,13 @@ impl Compiler<'_> {
         if let Some(FaceFont::TrueType(font)) = self.font_for(&text.style) {
             let font = font.clone();
             if let Some(f) = self.ttf_font(&font) {
-                let cap = f.metrics('H', 1000.0).height.max(1) as f64;
                 let highest = text
                     .value
                     .chars()
-                    .map(|c| f.metrics(c, 1000.0))
-                    .map(|m| m.ymin + m.height as i32)
-                    .max();
-                return f64::from(highest.unwrap_or(0).max(0)) / cap;
+                    .map(|c| f.metrics(c, 1000.0).bounds)
+                    .map(|b| f64::from(b.ymin + b.height))
+                    .fold(0.0, f64::max);
+                return highest / capital_height(f);
             }
         }
         1.0
@@ -4180,9 +4179,12 @@ impl Compiler<'_> {
         if let Some(FaceFont::TrueType(font)) = self.font_for(&text.style) {
             let font = font.clone();
             if let Some(f) = self.ttf_font(&font) {
-                let cap = f.metrics('H', 1000.0).height.max(1) as f64;
-                let lowest = text.value.chars().map(|c| f.metrics(c, 1000.0).ymin).min();
-                return f64::from((-lowest.unwrap_or(0)).max(0)) / cap;
+                let deepest = text
+                    .value
+                    .chars()
+                    .map(|c| -f64::from(f.metrics(c, 1000.0).bounds.ymin))
+                    .fold(0.0, f64::max);
+                return deepest / capital_height(f);
             }
         }
         // Stroke fonts: the characters that hang, by a usual descent.
@@ -4434,7 +4436,7 @@ impl Compiler<'_> {
                 {
                     let font = font.clone();
                     self.ttf_font(&font)
-                        .map_or(1.0, |f| f.metrics('H', 1000.0).height as f64 / 1000.0)
+                        .map_or(1.0, |f| capital_height(f) / 1000.0)
                 }
                 #[cfg(not(feature = "render"))]
                 {
@@ -10442,6 +10444,21 @@ impl<'a> BoundsCtx<'a> {
             _ => Some((UNBOUNDED, 0.0)),
         }
     }
+}
+
+/// What a TrueType font's text height measures, in thousandths of the em: the
+/// top of its A, as BricsCAD has it. In most fonts the H is as high; in Times
+/// and Cambria it is lower. A font without an A goes by its H, and one of symbols
+/// by what is usual (Arial's).
+#[cfg(feature = "render")]
+fn capital_height(font: &fontdue::Font) -> f64 {
+    ['A', 'H']
+        .into_iter()
+        .filter(|&c| font.lookup_glyph_index(c) != 0)
+        .map(|c| font.metrics(c, 1000.0).bounds)
+        .map(|b| f64::from(b.ymin + b.height))
+        .find(|&height| height > 0.0)
+        .unwrap_or(716.0)
 }
 
 #[cfg(test)]
