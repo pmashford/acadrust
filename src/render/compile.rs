@@ -10448,7 +10448,8 @@ impl<'a> BoundsCtx<'a> {
 
 /// What a TrueType font's text height measures, in thousandths of the em: the
 /// top of its A, as BricsCAD has it. In most fonts the H is as high; in Times
-/// and Cambria it is lower. A font without an A goes by its H.
+/// and Cambria it is lower. A font without an A goes by its H, and one of symbols
+/// by what is usual (Arial's).
 #[cfg(feature = "render")]
 fn capital_height(font: &fontdue::Font) -> f64 {
     ['A', 'H']
@@ -10457,7 +10458,7 @@ fn capital_height(font: &fontdue::Font) -> f64 {
         .map(|c| font.metrics(c, 1000.0).bounds)
         .map(|b| f64::from(b.ymin + b.height))
         .find(|&height| height > 0.0)
-        .unwrap_or_else(|| font.metrics('H', 1000.0).height.max(1) as f64)
+        .unwrap_or(716.0)
 }
 
 #[cfg(test)]
