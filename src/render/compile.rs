@@ -3651,7 +3651,7 @@ impl Compiler<'_> {
     /// MTEXT with paragraph indents, tab stops or columns, laid out by
     /// measured widths: one TEXT per run. `None` for text with none of those.
     fn layout_paragraphs(&mut self, mtext: &crate::entities::MText) -> Option<Vec<EntityType>> {
-        use crate::entities::mtext_format::{MTextColor, MTextParagraphAlignment, MTextScalar, SpanProperties, TabStop};
+        use crate::entities::mtext_format::{MTextColor, MTextLineAlignment, MTextParagraphAlignment, MTextScalar, SpanProperties, TabStop};
         let columned = mtext.column_data.column_type != 0;
         let document = crate::entities::mtext_format::parse_mtext(&mtext.value, false);
         let base = if mtext.height > 0.0 { mtext.height } else { 1.0 };
@@ -3709,21 +3709,68 @@ impl Compiler<'_> {
             text
         };
 
+        /// One text of a line, or one figure of a stacked text.
+        struct Run {
+            /// Across from the line's start.
+            x: f64,
+            /// Up from the baseline.
+            up: f64,
+            /// How much of what the line is taller than `size` it goes up by: none, half or all of it (`\\A0`, `\\A1`, `\\A2`).
+            lift: f64,
+            size: f64,
+            /// How tall its stack is, on the upper figure; nothing for the rest.
+            stack: f64,
+            /// Whether the line makes room for ink of it that stands over its height.
+            inked: bool,
+            text: Text,
+            underline: u8,
+            /// The bar of its stack: from and to, as its own place is given.
+            bar: Option<([f64; 2], [f64; 2])>,
+        }
+        impl Run {
+            fn new(x: f64, lift: f64, text: Text, underline: u8) -> Self {
+                Self { x, up: 0.0, lift, size: text.height.abs(), stack: 0.0, inked: true, text, underline, bar: None }
+            }
+        }
         struct Line {
             /// Ended by wrapping, so justified text stretches it.
             wrapped: bool,
-            /// Across, up from the baseline, the text, and whether underlined.
-            runs: Vec<(f64, f64, Text, u8)>,
-            /// Fraction bars: from and to, relative to the line's start.
-            bars: Vec<([f64; 2], [f64; 2], crate::entities::EntityCommon)>,
-            /// How far a stacked fraction reaches above an ordinary line.
-            rise: f64,
+            runs: Vec<Run>,
             height: f64,
             width: f64,
             align: Option<MTextParagraphAlignment>,
             column_break: bool,
             /// Paragraph spacing above this line, in drawing units.
             gap: f64,
+        }
+        /// Ends `line` before the word that began at `word` (run, byte in its text, x, the line's width before it), which goes on into `next`.
+        /// Gives the line that is done, and where the pen is in the next.
+        fn carry(line: &mut Line, next: Line, word: (usize, usize, f64, f64), x: f64, left: f64) -> (Line, f64) {
+            let (at, byte, word_x, width) = word;
+            let mut moved = line.runs.split_off(at.min(line.runs.len()));
+            if let Some(first) = moved.first_mut().filter(|_| byte > 0) {
+                let tail = first.text.value.split_off(byte);
+                let mut text = first.text.clone();
+                text.value = tail;
+                let rest = Run::new(word_x, first.lift, text, first.underline);
+                line.runs.push(std::mem::replace(first, rest));
+            }
+            let carried = if moved.is_empty() { 0.0 } else { x - word_x };
+            if !moved.is_empty() {
+                line.width = width;
+            }
+            line.wrapped = true;
+            let done = std::mem::replace(line, next);
+            for mut run in moved {
+                let along = left - word_x;
+                run.x += along;
+                if let Some((from, to)) = run.bar.as_mut() {
+                    (from[0], to[0]) = (from[0] + along, to[0] + along);
+                }
+                line.height = line.height.max(run.text.height);
+                line.runs.push(run);
+            }
+            (done, left + carried)
         }
         let wrap_width = if columned && mtext.column_data.width > 0.0 {
             mtext.column_data.width
@@ -3764,7 +3811,7 @@ impl Compiler<'_> {
             // Spacing is in text heights and falls between paragraphs only.
             before = props.spacing_before.map_or(before, |v| v * base);
             after = props.spacing_after.map_or(after, |v| v * base);
-            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), bars: Vec::new(), rise: 0.0, height: 0.0, width: 0.0, align, column_break, gap: 0.0 };
+            let new_line = |column_break| Line { wrapped: false, runs: Vec::new(), height: 0.0, width: 0.0, align, column_break, gap: 0.0 };
             let mut line = new_line(paragraph.starts_column);
             line.gap = below + before;
             below = after;
@@ -3778,8 +3825,15 @@ impl Compiler<'_> {
                     | u8::from(span.properties.overline()) << 1
                     | u8::from(span.properties.strikethrough()) << 2;
                 let height = height_of(&span.properties);
-                // Stacked text keeps its height; measured off BricsCAD's plot,
-                // the upper part sits 1.34 heights up (1.0 for a diagonal).
+                let lift = match span.properties.line_align {
+                    Some(MTextLineAlignment::Middle) => 0.5,
+                    Some(MTextLineAlignment::Top) => 1.0,
+                    _ => 0.0,
+                };
+                // Stacked text keeps its height; measured in BricsCAD, the upper
+                // part stands a third of it over the ink of the lower one, or
+                // over the line where there is none. Ink is taken whole, tails
+                // and all, and the two share the difference between theirs.
                 if let Some(stack) = span.stacking.as_ref() {
                     use crate::entities::mtext_format::StackingType;
                     let upper = run_of(&span.properties, stack.numerator.clone());
@@ -3789,30 +3843,57 @@ impl Compiler<'_> {
                     let diagonal = matches!(stack.stacking_type, StackingType::Diagonal);
                     let gap = 0.27 * height;
                     let wide = if diagonal { wu + gap + wl } else { wu.max(wl) };
-                    if wrap_width > 0.0 && x + wide > wrap_width - right + 0.3 * base && x > left + 1e-6 {
-                        line.wrapped = true;
-                        lines.push(std::mem::replace(&mut line, new_line(false)));
-                        x = left;
+                    // It is part of the word it touches: only a space lets a line end.
+                    if after_space {
+                        word = (line.runs.len(), 0, x, line.width);
                     }
-                    let rise = if diagonal { height } else { 1.34 * height };
-                    let common = upper.common.clone();
+                    if wrap_width > 0.0 && x + wide > wrap_width - right + 0.002 * base && word.2 > left + 1e-6 {
+                        let (done, pen) = carry(&mut line, new_line(false), word, x, left);
+                        lines.push(done);
+                        x = pen;
+                        word = (0, 0, left, 0.0);
+                    }
+                    let mut ink = |text: &Text| match text.value.is_empty() {
+                        true => 0.0,
+                        false => (self.ink_top(text) + self.ink_depth(text)) * text.height.abs(),
+                    };
+                    let (ink_upper, ink_lower) = (ink(&upper), ink(&lower));
+                    let between = height / 3.0;
+                    let alone = upper.value.is_empty() || lower.value.is_empty();
+                    let one = ink_upper.max(ink_lower);
+                    // Where the two stand under `\A0`, how tall the stack is, and
+                    // how tall for its place in a taller line: one figure alone
+                    // stands there as if it had another of its size.
+                    let (up, down, tall, size) = match (diagonal, alone) {
+                        (false, false) => {
+                            let down = (ink_upper - ink_lower) / 2.0;
+                            let tall = ink_upper + ink_lower + between;
+                            (down + ink_lower + between, down, tall, tall)
+                        }
+                        (false, true) => (between + if lift > 0.0 { one } else { 0.0 }, 0.0, one + between, 2.0 * one + between),
+                        (true, false) => ((ink_upper + ink_lower) / 2.0, 0.0, ink_upper + ink_lower, ink_upper + ink_lower),
+                        (true, true) => ((one + between) / 2.0, -between / 2.0, one, one),
+                    };
                     let (xu, xl) = match stack.stacking_type {
                         StackingType::Diagonal => (x, x + wu + gap),
                         StackingType::Limit => (x, x),
                         _ => (x + (wide - wu) / 2.0, x + (wide - wl) / 2.0),
                     };
-                    line.runs.push((xu, rise, upper, underline));
-                    line.runs.push((xl, 0.0, lower, underline));
-                    if diagonal {
-                        line.bars.push(([x + wu * 0.5, 0.2 * height], [x + wu + gap * 2.0, 1.85 * height], common));
+                    let bar = if diagonal {
+                        let middle = if alone { up } else { tall / 2.0 };
+                        Some(([x + wu * 0.5, middle - 0.819 * height], [x + wu + gap * 2.0, middle + 0.819 * height]))
                     } else if !matches!(stack.stacking_type, StackingType::Limit) {
-                        line.bars.push(([x, 1.17 * height], [x + wide, 1.17 * height], common));
-                    }
-                    line.rise = line.rise.max(rise);
+                        let level = if upper.value.is_empty() { one + between / 2.0 } else { up - between / 2.0 };
+                        Some(([x, level], [x + wide, level]))
+                    } else {
+                        None
+                    };
+                    line.runs.push(Run { up, size, stack: tall, inked: false, bar, ..Run::new(xu, lift, upper, underline) });
+                    line.runs.push(Run { up: down, size, inked: lift == 0.0, ..Run::new(xl, lift, lower, underline) });
                     line.height = line.height.max(height);
                     x += wide;
                     line.width = x;
-                    after_space = true;
+                    after_space = false;
                     continue;
                 }
                 let value = span.text.clone();
@@ -3836,7 +3917,7 @@ impl Compiler<'_> {
                 for token in tokens {
                     if token == "\t" {
                         if !run.is_empty() {
-                            line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
+                            line.runs.push(Run::new(run_x, lift, run_of(&span.properties, std::mem::take(&mut run)), underline));
                         }
                         let next = stops
                             .iter()
@@ -3876,41 +3957,19 @@ impl Compiler<'_> {
                     after_space = token.ends_with(' ');
                     if wrap_width > 0.0 && x + fit > wrap_width - right + slack && word.2 > left + 1e-6 {
                         if !run.is_empty() {
-                            line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
+                            line.runs.push(Run::new(run_x, lift, run_of(&span.properties, std::mem::take(&mut run)), underline));
                         }
                         // The part of this word already on the line comes too.
-                        let (at, byte, word_x, width) = word;
-                        let mut moved = Vec::new();
-                        if at < line.runs.len() {
-                            moved = line.runs.split_off(at);
-                            if byte > 0 {
-                                let mut head = moved[0].2.clone();
-                                head.value.truncate(byte);
-                                let tail = moved[0].2.value.split_off(byte);
-                                line.runs.push((moved[0].0, moved[0].1, head, moved[0].3));
-                                moved[0].0 = word_x;
-                                moved[0].2.value = tail;
-                            }
-                        }
-                        let carried = if moved.is_empty() { 0.0 } else { x - word_x };
-                        if !moved.is_empty() {
-                            line.width = width;
-                        }
-                        line.wrapped = true;
-                        lines.push(std::mem::replace(&mut line, new_line(false)));
-                        for mut part in moved {
-                            part.0 += left - word_x;
-                            line.height = line.height.max(part.2.height);
-                            line.runs.push(part);
-                        }
-                        x = left + carried;
+                        let (done, pen) = carry(&mut line, new_line(false), word, x, left);
+                        lines.push(done);
+                        x = pen;
                         word = (0, 0, left, 0.0);
                     }
                     if tracking.abs() > 1e-9 {
                         for ch in token.chars() {
                             let glyph = run_of(&span.properties, ch.to_string());
                             let advance = self.text_advance(&glyph) / face + tracking;
-                            line.runs.push((x, 0.0, glyph, underline));
+                            line.runs.push(Run::new(x, lift, glyph, underline));
                             x += advance;
                         }
                         line.width = x;
@@ -3926,11 +3985,11 @@ impl Compiler<'_> {
                     x += full;
                     // Justified words are placed one at a time.
                     if matches!(align, Some(MTextParagraphAlignment::Justified | MTextParagraphAlignment::Distributed)) {
-                        line.runs.push((run_x, 0.0, run_of(&span.properties, std::mem::take(&mut run)), underline));
+                        line.runs.push(Run::new(run_x, lift, run_of(&span.properties, std::mem::take(&mut run)), underline));
                     }
                 }
                 if !run.is_empty() {
-                    line.runs.push((run_x, 0.0, run_of(&span.properties, run), underline));
+                    line.runs.push(Run::new(run_x, lift, run_of(&span.properties, run), underline));
                 }
             }
             if line.height <= 0.0 {
@@ -3965,6 +4024,16 @@ impl Compiler<'_> {
         // (its descent) and by a third of the MTEXT's own height (the leading),
         // so blank lines made small to space notes are not scaled down whole.
         const HALF_LEADING: f64 = (PITCH - 1.0) / 2.0;
+        // Each run goes up by its `\A`, now that its line's height is known.
+        for line in &mut lines {
+            for run in &mut line.runs {
+                let lift = run.lift * (line.height - run.size);
+                run.up += lift;
+                if let Some((from, to)) = run.bar.as_mut() {
+                    (from[1], to[1]) = (from[1] + lift, to[1] + lift);
+                }
+            }
+        }
         // With "at least" spacing a line also makes room for whatever in it
         // rises above the line's height: a bigger letter is already counted in
         // that height, the overshoot of an "O" or a bracket is not. With
@@ -3978,26 +4047,36 @@ impl Compiler<'_> {
                 }
                 line.runs
                     .iter()
-                    .filter(|(_, up, ..)| *up == 0.0)
-                    .map(|(_, _, text, _)| self.ink_top(text) * text.height.abs() - line.height)
+                    .filter(|run| run.inked)
+                    .map(|run| self.ink_top(&run.text) * run.text.height.abs() - line.height)
                     .fold(0.0, f64::max)
             })
             .collect();
         let mut placed = Vec::with_capacity(lines.len());
         let (mut column, mut y, mut bottom, mut top) = (0usize, 0.0f64, 0.0f64, true);
-        let mut above = 0.0;
+        let (mut above, mut given_back) = (0.0, 0.0);
         for (line, over) in lines.iter().zip(over) {
+            // The room for stacked text goes by no line spacing. The gap under
+            // its line gives it back, up to the line's own descent.
+            // `\A` has all of it above the line, half or none.
+            let (mut room, mut taller) = (0.0f64, 0.0f64);
+            for run in line.runs.iter().filter(|run| !exactly && run.stack > line.height) {
+                taller = taller.max(run.stack - line.height);
+                room = room.max((run.stack - line.height) * (1.0 - run.lift));
+            }
+            let (over, room) = if room > over { (0.0, room) } else { (over, 0.0) };
             let advance = if exactly {
                 PITCH * mtext.height.abs()
             } else {
                 line.height + over + HALF_LEADING * (above + mtext.height)
             };
             above = line.height;
-            let extra = line.gap + line.rise;
-            let mut next = if top { -line.height - over - extra } else { y - advance * factor - extra };
+            let over = over + room;
+            let mut next = if top { -line.height - over - line.gap } else { y - advance * factor - room + given_back - line.gap };
+            given_back = room - factor * (taller - HALF_LEADING * line.height).max(0.0);
             if !top && (line.column_break || limit_of(column).is_some_and(|h| -next > h + 1e-6)) {
                 column += 1;
-                next = -line.height - over - line.rise;
+                next = -line.height - over;
             }
             y = next;
             top = false;
@@ -4022,9 +4101,9 @@ impl Compiler<'_> {
             Some(line) if down > 0 => line
                 .runs
                 .iter()
-                .map(|(_, up, text, underline)| {
-                    let under = if underline & 1 != 0 { 0.3 } else { 0.0 };
-                    self.ink_depth(text).max(under) * text.height.abs() - up
+                .map(|run| {
+                    let under = if run.underline & 1 != 0 { 0.3 } else { 0.0 };
+                    self.ink_depth(&run.text).max(under) * run.text.height.abs() - run.up
                 })
                 .fold(0.0, f64::max),
             _ => 0.0,
@@ -4048,21 +4127,22 @@ impl Compiler<'_> {
                 _ => spare * f64::from(across) / 2.0,
             };
             let start_of_line = shift_x + step * column as f64 + offset;
-            for (from, to, common) in line.bars {
-                let at = |p: [f64; 2]| mtext.insertion_point + x_axis * (start_of_line + p[0]) + y_axis * (shift_y + y + p[1]);
-                let mut rule = crate::entities::Line::from_points(at(from), at(to));
-                rule.common = common;
-                rule.common.linetype = "Continuous".to_string();
-                result.push(EntityType::Line(rule));
-            }
             let stretch = match line.align {
                 Some(MTextParagraphAlignment::Justified) if line.wrapped && line.runs.len() > 1 => spare.max(0.0) / (line.runs.len() - 1) as f64,
                 Some(MTextParagraphAlignment::Distributed) if line.runs.len() > 1 => spare.max(0.0) / (line.runs.len() - 1) as f64,
                 _ => 0.0,
             };
-            for (index, (x, up, mut text, underline)) in line.runs.into_iter().enumerate() {
-                let x = x + stretch * index as f64;
-                let along = shift_x + step * column as f64 + offset + x;
+            for (index, run) in line.runs.into_iter().enumerate() {
+                let Run { x, up, mut text, underline, bar, .. } = run;
+                let start_of_line = start_of_line + stretch * index as f64;
+                if let Some((from, to)) = bar {
+                    let at = |p: [f64; 2]| mtext.insertion_point + x_axis * (start_of_line + p[0]) + y_axis * (shift_y + y + p[1]);
+                    let mut rule = crate::entities::Line::from_points(at(from), at(to));
+                    rule.common = text.common.clone();
+                    rule.common.linetype = "Continuous".to_string();
+                    result.push(EntityType::Line(rule));
+                }
+                let along = start_of_line + x;
                 text.insertion_point = mtext.insertion_point + x_axis * along + y_axis * (shift_y + y + up);
                 text.rotation = rotation;
                 // Under, over and through, as heights from the baseline.
