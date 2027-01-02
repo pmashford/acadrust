@@ -2,6 +2,8 @@
 
 ### Unreleased
 
+- **Render: an MTEXT too long for its columns is laid out as BricsCAD does it** - every column got the height of the first, and the text went on in new columns over whatever stood beside it. Each now fills to its own height (0 is no limit), and what is left after the last runs down one more column. Columns of automatic height, stored with a count of 0, were drawn as one.
+- **DWG R2018: an annotative MTEXT is read with its columns** - such a file keeps them in the annotation contexts alone, and `column_data` was empty: the text was drawn as one column, and a save to R2013 or older wrote none. They are taken from the default context.
 - **DWG read: an option to leave the object XDATA out** - `DwgReadOptions::skip_object_xdata` (`without_object_xdata()`) does not decode the extended data of objects and table records, for readers that only draw or query. On a drawing with 5.4 million such values that was 3 of 5 seconds. A DWG written from the document still carries it (#1997).
 - **DWG/DXF: rebuilding annotative objects leaves no data of what it removes** - the extended data of the scale layers stayed in `object_xdata` under handles the drawing no longer has, and the next save dropped it (#1988).
 - **DWG: the extended data of mesh vertices and faces is decoded** - it stayed as raw bytes, so a save across the text encodings (before R2007 and from R2007 on) lost it (#1895).

@@ -3940,17 +3940,21 @@ impl Compiler<'_> {
         }
 
         // Down the column, then into the next one.
-        let limit = (columned && mtext.column_data.column_count > 1)
-            .then(|| {
-                mtext
-                    .column_data
-                    .heights
-                    .first()
-                    .copied()
-                    .filter(|h| *h > 0.0)
-                    .or(mtext.rectangle_height)
-            })
-            .flatten();
+        // Each fills to its height, 0 being no limit, and what is left after the
+        // last runs down one more. With automatic height there are as many as
+        // the text needs.
+        let data = &mtext.column_data;
+        let shared = mtext.rectangle_height.filter(|h| *h > 0.0).or_else(|| data.heights.first().copied());
+        let limit_of = |column: usize| {
+            let height = match data.column_type {
+                0 => None,
+                2 if data.auto_height => shared,
+                2 if !data.heights.is_empty() => data.heights.get(column).copied(),
+                _ if i32::try_from(column).is_ok_and(|c| c < data.column_count) => shared,
+                _ => None,
+            };
+            height.filter(|h| *h > 0.0)
+        };
         let step = if mtext.column_data.width > 0.0 {
             mtext.column_data.width
         } else {
@@ -3991,7 +3995,7 @@ impl Compiler<'_> {
             above = line.height;
             let extra = line.gap + line.rise;
             let mut next = if top { -line.height - over - extra } else { y - advance * factor - extra };
-            if !top && (line.column_break || limit.is_some_and(|h| -next > h + 1e-6)) {
+            if !top && (line.column_break || limit_of(column).is_some_and(|h| -next > h + 1e-6)) {
                 column += 1;
                 next = -line.height - over - line.rise;
             }
