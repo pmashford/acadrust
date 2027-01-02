@@ -3944,17 +3944,14 @@ impl Compiler<'_> {
         // last runs down one more. With automatic height there are as many as
         // the text needs.
         let data = &mtext.column_data;
-        let own_heights = data.column_type == 2 && !data.auto_height && !data.heights.is_empty();
-        let shared = data.heights.first().copied().filter(|h| *h > 0.0).or(mtext.rectangle_height);
+        let shared = mtext.rectangle_height.filter(|h| *h > 0.0).or_else(|| data.heights.first().copied());
         let limit_of = |column: usize| {
-            let height = if !columned {
-                None
-            } else if own_heights {
-                data.heights.get(column).copied()
-            } else if data.auto_height || (data.column_count > 1 && column < data.column_count as usize) {
-                shared
-            } else {
-                None
+            let height = match data.column_type {
+                0 => None,
+                2 if data.auto_height => shared,
+                2 if !data.heights.is_empty() => data.heights.get(column).copied(),
+                _ if i32::try_from(column).is_ok_and(|c| c < data.column_count) => shared,
+                _ => None,
             };
             height.filter(|h| *h > 0.0)
         };
